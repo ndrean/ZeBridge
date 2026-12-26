@@ -1,0 +1,176 @@
+# ZeBridge alert rules (Prometheus format: Prometheus, Grafana Cloud / Mimir, VictoriaMetrics vmalert).
+#
+# Each rule is a symptom the bridge exports and does not page about by itself; its `fix` names the
+# first thing to do, and `bridge --diagnose` (read-only) is always the next step. Thresholds are for one
+# hub; change them here, not per environment. Tested by `promtool test rules telemetry/alerts.test.yml`.
+#
+# Load:
+#   local Prometheus: rule_files: [alerts.yml] (telemetry/prometheus*.yml), plus an Alertmanager
+#   Grafana Cloud (the hub's stack: endpoint and instance ID as in telemetry/vps/config.alloy, without
+#   /api/prom; the key is an access-policy token with rules:read and rules:write, kept out of argv):
+#     read -s MIMIR_API_KEY && export MIMIR_API_KEY
+#     mimirtool rules diff --address=https://prometheus-prod-55-prod-gb-south-1.grafana.net --id=2500869 telemetry/alerts.yml
+#     mimirtool rules load --address=https://prometheus-prod-55-prod-gb-south-1.grafana.net --id=2500869 telemetry/alerts.yml
+#   The alerts then reach Grafana Cloud's Alertmanager: give it a contact point (mail, phone) there.
+#
+# Left out on purpose: the GC sweep's age (bridge_gc_last_sweep_timestamp_seconds is 0 when the
+# sweeper runs as its own unit, as on the hub) and the chain's age (a table that does not change
+# gets no new cut). Host disk and memory need node metrics, which the hub's Alloy does not collect yet.
+
+groups:
+  - name: zebridge
+    rules:
+      # ── replication: nothing reaches NATS ──────────────────────────────────────────────────
+      - alert: ZeBridgeNoSlotHolder
+        expr: absent(bridge_slot_active == 1)
+        for: 2m
+        labels: {severity: critical}
+        annotations:
+          summary: No bridge holds the replication slot
+          description: Changes stay in PostgreSQL and reach no client. With a standby, it should take the slot within wal_sender_timeout (30 s) plus its restart delay.
+          fix: systemctl status zebridge on each member; journalctl -u zebridge for the last error line.
+
+      - alert: ZeBridgeNatsDisconnected
+        expr: bridge_connected == 0
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: The bridge has lost NATS
+          description: Events wait in the ring; the bridge exits once it has been full for 30 s (bridge_queue_usage_percent).
+          fix: systemctl status nats; in a cluster, check that NATS_URL lists every member.
+
+      - alert: ZeBridgeRingFilling
+        expr: bridge_queue_usage_percent > 80
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: The bridge's event ring is {{ $value }}% full
+          description: At 100% for 30 s the bridge exits (FATAL ring full) and systemd restarts it; the slot replays what was not acknowledged.
+          fix: NATS slow or away (bridge_connected, JetStream storage). Raising BASE_BUF only delays it.
+
+      - alert: ZeBridgeSilent
+        expr: bridge_wal_confirmed_lag_bytes > 64 * 1024 * 1024
+        for: 10m
+        labels: {severity: critical}
+        annotations:
+          summary: The bridge is {{ $value | humanize1024 }}B behind the WAL it has received
+          description: The bridge receives the WAL but stops confirming it, while its process stays up (a stuck thread).
+          fix: compare pg_stat_replication's sent_lsn with the slot's confirmed_flush_lsn; a gdb backtrace, then restart.
+
+      # ── PostgreSQL ─────────────────────────────────────────────────────────────────────────
+      - alert: ZeBridgeSlotRetainsWal
+        expr: bridge_replication_slot_retained_wal_bytes > 4 * 1024 * 1024 * 1024
+        for: 15m
+        labels: {severity: warning}
+        annotations:
+          summary: Slot {{ $labels.slot }} retains {{ $value | humanize1024 }}B of WAL
+          description: Past max_slot_wal_keep_size PostgreSQL invalidates the slot, and every client reseeds. A disk with no such limit fills instead.
+          fix: an inactive slot left by a test or an old bridge is dropped with pg_drop_replication_slot; our own slot means the bridge is behind.
+
+      - alert: ZeBridgeInactiveSlot
+        expr: bridge_replication_slot_active{self="false"} == 0
+        for: 1h
+        labels: {severity: warning}
+        annotations:
+          summary: Slot {{ $labels.slot }} has had no reader for an hour
+          description: It holds WAL for nobody. Expected only for a planned standby slot.
+          fix: drop it if nothing will come back for it (SELECT pg_drop_replication_slot('{{ $labels.slot }}')).
+
+      - alert: ZeBridgeHealthPassStale
+        expr: bridge_pg_health_timestamp_seconds > 0 and time() - bridge_pg_health_timestamp_seconds > 900
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: The bridge's PostgreSQL health pass has not run for 15 minutes
+          description: It runs every SLOT_INVENTORY_SECONDS (300 s by default); the PostgreSQL metrics on the dashboards are stale.
+          fix: the bridge log for the health pass's error; PostgreSQL reachable with the reader's login?
+
+      - alert: ZeBridgeRoleConnectionsHigh
+        expr: bridge_pg_role_connections / bridge_pg_role_connection_limit > 0.8
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: Role {{ $labels.role }} uses {{ $value | humanizePercentage }} of its connection limit
+          description: At the limit, writes (zb_writer) or a restarting bridge (zb_reader) are refused with "too many connections".
+          fix: fewer ingress lanes or enrollments in flight, or raise the role's CONNECTION LIMIT (OPERATIONS, the connection budget).
+
+      - alert: ZeBridgeServerConnectionsHigh
+        expr: bridge_pg_client_connections / bridge_pg_max_connections > 0.85
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: PostgreSQL uses {{ $value | humanizePercentage }} of max_connections
+          fix: another client of the server (a pooler, a dashboard, a test) holding connections; pg_stat_activity.
+
+      - alert: ZeBridgeLongTransaction
+        expr: bridge_pg_oldest_xact_age_seconds > 600
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: A transaction has been open for {{ $value | humanizeDuration }}
+          description: It holds back vacuum, and the bridge's catalogue reads wait behind a lock it holds.
+          fix: pg_stat_activity ORDER BY xact_start; end it with pg_terminate_backend if it is stuck.
+
+      # ── data that did not reach the replicas ───────────────────────────────────────────────
+      - alert: ZeBridgeEventsDropped
+        expr: increase(bridge_dropped_events_total[10m]) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: Events of {{ $labels.table }} were dropped ({{ $labels.reason }})
+          description: A dropped row is missing from every replica; correcting the value does not replay it.
+          fix: GET /dropped for the cause; after the fix, SELECT zebridge_reseed('{{ $labels.table }}').
+
+      - alert: ZeBridgeTableDegraded
+        expr: bridge_table_degraded == 1
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: Table {{ $labels.table }} is degraded
+          fix: GET /dropped and SELECT * FROM zebridge_suspensions; OPERATIONS "Suspended tables".
+
+      - alert: ZeBridgeRefusedTables
+        expr: bridge_refused_tables > 0
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $value }} table(s) refused at registration"
+          description: Their changes are not published.
+          fix: bridge --diagnose names each one and why.
+
+      - alert: ZeBridgeRlsBlocksSnapshot
+        expr: bridge_snapshot_rls_blocked_pairs > 0
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: A row-level security policy hides rows from the generation producer
+          description: "{{ $value }} (table, tenant) pair(s) get no new snapshot: an empty full would wipe the replicas, so it is not published."
+          fix: bridge --diagnose names the policy.
+
+      - alert: ZeBridgeCdcWindowShort
+        expr: bridge_cdc_window_short == 1
+        for: 15m
+        labels: {severity: warning}
+        annotations:
+          summary: Stream {{ $labels.stream }} keeps less than two generation cadences
+          description: A client back from a pause can find no chain that covers its gap, and reseeds.
+          fix: raise CDC_MAX_AGE_SECONDS / CDC_MAX_BYTES / CDC_MAX_MSGS, or lower the cadence (OPERATIONS, Troubleshooting).
+
+      # ── the write path ─────────────────────────────────────────────────────────────────────
+      - alert: ZeBridgeMutationsFailing
+        expr: increase(bridge_mutation_verdicts_total{status="failed"}[10m]) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: Client writes are failing ({{ $value | humanize }} in 10 minutes)
+          description: A failed verdict is the database refusing for a reason other than a guard (rejected and stale are normal answers).
+          fix: the admission log (journalctl -u zebridge-admission) for the PostgreSQL error.
+
+      # ── the readings archive ───────────────────────────────────────────────────────────────
+      - alert: ZeBridgeArchiverStuck
+        # The lag is a sawtooth while the archiver flushes; stuck, it only grows: its lowest point in
+        # the last 15 minutes is above its highest in the 15 before.
+        expr: bridge_archive_lag_messages > 0 and min_over_time(bridge_archive_lag_messages[15m]) > max_over_time(bridge_archive_lag_messages[15m] offset 15m)
+        labels: {severity: warning}
+        annotations:
+          summary: Tenant {{ $labels.tenant }}'s readings have not been archived for 15 minutes
+          description: "{{ $value }} readings wait; past the stream's limits they are lost."
+          fix: journalctl -u zebridge-archiver; often the S3 store refusing writes (key revoked, bucket full).

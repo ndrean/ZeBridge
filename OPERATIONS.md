@@ -357,6 +357,8 @@ To repair, give the reader a policy the bridge recognises. For a tenant table, `
 
 Start from what you see. Each row names the check and the rule behind it.
 
+To be told rather than to look: [`telemetry/alerts.yml`](telemetry/alerts.yml) holds alert rules on the bridge's metrics (Prometheus format, for Prometheus, Grafana Cloud or vmalert), each with its first fix; `promtool test rules telemetry/alerts.test.yml` tests them.
+
 | you see | check | usually |
 | --- | --- | --- |
 | the bridge exits with `pgoutput decode failed` and stops at the same WAL position on every start | the log line: message tag, size, WAL position, slot, last acknowledged LSN; `pg_replication_slots` for the slot's retained WAL | the bridge stopped before confirming the undecodable change. Preserve the slot and monitor retained WAL and free disk space while deploying a corrected bridge. Resume on the same slot. Advancing or dropping it can discard the changes needed for replay |

@@ -1,0 +1,218 @@
+# promtool test rules telemetry/alerts.test.yml — each alert fires on its symptom and stays quiet
+# on the healthy shape next to it (a standby beside the slot holder, a flushing archiver, …).
+rule_files: [alerts.yml]
+evaluation_interval: 1m
+
+tests:
+  # the slot holder dies; a standby that never held it does not count, the one that takes over clears it
+  - interval: 1m
+    input_series:
+      - {series: 'bridge_slot_active{instance="a"}', values: '1x4 _x20'}
+      - {series: 'bridge_slot_active{instance="b"}', values: '0x14 1x10'}
+    alert_rule_test:
+      - {eval_time: 3m, alertname: ZeBridgeNoSlotHolder, exp_alerts: []}
+      # no staleness marker in a test: the dead series counts for the 5-minute lookback
+      - eval_time: 13m
+        alertname: ZeBridgeNoSlotHolder
+        exp_alerts:
+          - exp_labels: {severity: critical}
+            exp_annotations:
+              description: "Changes stay in PostgreSQL and reach no client. With a standby, it should take the slot within wal_sender_timeout (30 s) plus its restart delay."
+              fix: "systemctl status zebridge on each member; journalctl -u zebridge for the last error line."
+              summary: "No bridge holds the replication slot"
+      - {eval_time: 18m, alertname: ZeBridgeNoSlotHolder, exp_alerts: []}
+
+  - interval: 1m
+    input_series:
+      - {series: 'bridge_connected', values: '1x3 0x5'}
+      - {series: 'bridge_queue_usage_percent', values: '10x3 85x5'}
+    alert_rule_test:
+      - {eval_time: 3m, alertname: ZeBridgeNatsDisconnected, exp_alerts: []}
+      - eval_time: 6m
+        alertname: ZeBridgeNatsDisconnected
+        exp_alerts:
+          - exp_labels: {severity: critical}
+            exp_annotations:
+              description: "Events wait in the ring; the bridge exits once it has been full for 30 s (bridge_queue_usage_percent)."
+              fix: "systemctl status nats; in a cluster, check that NATS_URL lists every member."
+              summary: "The bridge has lost NATS"
+      - {eval_time: 3m, alertname: ZeBridgeRingFilling, exp_alerts: []}
+      - eval_time: 6m
+        alertname: ZeBridgeRingFilling
+        exp_alerts:
+          - exp_labels: {severity: critical}
+            exp_annotations:
+              description: "At 100% for 30 s the bridge exits (FATAL ring full) and systemd restarts it; the slot replays what was not acknowledged."
+              fix: "NATS slow or away (bridge_connected, JetStream storage). Raising BASE_BUF only delays it."
+              summary: "The bridge's event ring is 85% full"
+
+  # received but not confirmed: 100 MiB for 10 minutes; a burst of 2 minutes is not
+  - interval: 1m
+    input_series:
+      - {series: 'bridge_wal_confirmed_lag_bytes{instance="burst"}', values: '0 104857600x2 0x20'}
+      - {series: 'bridge_wal_confirmed_lag_bytes{instance="stuck"}', values: '0 104857600x20'}
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: ZeBridgeSilent
+        exp_alerts:
+          - exp_labels: {severity: critical, instance: stuck}
+            exp_annotations:
+              description: "The bridge receives the WAL but stops confirming it, while its process stays up (a stuck thread)."
+              fix: "compare pg_stat_replication's sent_lsn with the slot's confirmed_flush_lsn; a gdb backtrace, then restart."
+              summary: "The bridge is 100MiB behind the WAL it has received"
+
+  - interval: 1m
+    input_series:
+      - {series: 'bridge_replication_slot_retained_wal_bytes{slot="zb_slot",self="true"}', values: '56x30'}
+      - {series: 'bridge_replication_slot_retained_wal_bytes{slot="zb_crash",self="false"}', values: '5000000000x30'}
+      - {series: 'bridge_replication_slot_active{slot="zb_slot",self="true"}', values: '1x90'}
+      - {series: 'bridge_replication_slot_active{slot="zb_crash",self="false"}', values: '0x90'}
+      - {series: 'bridge_replication_slot_active{slot="standby",self="false"}', values: '0x30 1x60'}
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: ZeBridgeSlotRetainsWal
+        exp_alerts:
+          - exp_labels: {severity: warning, slot: zb_crash, self: "false"}
+            exp_annotations:
+              description: "Past max_slot_wal_keep_size PostgreSQL invalidates the slot, and every client reseeds. A disk with no such limit fills instead."
+              fix: "an inactive slot left by a test or an old bridge is dropped with pg_drop_replication_slot; our own slot means the bridge is behind."
+              summary: "Slot zb_crash retains 4.657GiB of WAL"
+      - eval_time: 75m
+        alertname: ZeBridgeInactiveSlot
+        exp_alerts:
+          - exp_labels: {severity: warning, slot: zb_crash, self: "false"}
+            exp_annotations:
+              description: "It holds WAL for nobody. Expected only for a planned standby slot."
+              fix: "drop it if nothing will come back for it (SELECT pg_drop_replication_slot('zb_crash'))."
+              summary: "Slot zb_crash has had no reader for an hour"
+
+  # time() is the evaluation time: a pass at 60 s is stale from 17 minutes, firing 5 minutes later;
+  # 0 (no pass yet, a bridge just started) never fires
+  - interval: 1m
+    input_series:
+      - {series: 'bridge_pg_health_timestamp_seconds{instance="old"}', values: '60x30'}
+      - {series: 'bridge_pg_health_timestamp_seconds{instance="new"}', values: '0x30'}
+    alert_rule_test:
+      - {eval_time: 18m, alertname: ZeBridgeHealthPassStale, exp_alerts: []}
+      - eval_time: 25m
+        alertname: ZeBridgeHealthPassStale
+        exp_alerts:
+          - exp_labels: {severity: warning, instance: old}
+            exp_annotations:
+              description: "It runs every SLOT_INVENTORY_SECONDS (300 s by default); the PostgreSQL metrics on the dashboards are stale."
+              fix: "the bridge log for the health pass's error; PostgreSQL reachable with the reader's login?"
+              summary: "The bridge's PostgreSQL health pass has not run for 15 minutes"
+
+  - interval: 1m
+    input_series:
+      - {series: 'bridge_pg_role_connections{role="zb_writer"}', values: '40x10'}
+      - {series: 'bridge_pg_role_connection_limit{role="zb_writer"}', values: '45x10'}
+      - {series: 'bridge_pg_role_connections{role="zb_reader"}', values: '2x10'}
+      - {series: 'bridge_pg_role_connection_limit{role="zb_reader"}', values: '10x10'}
+      - {series: 'bridge_pg_client_connections', values: '55x10'}
+      - {series: 'bridge_pg_max_connections', values: '60x10'}
+      - {series: 'bridge_pg_oldest_xact_age_seconds', values: '0 700x10'}
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: ZeBridgeRoleConnectionsHigh
+        exp_alerts:
+          - exp_labels: {severity: warning, role: zb_writer}
+            exp_annotations:
+              description: "At the limit, writes (zb_writer) or a restarting bridge (zb_reader) are refused with \"too many connections\"."
+              fix: "fewer ingress lanes or enrollments in flight, or raise the role's CONNECTION LIMIT (OPERATIONS, the connection budget)."
+              summary: "Role zb_writer uses 88.89% of its connection limit"
+      - eval_time: 8m
+        alertname: ZeBridgeServerConnectionsHigh
+        exp_alerts:
+          - exp_labels: {severity: warning}
+            exp_annotations:
+              fix: "another client of the server (a pooler, a dashboard, a test) holding connections; pg_stat_activity."
+              summary: "PostgreSQL uses 91.67% of max_connections"
+      - eval_time: 8m
+        alertname: ZeBridgeLongTransaction
+        exp_alerts:
+          - exp_labels: {severity: warning}
+            exp_annotations:
+              description: "It holds back vacuum, and the bridge's catalogue reads wait behind a lock it holds."
+              fix: "pg_stat_activity ORDER BY xact_start; end it with pg_terminate_backend if it is stuck."
+              summary: "A transaction has been open for 11m 40s"
+
+  # a counter that moves fires; one that stays still (since boot) does not
+  - interval: 1m
+    input_series:
+      - {series: 'bridge_dropped_events_total{table="orders",reason="tenant_unusable"}', values: '0x5 3x10'}
+      - {series: 'bridge_dropped_events_total{table="items",reason="tenant_missing"}', values: '7x15'}
+      - {series: 'bridge_mutation_verdicts_total{status="failed"}', values: '0x5 2x10'}
+      - {series: 'bridge_mutation_verdicts_total{status="rejected"}', values: '0x5 50x10'}
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: ZeBridgeEventsDropped
+        exp_alerts:
+          - exp_labels: {severity: warning, table: orders, reason: tenant_unusable}
+            exp_annotations:
+              description: "A dropped row is missing from every replica; correcting the value does not replay it."
+              fix: "GET /dropped for the cause; after the fix, SELECT zebridge_reseed('orders')."
+              summary: "Events of orders were dropped (tenant_unusable)"
+      - eval_time: 8m
+        alertname: ZeBridgeMutationsFailing
+        exp_alerts:
+          - exp_labels: {severity: warning, status: failed}
+            exp_annotations:
+              description: "A failed verdict is the database refusing for a reason other than a guard (rejected and stale are normal answers)."
+              fix: "the admission log (journalctl -u zebridge-admission) for the PostgreSQL error."
+              summary: "Client writes are failing (2 in 10 minutes)"
+
+  - interval: 1m
+    input_series:
+      - {series: 'bridge_table_degraded{table="orders"}', values: '0 1x10'}
+      - {series: 'bridge_refused_tables', values: '0 2x10'}
+      - {series: 'bridge_snapshot_rls_blocked_pairs', values: '0 1x10'}
+      - {series: 'bridge_cdc_window_short{stream="CDC_acme"}', values: '1x20'}
+      - {series: 'bridge_cdc_window_short{stream="CDC_PUBLIC"}', values: '0x20'}
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: ZeBridgeTableDegraded
+        exp_alerts:
+          - exp_labels: {severity: warning, table: orders}
+            exp_annotations:
+              fix: "GET /dropped and SELECT * FROM zebridge_suspensions; OPERATIONS \"Suspended tables\"."
+              summary: "Table orders is degraded"
+      - eval_time: 8m
+        alertname: ZeBridgeRefusedTables
+        exp_alerts:
+          - exp_labels: {severity: warning}
+            exp_annotations:
+              description: "Their changes are not published."
+              fix: "bridge --diagnose names each one and why."
+              summary: "2 table(s) refused at registration"
+      - eval_time: 8m
+        alertname: ZeBridgeRlsBlocksSnapshot
+        exp_alerts:
+          - exp_labels: {severity: warning}
+            exp_annotations:
+              description: "1 (table, tenant) pair(s) get no new snapshot: an empty full would wipe the replicas, so it is not published."
+              fix: "bridge --diagnose names the policy."
+              summary: "A row-level security policy hides rows from the generation producer"
+      - eval_time: 18m
+        alertname: ZeBridgeCdcWindowShort
+        exp_alerts:
+          - exp_labels: {severity: warning, stream: CDC_acme}
+            exp_annotations:
+              description: "A client back from a pause can find no chain that covers its gap, and reseeds."
+              fix: "raise CDC_MAX_AGE_SECONDS / CDC_MAX_BYTES / CDC_MAX_MSGS, or lower the cadence (OPERATIONS, Troubleshooting)."
+              summary: "Stream CDC_acme keeps less than two generation cadences"
+
+  # flushing every 5 minutes: a sawtooth that never fires; stuck: a ramp that does
+  - interval: 1m
+    input_series:
+      - {series: 'bridge_archive_lag_messages{tenant="acme"}', values: '0 100 200 300 400 0 100 200 300 400 0 100 200 300 400 0 100 200 300 400 0 100 200 300 400 0 100 200 300 400 0 100 200 300 400'}
+      - {series: 'bridge_archive_lag_messages{tenant="globex"}', values: '0+100x35'}
+    alert_rule_test:
+      - eval_time: 34m
+        alertname: ZeBridgeArchiverStuck
+        exp_alerts:
+          - exp_labels: {severity: warning, tenant: globex}
+            exp_annotations:
+              description: "3400 readings wait; past the stream's limits they are lost."
+              fix: "journalctl -u zebridge-archiver; often the S3 store refusing writes (key revoked, bucket full)."
+              summary: "Tenant globex's readings have not been archived for 15 minutes"
