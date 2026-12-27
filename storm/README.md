@@ -29,3 +29,37 @@ python3 -m venv .venv && .venv/bin/pip install zebridge
 - **Markers** (`--markers S`): for S seconds, client 0 writes one row a second and every client records when each arrives. Restart NATS on the server during that time (`docker compose restart nats`): each client's longest gap is how long it took to come back.
 
 It prints the median, the 95th percentile and the slowest time to synced, the marker latency, the longest gap per client, and the process's memory per client. `--json FILE` keeps every number.
+
+## Soak
+
+[soak.py](soak.py) is the other kind of test: not a storm on a throwaway server, but a small steady load on the hub in use, left running for a week. 50 clients in tenant `soak`; client 0 writes one row a second (updates, inserts and soft deletes, so the row count stays level); every hour, 3 readers are closed and opened again (one with its replica deleted, so it seeds again), and every replica must reach the writer's rows within 2 minutes. One JSON line per check goes to `soak.jsonl`; a check that fails prints `✗` and the ids that differ. JWT renewal happens on its own, once a day per client.
+
+It runs on **another machine** (a small VPS), never on the hub's: load clients on the hub ran it out of memory once. On the hub it adds 50 connections, their consumers and one write a second. `scripts/scenarios/soak_smoke.py` runs it on a private stack in a few minutes, and proves that a damaged replica is reported.
+
+Once, on the Mac, against the hub's database (prove which one first: `SELECT system_identifier FROM pg_control_system()`; the publication is the bridge's `BRIDGE_CDC_PUBLICATION`, `SELECT pubname FROM pg_publication`):
+
+```sh
+set -a; . ./.env.supabase; set +a
+psql "$SB_ADMIN_URL" -v ON_ERROR_STOP=1 -v pub=my_pub -v tenant=soak -v rows=1000 -f storm/setup.sql
+(umask 077; psql "$SB_ADMIN_URL" -XAtc "SELECT zebridge_invite('soak-' || lpad(i::text, 4, '0'), 'soak', interval '1 day') FROM generate_series(1, 50) AS i" > soak-codes.txt)
+```
+
+On the load machine (Debian or Ubuntu, Python 3.11 or later), as root, then the enrollment through the hub's proxy:
+
+```sh
+useradd -m soak && sudo -u soak mkdir -m 700 /home/soak/storm
+scp storm/storm.py storm/soak.py storm/zb-soak.service soak-codes.txt root@LOAD:/home/soak/storm/ && rm soak-codes.txt   # from the Mac
+chown -R soak: /home/soak/storm && cd /home/soak/storm
+sudo -u soak python3 -m venv .venv && sudo -u soak .venv/bin/pip install -q zebridge==0.3.7   # the hub's version: bridge --version
+sudo -u soak .venv/bin/python storm.py enroll soak-codes.txt ids --bridge https://bridge.zebridge.eu --parallel 2 && rm soak-codes.txt
+install -m 0644 zb-soak.service /etc/systemd/system/ && systemctl daemon-reload && systemctl enable --now zb-soak
+journalctl -u zb-soak -f
+```
+
+While it runs: Grafana's memory panels for the bridge and nats-server (flat, or creeping?), slot lag, the alerts. To compare the writer with PostgreSQL by hand, the md5 of a check line is this query's, run at the time of a check:
+
+```sql
+SELECT md5(string_agg(id || ':' || note, ',' ORDER BY id COLLATE "C")) FROM storm_items WHERE tenant_id = 'soak' AND deleted_at IS NULL;
+```
+
+At the end: `systemctl stop zb-soak` on the load machine (it also stops it at any moment), then on the hub revoke the 50 principals (`bridge --revoke soak-0001` … `soak-0050`, with the administrator's environment as for any revocation, OPERATIONS) and delete the rows: `DELETE FROM storm_items WHERE tenant_id = 'soak'`.

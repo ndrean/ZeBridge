@@ -1,0 +1,19 @@
+# The soak (soak.py), on the LOAD machine, never on the hub's. README "Soak".
+#   sudo install -m 0644 zb-soak.service /etc/systemd/system/ && sudo systemctl daemon-reload && sudo systemctl enable --now zb-soak
+# Stop it at any time: sudo systemctl stop zb-soak
+[Unit]
+Description=ZeBridge soak: 50 clients and a steady write against the hub
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=soak
+WorkingDirectory=/home/soak/storm
+ExecStart=/home/soak/storm/.venv/bin/python soak.py run ids --bridge https://bridge.zebridge.eu --out soak.jsonl
+# The hub is reached over the network only; this bounds the load machine (about 9 MB a client).
+MemoryMax=2G
+Restart=on-failure
+RestartSec=60
+
+[Install]
+WantedBy=multi-user.target
