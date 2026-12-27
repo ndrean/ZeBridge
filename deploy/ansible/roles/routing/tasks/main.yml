@@ -24,6 +24,29 @@
         group: "59999"
         mode: "0775"
 
+    # The tar is git-ignored (290 MB): a checkout without it keeps the server's copy, and only
+    # a server with no tiles at all stops the play.
+    - name: The routing tiles on this machine
+      ansible.builtin.stat:
+        path: "{{ zb_routing_tiles }}/valhalla_tiles.tar"
+        get_checksum: false
+      delegate_to: localhost
+      become: false
+      register: routing_tiles_local
+
+    - name: The routing tiles on the server
+      ansible.builtin.stat:
+        path: /opt/zebridge-routing/custom_files/valhalla_tiles.tar
+        get_checksum: false
+      register: routing_tiles_server
+      when: not routing_tiles_local.stat.exists
+
+    - name: Tiles from somewhere
+      ansible.builtin.assert:
+        that: routing_tiles_local.stat.exists or routing_tiles_server.stat.exists
+        fail_msg: "No valhalla_tiles.tar here ({{ zb_routing_tiles }}) nor on the server: build the tiles (examples/08-map/valhalla) or copy them from a server that has them."
+        quiet: true
+
     - name: The routing tiles
       ansible.builtin.copy:
         src: "{{ zb_routing_tiles }}/valhalla_tiles.tar"
@@ -32,6 +55,7 @@
         group: "59999"
         mode: "0664"
       notify: Recreate valhalla
+      when: routing_tiles_local.stat.exists
 
     # Copied once: the image rewrites fields of it at every start (its thread count among
     # them, from the machine's), so a copy on every run would undo that rewrite, count as
