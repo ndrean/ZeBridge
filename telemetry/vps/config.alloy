@@ -110,17 +110,37 @@ loki.relabel "journal" {
 
 loki.source.journal "zebridge" {
   // only these units, and only what happens from now on
-  matches       = "_SYSTEMD_UNIT=nats.service _SYSTEMD_UNIT=zebridge.service _SYSTEMD_UNIT=zebridge-sweeper.service _SYSTEMD_UNIT=airports.service _SYSTEMD_UNIT=routing.service"
+  matches       = "_SYSTEMD_UNIT=nats.service _SYSTEMD_UNIT=zebridge.service _SYSTEMD_UNIT=zebridge-sweeper.service _SYSTEMD_UNIT=zebridge-admission.service _SYSTEMD_UNIT=airports.service _SYSTEMD_UNIT=routing.service"
   max_age       = "1h"
   relabel_rules = loki.relabel.journal.rules
   labels        = {environment = "production"}
   forward_to    = [loki.process.zebridge.receiver]
 }
 
+// systemd's own lines about those units (`zebridge.service: Failed with result 'timeout'.`): written
+// by PID 1, so _SYSTEMD_UNIT is init.scope and the unit is in UNIT. Alloy ANDs matches on different
+// fields and has no OR between them, hence a second source. The unit label is UNIT's, so the
+// stages below give these lines the same service label (telemetry/log-alerts.yml).
+loki.relabel "systemd" {
+  forward_to = []
+  rule {
+    source_labels = ["__journal_unit"]
+    target_label  = "unit"
+  }
+}
+
+loki.source.journal "systemd" {
+  matches       = "_SYSTEMD_UNIT=init.scope UNIT=nats.service UNIT=zebridge.service UNIT=zebridge-sweeper.service UNIT=zebridge-admission.service"
+  max_age       = "1h"
+  relabel_rules = loki.relabel.systemd.rules
+  labels        = {environment = "production", source = "systemd"}
+  forward_to    = [loki.process.zebridge.receiver]
+}
+
 loki.process "zebridge" {
   // the unit names the service, with the labels the dev stack uses
   stage.match {
-    selector = "{unit=~\"zebridge(-sweeper)?.service\"}"
+    selector = "{unit=~\"zebridge(-sweeper|-admission)?.service\"}"
     stage.static_labels {
       values = {service = "cdc-bridge"}
     }
