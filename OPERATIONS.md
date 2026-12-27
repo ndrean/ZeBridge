@@ -110,7 +110,8 @@ The reference for running ZeBridge: the CLI, the doctor (`--diagnose`), what nee
   --revoke --key U… --conf PATH  Revoke one user key: a minted identity (the `user key`
                   a mint printed) or leaked creds. OPERATOR_SEED and ZB_ACCOUNT_PUB; the
                   account's revocations only grow. With ADMIN_DATABASE_URL, an enrolled
-                  device's key is also marked in PostgreSQL, so /renew refuses it
+                  device's key is also marked in PostgreSQL, so /renew refuses it. With
+                  SYS_SEED and NATS_URL (every member), sent to every server of a cluster
   --view-slots    Every replication slot on the server: active, pid, LSNs, retained WAL
   --view-slot <slot>  The same for one slot
   --drop-slot <slot>  Drop an INACTIVE slot (frees its retained WAL). Needs

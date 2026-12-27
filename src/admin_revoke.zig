@@ -261,7 +261,9 @@ fn amendRevocations(conn: ?*c.PGconn, init: *const std.process.Init, op_seed: []
     const jwt_start = at + needle.len - 2;
     var jwt_end = jwt_start;
     while (jwt_end < conf.len and (std.ascii.isAlphanumeric(conf[jwt_end]) or conf[jwt_end] == '.' or conf[jwt_end] == '_' or conf[jwt_end] == '-')) jwt_end += 1;
-    const old_jwt = conf[jwt_start..jwt_end];
+    // Built on the account as this machine runs it: a newer JWT the full resolver stored (a push
+    // from another member) carries revocations the preload lacks, and they must not be dropped.
+    const old_jwt = @import("account_trust.zig").currentAccountJwt(a, init.io, conf, account_pub) catch conf[jwt_start..jwt_end];
 
     var it = std.mem.splitScalar(u8, old_jwt, '.');
     _ = it.next();
@@ -332,20 +334,38 @@ fn amendRevocations(conn: ?*c.PGconn, init: *const std.process.Init, op_seed: []
     const new_jwt = jwt_mint.signClaims(a, &op_kp, pre, "__JTI__") catch return 1;
 
     const new_conf = std.mem.concat(a, u8, &.{ conf[0..jwt_start], new_jwt, conf[jwt_end..] }) catch return 1;
-    var f = std.Io.Dir.cwd().createFile(init.io, conf_path, .{}) catch return 1;
-    defer f.close(init.io);
-    f.writeStreamingAll(init.io, new_conf) catch return 1;
+    @import("atomic_file.zig").write(init.io, conf_path, new_conf, .default_file) catch |err| {
+        out("🔴 could not write {s} ({s}): it is left as it was\n", .{ conf_path, @errorName(err) });
+        return 1;
+    };
 
     if (extra) |k| out("✅ key {s} revoked in the account JWT ({s})\n", .{ k, account_pub });
+    out("✅ FULL revocation written: {d} revoked key(s) in the account JWT ({d} it already held); {s} amended in place\n", .{ revoked.count(), from_jwt, conf_path });
+
+    // Every member of a cluster: the conf above is only this machine's (account_push.zig).
+    const env = init.minimal.environ;
+    if (env.getPosix("SYS_SEED")) |sys_seed| {
+        const url = env.getPosix("NATS_URL") orelse {
+            out("🔴 SYS_SEED is set but NATS_URL is not: name every member of the cluster, comma-separated\n", .{});
+            return 1;
+        };
+        const o = @import("account_push.zig").push(a, init.io, url, env.getPosix("NATS_TLS_CA"), sys_seed, new_jwt) catch |err| {
+            out("🔴 could not send the new account to NATS ({s}): reload this server, and run the revocation again once NATS answers\n", .{@errorName(err)});
+            return 1;
+        };
+        if (!@import("account_push.zig").report(o, "revocation")) return 1;
+        out("   The live sessions of the revoked keys are closed. A leaf checks devices against its own copy: leaf.yml (or its trust supervisor) refreshes it.\n", .{});
+        return 0;
+    }
     out(
-        \\✅ FULL revocation written: {d} revoked key(s) in the account JWT ({d} it already held)
-        \\   {s} amended in place. Now reload the server and the live session is kicked
-        \\   with "Authentication Revoked":
+        \\   Now reload this server and the live session is kicked with "Authentication Revoked":
         \\     nats-server --signal reload
+        \\   ⚠️  In a cluster, the other members still run the old account: set SYS_SEED (from
+        \\   operator.store) and NATS_URL (every member) and run it again, to send it to all of them.
         \\   A leaf node checks the devices against its own copy: refresh its trust.conf too
         \\   (deploy/ansible/leaf.yml does it on every run).
         \\
-    , .{ revoked.count(), from_jwt, conf_path });
+    , .{});
     return 0;
 }
 

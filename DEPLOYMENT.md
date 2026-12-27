@@ -182,7 +182,7 @@ The preferred topology is the daemon colocated with the NATS server over TLS (as
 
 **Multiple instances**: possible, not recommended yet; see [Running the Bridge](#running-the-bridge).
 
-**A NATS cluster**: three nats-servers joined by routes, so that the hub survives the loss of one. Set `NATS_REPLICAS=3` for the bridge and for admission: every stream, KV bucket and object store then keeps three copies, and the streams that already exist are changed at the bridge's next boot. With `NATS_REPLICAS` above the cluster's size, or on a lone server, the bridge refuses to start. List the three members in `NATS_URL` (the local one first) and in `ENROLL_NATS_URL`, comma-separated: the bridge, admission and the clients then move to another member when theirs is lost. Each member's `cluster` block needs `no_advertise: true`, so that enrolled clients keep the server list they were given. Run a bridge, admission and the sweeper on two members with the same units: the second bridge exits while the first holds the replication slot, and `Restart=on-failure` starts it again until the slot is free. After a power loss, PostgreSQL frees the slot once `wal_sender_timeout` has passed: the init SQL sets it to 30 s on the reader role (a role's setting wins over `postgresql.conf`), so the standby bridge takes over in about 35 s. The standby sweeper takes the sweeper lock about a minute after the other machine dies, through the keepalives the init SQL sets on the writer role (`storm/cluster/sweeper_handover.sh`). `storm/cluster/` holds a rehearsal kit for three machines. Tested by `scripts/scenarios/stream_replicas.py`.
+**A NATS cluster**: three nats-servers joined by routes, so that the hub survives the loss of one. Set `NATS_REPLICAS=3` for the bridge and for admission: every stream, KV bucket and object store then keeps three copies, and the streams that already exist are changed at the bridge's next boot. With `NATS_REPLICAS` above the cluster's size, or on a lone server, the bridge refuses to start. List the three members in `NATS_URL` (the local one first) and in `ENROLL_NATS_URL`, comma-separated: the bridge, admission and the clients then move to another member when theirs is lost. Each member's `cluster` block needs `no_advertise: true`, so that enrolled clients keep the server list they were given. Run a bridge, admission and the sweeper on two members with the same units: the second bridge exits while the first holds the replication slot, and `Restart=on-failure` starts it again until the slot is free. After a power loss, PostgreSQL frees the slot once `wal_sender_timeout` has passed: the init SQL sets it to 30 s on the reader role (a role's setting wins over `postgresql.conf`), so the standby bridge takes over in about 35 s. A revocation, an `--update` and a `--rotate-client-key` reach the three members when given every member in `NATS_URL` (and `SYS_SEED` from `operator.store` for `--revoke`): each server keeps the newest account JWT, and a member that was down catches up within two minutes ([SECURITY.md, Revocation](SECURITY.md#revocation--the-three-clocks)). Without it, only the conf named is amended. The standby sweeper takes the sweeper lock about a minute after the other machine dies, through the keepalives the init SQL sets on the writer role (`storm/cluster/sweeper_handover.sh`). `storm/cluster/` holds a rehearsal kit for three machines. Tested by `scripts/scenarios/stream_replicas.py`.
 
 ## A standby for the reads
 
@@ -575,7 +575,7 @@ A **trusted machine** is any machine you control, your laptop for example, with 
 
   ```sh
   bridge --init-nats --rotate-client-key --dir /etc/zebridge --store /path/to/operator.store
-  nats-server --signal reload
+  nats-server --signal reload  # or NATS_URL=<every member> on the line above: sent to all of them
   systemctl restart zebridge   # the bridge must start with the new ZB_SIGNING_SEED
   ```
 
@@ -600,7 +600,7 @@ Two settings in `.env.bridge` bound each tenant's readings stream; a full stream
 
 ```sh
 bridge --init-nats --update --dir /etc/zebridge --store /path/to/operator.store
-nats-server --signal reload
+nats-server --signal reload   # or NATS_URL=<every member> on the line above: sent to all of them
 ```
 
 🔔 On a Debian server, run the bridge as root by its full path, `sudo /usr/bin/bridge …`: root's `PATH` finds iproute2's network tool `/usr/sbin/bridge` first, which answers `Option "-init-nats" is unknown`.

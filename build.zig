@@ -30,6 +30,9 @@ fn linkLibpq(compile: *std.Build.Step.Compile, b: *std.Build, prefix: []const u8
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+    // ThreadSanitizer for the bridge and the NATS client it links (-Dtsan=true, a separate -p):
+    // a check run, never a release build.
+    const tsan = b.option(bool, "tsan", "Build the bridge with ThreadSanitizer") orelse false;
 
     const default_prefix: []const u8 = if (builtin.os.tag == .macos)
         "/opt/homebrew/opt/libpq"
@@ -118,6 +121,10 @@ pub fn build(b: *std.Build) void {
     mod.addAnonymousImport("init_core_sql", .{ .root_source_file = b.path("init.core.template.sql") });
     mod.addAnonymousImport("init_write_sql", .{ .root_source_file = b.path("init.write.template.sql") });
 
+    if (tsan) {
+        mod.sanitize_thread = true;
+        nats_mod.sanitize_thread = true;
+    }
     const exe = b.addExecutable(.{
         .name = "bridge",
         .root_module = b.createModule(.{
@@ -125,6 +132,7 @@ pub fn build(b: *std.Build) void {
 
             .target = target,
             .optimize = optimize,
+            .sanitize_thread = if (tsan) true else null,
 
             .imports = &.{
                 .{ .name = "bridge", .module = mod },

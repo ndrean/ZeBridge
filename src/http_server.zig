@@ -869,7 +869,9 @@ pub const Server = struct {
         const conf = std.Io.Dir.cwd().readFileAlloc(self.io, path, self.allocator, .limited(1 << 20)) catch
             return http_respond.respond(req, "Account claims unavailable\n", .{ .status = .service_unavailable });
         defer self.allocator.free(conf);
-        const jwt = @import("account_trust.zig").accountJwt(conf, ctx.account_pub) catch
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        const jwt = @import("account_trust.zig").currentAccountJwt(arena.allocator(), self.io, conf, ctx.account_pub) catch
             return http_respond.respond(req, "Account claims unavailable\n", .{ .status = .service_unavailable });
         const body = try std.json.Stringify.valueAlloc(self.allocator, .{ .account = ctx.account_pub, .jwt = jwt }, .{});
         defer self.allocator.free(body);

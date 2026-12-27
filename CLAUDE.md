@@ -27,6 +27,7 @@ with the same words in the log lines, because the scenarios grep them.
 zig build                                   # the bridge (add -Doptimize=ReleaseFast for the scenarios)
 zig build test --summary all                # bridge unit tests (a few need a live PostgreSQL / are skipped)
 zig build archiver test-archiver                # the native readings archiver (Debug: leaks are reported) and its unit tests
+zig build -Dtsan=true -p zig-out-tsan       # the bridge with ThreadSanitizer (a check run, never a release)
 cd libzb && zig build test --summary all    # libzb unit tests
 cd libzb && zig build -Doptimize=ReleaseFast                       # libzb/zig-out/lib/libzbcore.so
 cd libzb && zig build -Doptimize=ReleaseFast -Dtest-faults=true -p zig-out-faults   # fault-hook build (see below)
@@ -74,6 +75,8 @@ lists only what differs.
   the wasm decoder, no leak in a Debug build); a bare nats-server and a local S3 on :8333.
 
 - `walls.py` — the fixed limits at their edge, in bytes (the longest supported tenant and table, a tenant over the limit refused by the database / dropped and counted, `--diagnose` on stored values, an error escaping the loop ends the process, SIGTERM on an idle bridge); case E needs the bridge fault build (`-Dtest-faults=true -p zig-out-faults`, hook `ZB_TEST_LOOP_ERROR`).
+
+- `revoke_cluster.py` — a revocation in a three-member NATS cluster (push to every member, a member down, a stale conf); F2 needs the bridge fault build (hook `ZB_TEST_WRITE_CRASH`: a crash half way through writing a conf, which `atomic_file.zig` must survive).
 
 - `decode_fatal.py` — a pgoutput message the bridge cannot decode stops it and the slot keeps the change; the same slot without the fault replays it (bridge fault build, hook `ZB_TEST_DECODE_FAIL`).
 

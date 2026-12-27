@@ -660,7 +660,17 @@ you to reload. The map only grows: revoking B can never un-revoke A, nor a key r
 `--key`. On the reload the live session is KICKED and a
 reconnect with the dead token is refused. /enroll records every key at the door
 (`zebridge_principal_keys`, same transaction as the redemption) precisely so this map
-can always be built. Without the operator seed at hand, the command does everything
+can always be built. **Every member of a cluster:** the conf alone is one server's copy.
+Given `SYS_SEED` (from `operator.store`) and every member in `NATS_URL`, the command also
+sends the new account JWT on `$SYS.REQ.CLAIMS.UPDATE`, as a system-account user it makes
+for five minutes, and reports how many servers stored it; there is nothing to reload. Each
+server keeps the newest account JWT it has seen (the generated conf's full resolver, its
+directory `nats-data/jwt`), so a member that was down takes it from the others within two
+minutes of being back, a restart keeps it, and an older JWT sent later is refused. A member
+that refuses it is a 🔴; one that did not answer is a warning. A later `--revoke`, `--update`
+or `--rotate-client-key` builds on the newest JWT this machine holds, so a revocation sent
+from another member is never dropped (`scripts/scenarios/revoke_cluster.py`).
+Without the operator seed at hand, the command does everything
 DB-reachable and prints how to escalate — partial is a fallback dictated by the
 credentials present, never a choice. The TTL remains the passive bound: size
 `ENROLL_JWT_TTL_SECONDS` to the exposure you tolerate between revocation and reload.
