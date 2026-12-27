@@ -156,6 +156,18 @@
         label: "{{ item.stdout | default(item.item) }}"
       when: not ansible_check_mode
 
+    # Before any `nats-server -t`: run as root, the test creates the resolver's directory if it is
+    # missing, root's and 0700, and nats-server (user nats) then cannot read its account and does
+    # not start (the hub, 2026-12-27, upgrading to 0.3.8).
+    - name: The resolver's directory, nats's
+      ansible.builtin.file:
+        path: /etc/zebridge/nats-data/jwt
+        state: directory
+        owner: nats
+        group: nats
+        mode: "0700"
+      when: not ansible_check_mode
+
     - name: The full resolver (each server keeps the newest account JWT; --revoke reaches every member)
       ansible.builtin.lineinfile:
         path: /etc/zebridge/nats-server.conf

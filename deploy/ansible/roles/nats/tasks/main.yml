@@ -40,6 +40,17 @@
     group: nats
     mode: "0750"
 
+# Before any `nats-server -t`: run as root, the test creates the resolver's directory if it is
+# missing, root's and 0700, and nats-server (user nats) then cannot read its account and does
+# not start (the hub, 2026-12-27, upgrading to 0.3.8).
+- name: The resolver's directory, nats's
+  ansible.builtin.file:
+    path: /etc/zebridge/nats-data/jwt
+    state: directory
+    owner: nats
+    group: nats
+    mode: "0700"
+
 # nats-server 2.15 caps each stream at 1000 consumers unless the conf sets a limit; every
 # device holds consumers on each stream it reads. A conf from before the bridge wrote the
 # limit gains it here (a new one has it already).
