@@ -3356,6 +3356,7 @@ fn reconcileCdcStreams(
 // file with tests is listed so none is left out again.
 test {
     _ = @import("account_trust.zig");
+    _ = @import("account_push.zig");
     _ = @import("admin_revoke.zig");
     _ = @import("array.zig");
     _ = @import("batch_publisher.zig");

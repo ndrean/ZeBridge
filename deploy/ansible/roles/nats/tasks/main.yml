@@ -63,6 +63,19 @@
   when: nats_conf is not search('(?m)^ *sync_interval:')
   notify: Restart nats
 
+# A conf from before the bridge wrote it keeps one copy of the account per server: a
+# revocation sent to the cluster would not stay on a member's restart. A resolver's type is
+# not reloadable.
+- name: The full resolver (each server keeps the newest account JWT; --revoke reaches every member)
+  ansible.builtin.lineinfile:
+    path: /etc/zebridge/nats-server.conf
+    regexp: '^resolver: [{] type: full,'
+    # At the end: the last `resolver:` applies, and the trust lines a leaf copies keep MEMORY.
+    line: 'resolver: { type: full, dir: "/etc/zebridge/nats-data/jwt", allow_delete: false, interval: "2m" }'
+    insertafter: EOF
+    validate: nats-server -t -c %s
+  notify: Restart nats
+
 # Monitoring (/varz, /jsz) for the exporter on this host only: it lists connections and
 # subjects.
 - name: Monitoring on loopback

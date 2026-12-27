@@ -38,7 +38,9 @@ def ok(label, cond, detail=""):
 
 
 class ClusterStack(Stack):
-    """Stack with its nats-server replaced by three clustered ones; the bridge dials the first."""
+    """Stack with its nats-server replaced by three clustered ones; the bridge dials the first.
+    Each member keeps its own copy of the account (a full resolver, as the generated conf has)."""
+    resolver_interval = "2m"
 
     def start(self, tenants):
         self.tenants_at_start = tenants
@@ -58,8 +60,10 @@ class ClusterStack(Stack):
             path = self.tmp / f"{self.name}-n{i}.conf"
             path.write_text(head + f'\nserver_name: n{i}\nhost: "127.0.0.1"\nport: {clients[i]}\n'
                             f'jetstream {{ domain: hub, store_dir: "{self.tmp}/{self.name}-js{i}" }}\n'
-                            f'cluster {{ name: zbc, host: "127.0.0.1", port: {routes[i]}, no_advertise: true, routes: [{route_list}] }}\n')
+                            f'cluster {{ name: zbc, host: "127.0.0.1", port: {routes[i]}, no_advertise: true, routes: [{route_list}] }}\n'
+                            f'resolver: {{ type: full, dir: "{self.tmp}/{self.name}-jwt{i}", allow_delete: false, interval: "{self.resolver_interval}" }}\n')
             self.spawn(f"nats{i}", ["nats-server", "-c", str(path)], dict(os.environ))
+        self.ident = self.tmp / f"{self.name}-id"
         for i in range(NODES):
             self.wait_log(f"nats{i}", "Server is ready")
         self.urls = [f"nats://127.0.0.1:{c}" for c in clients]

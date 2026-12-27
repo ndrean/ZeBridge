@@ -86,7 +86,7 @@ fn keyFromSeed(seed_text: []const u8) !KeyPair {
 
 /// A file holding a seed: mode 0600, so another user on the host cannot read it.
 fn writeSecret(io: std.Io, path: []const u8, bytes: []const u8, force: bool) !void {
-    return writeFileMode(io, path, bytes, force, @enumFromInt(0o600));
+    return writeFileMode(io, path, bytes, force, @fromBackingInt(@intCast(0o600)));
 }
 
 fn writeFile(io: std.Io, path: []const u8, bytes: []const u8, force: bool) !void {
@@ -751,7 +751,7 @@ pub fn run(
             out("🔴 cannot read {s}\n", .{conf_path});
             return 1;
         };
-        switch (grantsState(a, conf)) {
+        switch (grantsState(a, @import("account_trust.zig").withStored(a, io, conf))) {
             .current => out("✅ {s}: the account's grants are this bridge's\n", .{conf_path}),
             .stale => {
                 out("🔴 {s}: the account's grants are older than this bridge — clients miss some reads; run bridge --init-nats --update --dir {s} --store <operator.store>, then reload nats-server\n", .{ conf_path, dir });
@@ -767,12 +767,12 @@ pub fn run(
     if (rotate_client) {
         if (update) return usageErr("--rotate-client-key and --update are two runs: update first");
         if (js_domain != null) return usageErr("--rotate-client-key takes no --js-domain: add a domain with --update first");
-        return runUpdate(io, dir, store_path, null, true);
+        return runUpdate(io, dir, store_path, null, true, init.minimal.environ.getPosix("NATS_URL"), init.minimal.environ.getPosix("NATS_TLS_CA"));
     }
     if (update) {
         // `--js-domain` with `--update` ADDS a domain to a stack that has none (a leaf
         // joins a running deployment); changing one stays a new stack (runUpdate says so).
-        return runUpdate(io, dir, store_path, js_domain, false);
+        return runUpdate(io, dir, store_path, js_domain, false, init.minimal.environ.getPosix("NATS_URL"), init.minimal.environ.getPosix("NATS_TLS_CA"));
     }
     if (store_path != null) return usageErr("--store goes with --update or --rotate-client-key");
     if (nats_port == http_port or nats_port == ws_port or http_port == ws_port)
@@ -1042,7 +1042,11 @@ pub fn grantsState(a: std.mem.Allocator, conf: []const u8) GrantsState {
     for (keys) |k| if (k == null) return .stale;
     const owned = topology_mod.loadEmbedded(a) catch return .unreadable;
     const want = accountClaims(a, &owned.topology, confDomain(conf), 0, op_pub, acct_pub, .{
-        .client = keys[0].?, .responder = keys[1].?, .service = keys[2].?, .archiver = keys[3].?, .sensor = keys[4].?,
+        .client = keys[0].?,
+        .responder = keys[1].?,
+        .service = keys[2].?,
+        .archiver = keys[3].?,
+        .sensor = keys[4].?,
     }, revocationsOf(claims)) catch return .unreadable;
     return if (std.mem.eql(u8, grantsOf(claims), grantsOf(want))) .current else .stale;
 }
@@ -1160,6 +1164,8 @@ fn runOperator(
         \\
         \\system_account: {s}
         \\
+        \\# A leaf copies these lines down to resolver_preload's end; this server's own resolver
+        \\# is set again at the end (the last `resolver:` is the one that applies).
         \\resolver: MEMORY
         \\
         \\resolver_preload: {{
@@ -1192,6 +1198,12 @@ fn runOperator(
         \\  }}
         \\{s}}}
         \\
+        \\# Every server keeps the newest account JWT it has seen, and a cluster's members share it:
+        \\# --revoke and --update send a new one to all of them ($SYS.REQ.CLAIMS.UPDATE), a member
+        \\# that was down catches up within `interval`, and an older JWT is refused. The preload
+        \\# above is the first copy; one stored since wins over it.
+        \\resolver: {{ type: full, dir: "{s}/nats-data/jwt", allow_delete: false, interval: "2m" }}
+        \\
     ,
         .{
             op_jwt,
@@ -1205,6 +1217,7 @@ fn runOperator(
             ws_port,
             dir_abs,
             domain_line,
+            dir_abs,
         },
     ) catch return 1;
 
@@ -1310,7 +1323,7 @@ fn readStore(io: std.Io, a: std.mem.Allocator, path: []const u8) ![]u8 {
     return std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(1 << 16));
 }
 
-fn runUpdate(io: std.Io, dir: []const u8, store_arg: ?[]const u8, add_domain: ?[]const u8, rotate_client: bool) u8 {
+fn runUpdate(io: std.Io, dir: []const u8, store_arg: ?[]const u8, add_domain: ?[]const u8, rotate_client: bool, nats_url: ?[]const u8, tls_ca: ?[]const u8) u8 {
     var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -1384,7 +1397,10 @@ fn runUpdate(io: std.Io, dir: []const u8, store_arg: ?[]const u8, add_domain: ?[
     const jwt_start = at + needle.len - 2;
     var jwt_end = jwt_start;
     while (jwt_end < conf.len and (std.ascii.isAlphanumeric(conf[jwt_end]) or conf[jwt_end] == '.' or conf[jwt_end] == '_' or conf[jwt_end] == '-')) jwt_end += 1;
-    const old_claims = jwtClaims(a, conf[jwt_start..jwt_end]) orelse {
+    // The account as this machine runs it: the full resolver's stored JWT when newer than the
+    // preload (a revocation sent from another member), so nothing it carries is dropped.
+    const current = @import("account_trust.zig").currentAccountJwt(a, io, conf, acct_kp.public()) catch conf[jwt_start..jwt_end];
+    const old_claims = jwtClaims(a, current) orelse {
         out("🔴 the account JWT in {s} does not decode\n", .{conf_path});
         return 1;
     };
@@ -1413,7 +1429,11 @@ fn runUpdate(io: std.Io, dir: []const u8, store_arg: ?[]const u8, add_domain: ?[
     }
 
     const new_conf = std.mem.concat(a, u8, &.{ conf[0..jwt_start], new_jwt, conf[jwt_end..] }) catch return 1;
-    if (rotate_client) return finishRotation(io, a, dir, store_path, store, conf_path, new_conf, sk_client, revocations);
+    if (rotate_client) {
+        const rc = finishRotation(io, a, dir, store_path, store, conf_path, new_conf, sk_client, revocations);
+        if (rc != 0) return rc;
+        return pushToMembers(a, io, nats_url, tls_ca, store, new_jwt, "the new client signing key");
+    }
     // The store first, when it gained keys: a conf naming a key nobody kept would be
     // an account no one can re-sign.
     if (grown.added > 0) {
@@ -1449,10 +1469,29 @@ fn runUpdate(io: std.Io, dir: []const u8, store_arg: ?[]const u8, add_domain: ?[
             \\   Restart NATS (a JetStream setting: a reload does not apply it), then the bridge.
             \\
         , .{ domain, domain });
-    } else {
-        out("   Now reload the server:\n     nats-server --signal reload\n", .{});
+        return 0;
     }
+    if (nats_url != null) return pushToMembers(a, io, nats_url, tls_ca, store, new_jwt, "account update");
+    out("   Now reload the server:\n     nats-server --signal reload\n   In a cluster, set NATS_URL (every member) to send it to all of them instead.\n", .{});
     return 0;
+}
+
+/// The new account JWT to every member of a cluster (account_push.zig), signed for with the
+/// store's SYS_SEED. No NATS_URL: this machine's conf only, and the operator is told.
+fn pushToMembers(a: std.mem.Allocator, io: std.Io, nats_url: ?[]const u8, tls_ca: ?[]const u8, store: []const u8, new_jwt: []const u8, what: []const u8) u8 {
+    const url = nats_url orelse {
+        out("   ⚠️  {s}: this machine's conf only. In a cluster, set NATS_URL (every member) to send it to all of them, or reload each server.\n", .{what});
+        return 0;
+    };
+    const sys_seed = storeValue(store, "SYS_SEED") orelse {
+        out("🔴 the store has no SYS_SEED, which signs the request that reaches every member\n", .{});
+        return 1;
+    };
+    const o = @import("account_push.zig").push(a, io, url, tls_ca, sys_seed, new_jwt) catch |err| {
+        out("🔴 {s}: could not send it to NATS ({s}); the conf is written: reload each server, or run again once NATS answers\n", .{ what, @errorName(err) });
+        return 1;
+    };
+    return if (@import("account_push.zig").report(o, what)) 0 else 1;
 }
 
 /// The rotation's files, the store first: a conf naming a key that nobody kept would

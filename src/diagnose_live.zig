@@ -65,7 +65,7 @@ fn grantsCheck(a: std.mem.Allocator, io: std.Io, path: []const u8) usize {
         log.warn("⚠️ NATS_ACCOUNT_CONF {s} cannot be read ({s}): the account's grants are not checked", .{ path, @errorName(err) });
         return 0;
     };
-    switch (@import("nats_init.zig").grantsState(a, conf)) {
+    switch (@import("nats_init.zig").grantsState(a, @import("account_trust.zig").withStored(a, io, conf))) {
         .current => log.info("✅ the account's client grants in {s} are this bridge's", .{path}),
         .stale => {
             log.err("🔴 the account's grants in {s} are older than this bridge: clients miss some reads (they log them as timeouts). Run bridge --init-nats --update --dir {s} --store <operator.store>, then reload nats-server (deploy/ansible/upgrade.yml does both when given the store).", .{ path, std.Io.Dir.path.dirname(path) orelse "." });
