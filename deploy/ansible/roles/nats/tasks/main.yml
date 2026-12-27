@@ -63,6 +63,17 @@
   when: nats_conf is not search('default_max_consumers')
   notify: Restart nats
 
+# The task above only adds a missing limit, so a conf that had an older, lower one kept it (the hub
+# kept 5000 until 2026-12-27: about 2,500 devices on CDC_PUBLIC, all tenants together). Raise any
+# value under 20000; one set higher by hand stays.
+- name: Consumers per stream, an older lower limit raised
+  ansible.builtin.replace:
+    path: /etc/zebridge/nats-server.conf
+    regexp: '^(\s*default_max_consumers:) (?:[0-9]{1,4}|1[0-9]{4})\s*$'
+    replace: '\1 20000'
+    validate: nats-server -t -c %s
+  notify: Restart nats
+
 # A conf from before the bridge wrote it keeps nats-server's 2 minutes between flushes: a
 # power loss then loses more than the bridge's CONFIRM_HOLD_MS (6 s) can have replayed.
 - name: Flush to disk every 5 s
