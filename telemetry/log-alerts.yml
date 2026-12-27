@@ -1,0 +1,44 @@
+# ZeBridge crash alerts on the logs (Loki ruler: LogQL in `expr`, otherwise the format of alerts.yml).
+#
+# A crash restarts in seconds (Restart=on-failure), too fast for the metric alerts in alerts.yml; its
+# trace stays in Loki: the bridge's stderr (the journal of its unit) and systemd's own line about the
+# unit (Alloy's second journal source, telemetry/vps/config.alloy). Tested against a local Loki by
+# telemetry/log-alerts.test.sh.
+#
+# What the lines look like (Zig 0.17 std, and the hub's journal):
+#   thread 4021 panic: index out of bounds: index 5, len 3      a safety check (ReleaseSafe)
+#   Segmentation fault at address 0x0                           also Illegal instruction, Bus error
+#   error: ConnectionRefused                                    an error returned from main (the
+#                                                               bridge's own errors are `error(scope):`)
+#   zebridge.service: Failed with result 'timeout'.             a stop that needed SIGKILL (the bridge
+#                                                               was alive but stuck)
+# Left out on purpose: `error: SlotHeldByAnother` and systemd's `Failed with result 'exit-code'` for
+# the bridge. A standby bridge exits that way while the other holds the slot, and systemd restarts it
+# for as long as that lasts (DEPLOYMENT.md, A NATS cluster).
+#
+# Load (Grafana Cloud Logs: the hub's Loki endpoint and user as in telemetry/vps/config.alloy; the key
+# is an access-policy token that may write Loki rules, kept out of argv):
+#   read -s LOKI_API_KEY && export LOKI_API_KEY
+#   lokitool rules diff --address=https://logs-prod-035.grafana.net --id=1246111 --rule-files=telemetry/log-alerts.yml
+#   lokitool rules load --address=https://logs-prod-035.grafana.net --id=1246111 telemetry/log-alerts.yml
+
+groups:
+  - name: zebridge-crashes
+    rules:
+      - alert: ZeBridgeCrashed
+        expr: |
+          sum by (unit) (count_over_time({service="cdc-bridge"} |~ `panic: |^error: |(Segmentation fault|Illegal instruction|Bus error) at address|aborting due to recursive panic|Failed with result '(signal|core-dump|oom-kill|timeout|watchdog)'|killed by the OOM killer` !~ `^error: SlotHeldByAnother` [10m])) > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $labels.unit }} crashed or was killed in the last 10 minutes"
+          fix: "In Grafana Explore: {service=\"cdc-bridge\", unit=\"{{ $labels.unit }}\"}, the lines before the crash and the trace after it. Then bridge --diagnose. The slot replays what was not confirmed."
+
+      - alert: NatsServerCrashed
+        expr: |
+          sum by (unit) (count_over_time({service="nats-server"} |~ `Failed with result|^panic: |killed by the OOM killer` [10m])) > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: "nats-server failed or was killed in the last 10 minutes"
+          fix: "In Grafana Explore: {service=\"nats-server\"}, the [FTL]/[ERR] lines before it. A crash loop (Scheduled restart job, restart counter …) is usually the conf: nats-server -t -c /etc/zebridge/nats-server.conf."

@@ -357,7 +357,7 @@ To repair, give the reader a policy the bridge recognises. For a tenant table, `
 
 Start from what you see. Each row names the check and the rule behind it.
 
-To be told rather than to look: [`telemetry/alerts.yml`](telemetry/alerts.yml) holds alert rules on the bridge's metrics (Prometheus format, for Prometheus, Grafana Cloud or vmalert), each with its first fix; `promtool test rules telemetry/alerts.test.yml` tests them.
+To be told rather than to look: [`telemetry/alerts.yml`](telemetry/alerts.yml) holds alert rules on the bridge's metrics (Prometheus format, for Prometheus, Grafana Cloud or vmalert), each with its first fix; `promtool test rules telemetry/alerts.test.yml` tests them. A crash restarts too fast for a metric to notice: [`telemetry/log-alerts.yml`](telemetry/log-alerts.yml) alerts on the logs instead (Loki ruler, loaded with `lokitool`): a panic, a segfault, an error returned from `main`, or systemd's line for a unit killed by a signal, the OOM killer or a stop timeout, for the bridge's units and nats-server. The trace stays in Loki after the restart. `bash telemetry/log-alerts.test.sh` tests them against a local Loki.
 
 | you see | check | usually |
 | --- | --- | --- |
