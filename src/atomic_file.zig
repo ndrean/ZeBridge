@@ -8,28 +8,28 @@
 //! and nats-server must still read it); a file that did not exist gets `permissions`. When the
 //! owner cannot be kept, nothing is replaced.
 const std = @import("std");
+const builtin = @import("builtin");
 
 pub fn write(io: std.Io, path: []const u8, bytes: []const u8, permissions: std.Io.File.Permissions) !void {
     const dir_path = std.Io.Dir.path.dirname(path) orelse ".";
     const base = std.Io.Dir.path.basename(path);
-    var dir = try std.Io.Dir.cwd().openDir(io, dir_path, .{});
+    // iterate: on Linux a plain openDir is O_PATH, which fsync refuses (EBADF)
+    var dir = try std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true });
     defer dir.close(io);
 
     var mode = permissions;
-    var owner: ?std.c.Stat = null;
+    var owner: ?Owner = null;
     if (dir.openFile(io, base, .{})) |old| {
         defer old.close(io);
         mode = (try old.stat(io)).permissions;
-        var st: std.c.Stat = undefined;
-        if (std.c.fstat(old.handle, &st) != 0) return error.CannotReadOwner;
-        owner = st;
+        owner = try ownerOf(old.handle);
     } else |err| if (err != error.FileNotFound) return err;
 
     var af = try dir.createFileAtomic(io, base, .{ .permissions = mode, .replace = true });
     defer af.deinit(io);
     // the creation mode is masked by the umask: set it again
     try af.file.setPermissions(io, mode);
-    if (owner) |st| if (std.c.fchown(af.file.handle, st.uid, st.gid) != 0) return error.CannotKeepOwner;
+    if (owner) |o| if (std.c.fchown(af.file.handle, o.uid, o.gid) != 0) return error.CannotKeepOwner;
 
     const half = bytes.len / 2;
     try af.file.writeStreamingAll(io, bytes[0..half]);
@@ -42,6 +42,21 @@ pub fn write(io: std.Io, path: []const u8, bytes: []const u8, permissions: std.I
 
 /// Fault build only (-Dtest-faults=true): ZB_TEST_WRITE_CRASH=<file name> ends the process half
 /// way through that file's bytes, as a crash would (scripts/scenarios/revoke_cluster.py).
+const Owner = struct { uid: std.c.uid_t, gid: std.c.gid_t };
+
+/// File.Stat has no owner. std.c.fstat is void on Linux (std reads files with statx there).
+fn ownerOf(fd: std.c.fd_t) !Owner {
+    if (builtin.os.tag == .linux) {
+        const linux = std.os.linux;
+        var sx: linux.Statx = undefined;
+        if (linux.errno(linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .UID = true, .GID = true }, &sx)) != .SUCCESS) return error.CannotReadOwner;
+        return .{ .uid = sx.uid, .gid = sx.gid };
+    }
+    var st: std.c.Stat = undefined;
+    if (std.c.fstat(fd, &st) != 0) return error.CannotReadOwner;
+    return .{ .uid = st.uid, .gid = st.gid };
+}
+
 fn crashHook(base: []const u8) void {
     if (comptime !@import("build_options").test_faults) return;
     const want = std.c.getenv("ZB_TEST_WRITE_CRASH") orelse return;
@@ -50,7 +65,7 @@ fn crashHook(base: []const u8) void {
 
 test "a file is replaced whole, keeps its mode, and a new one gets the mode asked" {
     const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     const dir = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
     defer std.testing.allocator.free(dir);
