@@ -102,9 +102,7 @@ fn writeFileMode(io: std.Io, path: []const u8, bytes: []const u8, force: bool, p
             return error.WouldOverwrite;
         } else |_| {}
     }
-    var f = try std.Io.Dir.cwd().createFile(io, path, .{ .permissions = permissions });
-    defer f.close(io);
-    try f.writeStreamingAll(io, bytes);
+    return @import("atomic_file.zig").write(io, path, bytes, permissions);
 }
 
 /// The scoped CLIENT template's allow lists, from the topology — the single grant

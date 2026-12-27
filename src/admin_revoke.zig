@@ -334,9 +334,10 @@ fn amendRevocations(conn: ?*c.PGconn, init: *const std.process.Init, op_seed: []
     const new_jwt = jwt_mint.signClaims(a, &op_kp, pre, "__JTI__") catch return 1;
 
     const new_conf = std.mem.concat(a, u8, &.{ conf[0..jwt_start], new_jwt, conf[jwt_end..] }) catch return 1;
-    var f = std.Io.Dir.cwd().createFile(init.io, conf_path, .{}) catch return 1;
-    defer f.close(init.io);
-    f.writeStreamingAll(init.io, new_conf) catch return 1;
+    @import("atomic_file.zig").write(init.io, conf_path, new_conf, .default_file) catch |err| {
+        out("🔴 could not write {s} ({s}): it is left as it was\n", .{ conf_path, @errorName(err) });
+        return 1;
+    };
 
     if (extra) |k| out("✅ key {s} revoked in the account JWT ({s})\n", .{ k, account_pub });
     out("✅ FULL revocation written: {d} revoked key(s) in the account JWT ({d} it already held); {s} amended in place\n", .{ revoked.count(), from_jwt, conf_path });

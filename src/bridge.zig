@@ -3357,6 +3357,7 @@ fn reconcileCdcStreams(
 test {
     _ = @import("account_trust.zig");
     _ = @import("account_push.zig");
+    _ = @import("atomic_file.zig");
     _ = @import("admin_revoke.zig");
     _ = @import("array.zig");
     _ = @import("batch_publisher.zig");
