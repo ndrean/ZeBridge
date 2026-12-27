@@ -110,7 +110,7 @@ loki.relabel "journal" {
 
 loki.source.journal "zebridge" {
   // only these units, and only what happens from now on
-  matches       = "_SYSTEMD_UNIT=nats.service _SYSTEMD_UNIT=zebridge.service _SYSTEMD_UNIT=zebridge-sweeper.service _SYSTEMD_UNIT=zebridge-admission.service _SYSTEMD_UNIT=airports.service _SYSTEMD_UNIT=routing.service"
+  matches       = "_SYSTEMD_UNIT=nats.service _SYSTEMD_UNIT=zebridge.service _SYSTEMD_UNIT=zebridge-sweeper.service _SYSTEMD_UNIT=zebridge-admission.service _SYSTEMD_UNIT=airports.service _SYSTEMD_UNIT=routing.service _SYSTEMD_UNIT=zebridge-archiver.service _SYSTEMD_UNIT=zebridge-readings.service"
   max_age       = "1h"
   relabel_rules = loki.relabel.journal.rules
   labels        = {environment = "production"}
@@ -130,7 +130,7 @@ loki.relabel "systemd" {
 }
 
 loki.source.journal "systemd" {
-  matches       = "_SYSTEMD_UNIT=init.scope UNIT=nats.service UNIT=zebridge.service UNIT=zebridge-sweeper.service UNIT=zebridge-admission.service"
+  matches       = "_SYSTEMD_UNIT=init.scope UNIT=nats.service UNIT=zebridge.service UNIT=zebridge-sweeper.service UNIT=zebridge-admission.service UNIT=zebridge-archiver.service UNIT=zebridge-readings.service"
   max_age       = "1h"
   relabel_rules = loki.relabel.systemd.rules
   labels        = {environment = "production", source = "systemd"}
@@ -183,6 +183,27 @@ loki.process "zebridge" {
     selector = "{unit=\"routing.service\"}"
     stage.static_labels {
       values = {service = "routing"}
+    }
+    stage.regex {
+      expression = "^(?P<level>debug|info|warning|error)\\("
+    }
+    stage.labels {
+      values = {level = ""}
+    }
+  }
+  // the readings archiver (bridge_archiver): `flushed N reading(s) to … (B bytes)`, `manifest: covers up to S`;
+  // no level prefix, and the only record of its flushes (it exports no metrics)
+  stage.match {
+    selector = "{unit=\"zebridge-archiver.service\"}"
+    stage.static_labels {
+      values = {service = "archiver"}
+    }
+  }
+  // the readings responder (examples/16-archive, DuckDB over Parquet + the live stream): libzb's scoped lines
+  stage.match {
+    selector = "{unit=\"zebridge-readings.service\"}"
+    stage.static_labels {
+      values = {service = "readings"}
     }
     stage.regex {
       expression = "^(?P<level>debug|info|warning|error)\\("
