@@ -12,6 +12,8 @@ WorkingDirectory=/home/soak/storm
 ExecStart=/home/soak/storm/.venv/bin/python soak.py run ids --bridge https://bridge.zebridge.eu --out soak.jsonl
 # The hub is reached over the network only; this bounds the load machine (about 9 MB a client).
 MemoryMax=2G
+# about 8 open files a client (replica, WAL, sockets): the default soft limit of 1024 ends near 120 clients
+LimitNOFILE=65536
 Restart=on-failure
 RestartSec=60
 
