@@ -17,7 +17,7 @@ package), started at once, timed.
 
 The table is storm_items (setup.sql), tenant `storm` (`--tenant` for another).
 """
-import argparse, json, os, pathlib, resource, statistics, sys, threading, time
+import argparse, json, os, pathlib, resource, shutil, statistics, sys, tempfile, threading, time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
@@ -44,8 +44,8 @@ def enroll(args):
     codes = [c.strip() for c in pathlib.Path(args.codes).read_text().splitlines() if c.strip()]
     ids = pathlib.Path(args.ids)
     ids.mkdir(parents=True, exist_ok=True)
-    scratch = pathlib.Path("/tmp/storm-enroll")
-    scratch.mkdir(exist_ok=True)
+    # private per run: a fixed /tmp/storm-enroll left by another user made every first sync OpenFailed
+    scratch = pathlib.Path(tempfile.mkdtemp(prefix="storm-enroll-"))
 
     def one(i_code):
         i, code = i_code
@@ -81,6 +81,7 @@ def enroll(args):
     t0 = time.monotonic()
     with ThreadPoolExecutor(args.parallel) as ex:
         results = list(ex.map(enroll_one, enumerate(codes)))
+    shutil.rmtree(scratch, ignore_errors=True)
     print(f"{results.count('enrolled')} enrolled, {results.count('kept')} kept, in {time.monotonic() - t0:.1f} s → {ids}")
 
 
