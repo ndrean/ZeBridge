@@ -91,10 +91,7 @@ def main():
         check("2. one grant short: --diagnose has one finding more, with the 🔴", n == base + 1 and any("🔴" in l and "--update" in l for l in lines),
               f"{n} against {base}: " + "\n      ".join(lines))
 
-        # This scratch conf has no server: with a NATS_URL (.env.bridge's), --update sends the account
-        # to that one with the scratch operator's key and exits 1 when refused (since 8eef2bc).
-        conf_only = {k: v for k, v in os.environ.items() if k != "NATS_URL"}
-        r = subprocess.run([BRIDGE, "--init-nats", "--update", "--dir", str(d), "--store", "-"], input=store, env=conf_only,
+        r = subprocess.run([BRIDGE, "--init-nats", "--update", "--dir", str(d), "--store", "-"], input=store, env=zb.conf_only_env(),
                            capture_output=True, timeout=60)
         rc, out = grants_check()
         n, lines = diagnose()

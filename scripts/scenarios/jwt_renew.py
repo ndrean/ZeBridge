@@ -303,7 +303,7 @@ def main() -> int:
         # ── D. the client signing key rotated: the devices renew onto the new key ──
         gen = os.path.join(tmp, "zb-nats")
         r = subprocess.run([str(BRIDGE), "--init-nats", "--rotate-client-key", "--dir", gen],
-                           capture_output=True, text=True)
+                           env=zb.conf_only_env(), capture_output=True, text=True)
         new_seed = next((l.split("=", 1)[1] for l in open(os.path.join(gen, "." + "env.nats")).read().splitlines()
                          if l.startswith("ZB_SIGNING_SEED=")), "")
         new_key = nkeys.from_seed(new_seed.encode()).public_key.decode() if new_seed else ""

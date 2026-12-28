@@ -33,6 +33,8 @@ import re
 import subprocess
 import urllib.request
 
+import nkeys
+
 import zb
 
 HTTP = os.environ.get("ZB_BRIDGE_HTTP") or zb.http_base()
@@ -123,7 +125,9 @@ def main():
         failed += 1
 
     # ── 3. the enroll permit pool + telemetry under flood ─────────────────────
-    probe = http_status("/enroll?code=" + "0" * 32 + "&user_pubkey=U" + "A" * 55)
+    # A real user key: since 26f5ef3 a key that does not decode is a 400, before the code is looked up.
+    user = nkeys.from_seed(nkeys.encode_seed(os.urandom(32), nkeys.PREFIX_BYTE_USER)).public_key.decode()
+    probe = http_status("/enroll?code=" + "0" * 32 + "&user_pubkey=" + user)
     if probe == 404:
         print("  ⓘ  enrollment not armed on this bridge (no ZB_SIGNING_SEED) — permit test skipped")
     elif probe == 0:
@@ -131,7 +135,7 @@ def main():
         failed += 1
     else:
         def bogus(_):
-            return http_status("/enroll?code=" + os.urandom(16).hex() + "&user_pubkey=U" + "A" * 55, timeout=10)
+            return http_status("/enroll?code=" + os.urandom(16).hex() + "&user_pubkey=" + user, timeout=10)
         with concurrent.futures.ThreadPoolExecutor(max_workers=BURST + 1) as ex:
             futs = [ex.submit(bogus, i) for i in range(BURST)]
             metrics_during = http_status("/metrics", timeout=10)

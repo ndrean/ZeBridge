@@ -118,7 +118,7 @@ def main() -> int:
         # An update re-signs the account: it must carry the revocations over. A domain
         # set in the store changes the grants, so the account really is re-signed.
         store.write_text(store.read_text().replace("JS_DOMAIN=\n", "JS_DOMAIN=zbtest\n"))
-        r = subprocess.run([str(BRIDGE), "--init-nats", "--update"], cwd=tmp, capture_output=True, text=True)
+        r = subprocess.run([str(BRIDGE), "--init-nats", "--update"], cwd=tmp, env=zb.conf_only_env(), capture_output=True, text=True)
         outp = r.stdout + r.stderr
         if r.returncode == 0 and "re-signed" in outp and "revocations carried over: yes" in outp:
             ns.send_signal(1)
