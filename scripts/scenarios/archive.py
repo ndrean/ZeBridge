@@ -22,7 +22,10 @@ responder answers from the Parquet files the manifest names plus the stream afte
   I  a responder whose files cannot be fetched stops with THAT error, not with "did not
      answer in 60 s";
   J  readings a file already holds never enter the responder's hot tail: the manifest moves
-     ahead of what the stream has delivered (a first start while the archiver catches up).
+     ahead of what the stream has delivered (a first start while the archiver catches up);
+  K  a responder already answering whose follower fails (a new manifest names a file the store
+     does not hold) stops with that reason, for systemd to start it again: it went on answering
+     from readings that no longer moved (the hub, 2026-12-27).
 
 Needs: the dev stack (NATS), local S3 (SeaweedFS on 127.0.0.1:8333, keys in
 ~/.config/zebridge/s3.json), boto3 and duckdb in the venv.
@@ -260,6 +263,44 @@ async def main() -> int:
     await common.reset_tenant(js, skip)
     await js.delete_stream(common.stream_for(skip))
 
+    # K
+    late = "zzlate"
+    await common.ensure_for_tests(js, late)
+    await common.reset_tenant(js, late)
+    resp = subprocess.Popen([PY, str(EX / "responder.py"), "--tenant", late, "--queue", "lateprobe",
+                             "--creds", zb.creds_for("bridge"), "--cache", "/private/tmp/claude-501/archive-late"],
+                            env=ENV, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    asker = await nats.connect(zb.nats_server(), user_credentials=zb.creds_for("bridge"))
+    answered = False
+    try:
+        for _ in range(40):
+            try:
+                answered = "rows" in common.decode_answer((await asker.request(f"query.{late}.count", b"{}", timeout=2)).data)
+                if answered:
+                    break
+            except Exception:
+                pass
+            await asyncio.sleep(0.5)
+        _, rev = await common.read_manifest(nc, late)
+        missing = {"key": f"{late}/{common.TABLE}/2026-12-28/{1:012d}-{1:012d}.parquet", "bytes": 1234, "rows": 1, "first_seq": 1, "last_seq": 1}
+        await common.write_manifest(js, late, {"covers_up_to": 1, "files": [missing], "schema": 1}, rev)
+        try:
+            code = resp.wait(timeout=60)
+        except subprocess.TimeoutExpired:
+            code = None
+    finally:
+        await asker.close()
+        if resp.poll() is None:
+            resp.terminate()
+        out = resp.communicate(timeout=10)[0]
+    said = [l for l in out.splitlines() if "follower stopped" in l]
+    check(answered and code not in (None, 0) and said,
+          f"K a late follower failure stops the responder: answered first {answered}, exit {code} — {(said or [''])[0][:110]}")
+    if not ok:
+        print(out[-1500:])
+    await common.reset_tenant(js, late)
+    await js.delete_stream(common.stream_for(late))
+
     # H
     env_h = {k: v for k, v in ENV.items() if not k.startswith("AWS_")}
     env_h.update(S3_ENDPOINT="https://example.r2.cloudflarestorage.com", AWS_ACCESS_KEY_ID_TYPO="x")
@@ -282,7 +323,7 @@ async def main() -> int:
     await common.reset_tenant(js, TENANT)
     await nc.close()
     import shutil
-    for d in ("archive-check", "archive-resp", "archive-wait", "archive-fail", "archive-skip"):
+    for d in ("archive-check", "archive-resp", "archive-wait", "archive-fail", "archive-skip", "archive-late"):
         shutil.rmtree(f"/private/tmp/claude-501/{d}", ignore_errors=True)
     return 0 if ok else 1
 

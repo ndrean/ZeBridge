@@ -120,9 +120,13 @@ async def follow(r: Readings, tenant: str, creds: str, ready: threading.Event):
                 await asyncio.to_thread(r.manifest, m)
                 print(f"manifest: {len(r.files)} file(s), covers up to {r.covers}", flush=True)
 
-    asyncio.create_task(manifests())
+    # Its failure is the follower's (a file the new manifest names cannot be fetched): a task's
+    # exception is otherwise kept until someone asks, and the responder answered from the old files.
+    watching = asyncio.create_task(manifests())
     batch = []
     while True:
+        if watching.done():
+            watching.result()
         try:
             msg = await sub.next_msg(timeout=0.2)
             row = common.reading(msg)
@@ -159,8 +163,14 @@ def main():
     def run_follow():
         try:
             asyncio.run(follow(r, a.tenant, a.creds, ready))
-        except BaseException as e:   # said by the main thread, which then stops
-            failed.append(e)
+        except BaseException as e:
+            if ready.is_set():
+                # After the start the main thread is in zb.wait() and never looks again: stop here,
+                # so systemd starts a responder that follows (Restart=always). Until 2026-12-28 the hub's
+                # answered for a day from readings that no longer moved.
+                print(f"🔴 the follower stopped: {type(e).__name__}: {e}", flush=True)
+                os._exit(1)
+            failed.append(e)   # said by the main thread, which then stops
             ready.set()
 
     # A dead follower must stop the responder WITH its reason: answering from a replica that

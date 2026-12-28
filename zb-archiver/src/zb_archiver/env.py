@@ -47,7 +47,12 @@ async def connect(creds: str | None = None, url: str | None = None):
     if creds and not os.path.exists(creds):
         raise SystemExit(f"🔴 no creds file at {creds}: mount the archiver's (bridge --mint-archiver), e.g. -v archiver-acme.creds:{creds}:ro")
     name = principal_of(creds)
-    kw = {"user_credentials": creds} if creds else {}
+    # Reconnect for as long as it takes, as libzb does: nats-py's default (60 attempts, 2 s apart)
+    # closed the hub's responder for good during a 5-minute NATS outage, and it went on answering
+    # from readings that no longer moved (2026-12-27).
+    kw = {"max_reconnect_attempts": -1}
+    if creds:
+        kw["user_credentials"] = creds
     if name:
         kw["inbox_prefix"] = f"_INBOX.{name}".encode()
     if os.environ.get("NATS_TLS_CA"):   # a server whose certificate a private CA signed
