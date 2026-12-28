@@ -156,3 +156,15 @@ pub fn wantsAffinity(a: std.mem.Allocator, bytes: []const u8, id: []const u8) bo
     const e = parse(a, bytes, id) catch return true;
     return e.ordered or e.refusal != null;
 }
+
+test "a key given twice: the last one counts, as the decoder keeps it" {
+    // {incarnation: 5, incarnation: -1}. zig-msgpack's Payload decoder keeps the last value of a
+    // repeated key (0.0.20 refuses one only in its typed decoder, which the intake does not use), so
+    // the stamp is -1 and the write is refused. Pinned: a library that changed this would change
+    // which stamp a write is judged by. Harmless either way: a client could send -1 directly.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const got = try parse(arena.allocator(), "\x82\xabincarnation\x05\xabincarnation\xff", "zb1-t1-INSERT-c-tab-k1-s-v");
+    try std.testing.expectEqual(error.InvalidIncarnation, got.refusal.?);
+    try std.testing.expect(got.incarnation == null);
+}

@@ -12,7 +12,13 @@ name: zebridge-dev
 
 services:
   postgres:
-    image: postgres:18.6-alpine3.24
+    # PostgreSQL 18 with PostGIS and pgvector (08-map and 14-depot store points as geometry): the
+    # scenarios' recipe, the official image plus PostgreSQL's packages, native on arm64
+    # (postgis/postgis is amd64 only). Built at the first `up`, shared with duckdb_replica.py.
+    build:
+      context: ../scenarios
+      dockerfile: pg-ext.Dockerfile
+    image: zb-pg-ext:18
     container_name: zb-dev-postgres
     environment:
       POSTGRES_USER: postgres
@@ -22,9 +28,9 @@ services:
       POSTGRES_HOST_AUTH_METHOD: trust
       # The locale is written into postgresql.conf and into the database itself. The image's default,
       # `en_US.utf8`, is Linux's spelling (macOS says `en_US.UTF-8`), and standby.py starts a COPY of this
-      # database with the host's PostgreSQL: it refused with "invalid value for parameter lc_messages". Alpine's
-      # C library has no locale data and sorts bytewise whatever the name, so `C` changes nothing here and is a
-      # name every system knows. Only a new data volume takes it (initdb runs once): down.sh --clean.
+      # database with the host's PostgreSQL: it refused with "invalid value for parameter lc_messages". `C`
+      # sorts bytewise, as the Alpine image this replaced did whatever the name, so a volume made by either
+      # sorts the same; and it is a name every system knows. Only a new data volume takes it (initdb runs once): down.sh --clean.
       POSTGRES_INITDB_ARGS: "--locale=C --encoding=UTF8"
     ports:
       - "127.0.0.1:${ZB_DEV_PG_PORT:-5432}:5432"

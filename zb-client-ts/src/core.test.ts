@@ -488,13 +488,16 @@ test('the pinned NATS parser and TLS transport read endpoint options for every a
   const { parseOptions } = await import('@nats-io/nats-core/internal');
   const { EventEmitter } = await import('node:events');
   const tls = (await import('node:tls')).default;
-  // Use the installed implementation, not a reimplementation of its options copy.
-  const { NodeTransport } = await import(new URL('./lib/node_transport.js', import.meta.resolve('@nats-io/transport-node')).href);
+  // Use the installed implementation, not a reimplementation of its options copy. Its CommonJS build
+  // (lib/, beside 3.5.0's import entry lib/esm/mod.js): built from the same source, and it reads
+  // tls.connect at each call, so the mock below reaches it; the ESM build binds it once at load.
+  const { NodeTransport } = await import(new URL('../node_transport.js', import.meta.resolve('@nats-io/transport-node')).href);
   const bound = bindEndpointTls({ servers: ['tls://leaf.example', 'tls://hub.example'] });
   const parsed = parseOptions(bound); // must not eagerly read tls.servername
   const transport = new NodeTransport();
   transport.options = parsed;
-  transport.socket = {};
+  // 3.5.0's startTLS listens for a reset on the dialled socket and checks it is not destroyed
+  transport.socket = Object.assign(new EventEmitter(), { destroyed: false });
   transport.tlsName = 'stale.example';
   transport.loadClientCerts = async () => ({});
   let expected = '';

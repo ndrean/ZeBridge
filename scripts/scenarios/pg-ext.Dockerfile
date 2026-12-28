@@ -1,5 +1,5 @@
 # PostgreSQL with PostGIS and pgvector, for the scenarios whose master tables need them (duckdb_replica).
-# The Compose dev image is plain postgres; this one is built and started by the scenario itself.
+# Also the Compose dev stack's PostgreSQL (scripts/dev/compose.yml builds it as zb-pg-ext:18).
 # The official Debian image, not postgis/postgis: that one is amd64 only, and this one carries the
 # PostgreSQL apt repository, so both extensions are packages, native on arm64.
 FROM postgres:18

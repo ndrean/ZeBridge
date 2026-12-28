@@ -88,25 +88,25 @@
   "dependencies": {
     "@electric-sql/pglite": "0.5.8",
     "@msgpack/msgpack": "^3.0.0-beta.1",
-    "@nats-io/jetstream": "^3.4.0",
-    "@nats-io/kv": "^3.4.0",
-    "@nats-io/nats-core": "3.4.0",
+    "@nats-io/jetstream": "^3.5.0",
+    "@nats-io/kv": "^3.5.0",
+    "@nats-io/nats-core": "3.5.0",
     "@nats-io/nkeys": "^2.0.3",
-    "@nats-io/obj": "3.4.0",
+    "@nats-io/obj": "3.5.0",
     "fzstd": "^0.1.1",
     "js-sha256": "^0.11.1",
     "sqlocal": "^0.18.0",
     "uuid": "^14.0.1"
   },
   "devDependencies": {
-    "@nats-io/transport-node": "3.4.0",
+    "@nats-io/transport-node": "3.5.0",
     "@types/better-sqlite3": "^7.6.11",
     "@types/node": "^24.3.0",
     "better-sqlite3": "^12.4.1",
     "typescript": "^5.7.2"
   },
   "peerDependencies": {
-    "@nats-io/transport-node": "3.4.0",
+    "@nats-io/transport-node": "3.5.0",
     "better-sqlite3": ">=11"
   },
   "peerDependenciesMeta": {
