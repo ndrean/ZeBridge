@@ -9293,9 +9293,10 @@ fn parseStoredJson(a: std.mem.Allocator, text: []const u8) !Value {
 /// The wire is msgpack in both directions (§7 — a `table` field in the body would be
 /// worth nothing, so the envelope carries only key/version/data and the SUBJECT
 /// carries identity, table and operation).
-/// ⚠️ The error set is spelled out: Zig cannot INFER one for a recursive function,
-/// and `mapPut`/`setArrElement` add NotMap/NotArray to OutOfMemory.
-fn jsonToMsgpack(a: std.mem.Allocator, v: Value) error{ OutOfMemory, NotMap, NotArray }!msgpack.Payload {
+/// ⚠️ The error set is spelled out: Zig cannot INFER one for a recursive function.
+/// `mapPut`/`setArrElement` return the library's `Payload.Error`, named rather than
+/// copied: 0.0.20 added IndexOutOfBounds to it, and a copied list stopped compiling.
+fn jsonToMsgpack(a: std.mem.Allocator, v: Value) (error{OutOfMemory} || msgpack.Payload.Error)!msgpack.Payload {
     return switch (v) {
         .null => .{ .nil = {} },
         .bool => |b| .{ .bool = b },
