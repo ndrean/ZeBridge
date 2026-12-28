@@ -160,7 +160,7 @@ async def main():
             other = await connect(bob)
             clients.append(other)
             check(not other.is_closed, "an unrelated authorized device still connects")
-            rotated = subprocess.run([str(BRIDGE), "--init-nats", "--rotate-client-key", "--dir", str(tmp / "hub")], capture_output=True, text=True)
+            rotated = subprocess.run([str(BRIDGE), "--init-nats", "--rotate-client-key", "--dir", str(tmp / "hub")], env=zb.conf_only_env(), capture_output=True, text=True)
             assert rotated.returncode == 0, rotated.stderr
             hub.send_signal(signal.SIGHUP)
             check(await until(lambda: other.is_closed), "client signing-key rotation propagates and closes sessions signed by the old key")
@@ -194,7 +194,7 @@ async def main():
             # the stale leaf; the hub authenticates the leaf link, not that claim.
             stale_seed = store()["SK_CLIENT_SEED"]
             feed["override"] = current
-            rotated_again = subprocess.run([str(BRIDGE), "--init-nats", "--rotate-client-key", "--dir", str(tmp / "hub")], capture_output=True, text=True)
+            rotated_again = subprocess.run([str(BRIDGE), "--init-nats", "--rotate-client-key", "--dir", str(tmp / "hub")], env=zb.conf_only_env(), capture_output=True, text=True)
             assert rotated_again.returncode == 0, rotated_again.stderr
             forged = tmp / "forged.creds"
             forged_text = mint_client(stale_seed, account, "lf-edge1.alice", "acme")

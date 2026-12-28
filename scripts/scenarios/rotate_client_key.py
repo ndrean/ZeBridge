@@ -121,7 +121,7 @@ def main() -> int:
         zb.ok("a live session runs on that JWT (subscribed to tenant acme's stream)")
 
         # ── 2. the rotation ─────────────────────────────────────────────────────────
-        r = subprocess.run([str(BRIDGE), "--init-nats", "--rotate-client-key"], cwd=tmp, capture_output=True, text=True)
+        r = subprocess.run([str(BRIDGE), "--init-nats", "--rotate-client-key"], cwd=tmp, env=zb.conf_only_env(), capture_output=True, text=True)
         outp = r.stdout + r.stderr
         new_seed = value(env.read_text(), "ZB_SIGNING_SEED")
         after = account_claims(conf.read_text(), acct)["nats"]["signing_keys"]
@@ -190,7 +190,7 @@ def main() -> int:
         # ── 5. the store from standard input ───────────────────────────────────────
         store_text = store.read_text()
         r = subprocess.run([str(BRIDGE), "--init-nats", "--rotate-client-key", "--store", "-"],
-                           cwd=tmp, input=store_text, capture_output=True, text=True)
+                           cwd=tmp, input=store_text, env=zb.conf_only_env(), capture_output=True, text=True)
         printed = value(r.stdout, "SK_CLIENT_SEED")
         if r.returncode == 0 and printed and printed != new_seed and store.read_text() == store_text \
                 and value(env.read_text(), "ZB_SIGNING_SEED") == printed:

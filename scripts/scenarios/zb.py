@@ -487,6 +487,13 @@ def another_bridge_running() -> bool:
     return False
 
 
+def conf_only_env() -> dict:
+    """The shell's env without NATS_URL, for `bridge --init-nats --update` / `--rotate-client-key` on a
+    scratch conf the scenario reloads itself: with a NATS_URL (.env.bridge's) the bridge sends the
+    account to that server with the scratch operator's key and exits 1 when refused (since 8eef2bc)."""
+    return {k: v for k, v in os.environ.items() if k != "NATS_URL"}
+
+
 def bridge_env(**overrides) -> dict:
     """Inherit the shell's env, then override.
 
