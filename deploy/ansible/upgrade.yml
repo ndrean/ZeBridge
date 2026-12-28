@@ -116,12 +116,40 @@
     - name: Which units this host has
       ansible.builtin.service_facts:
 
+    # The readings responder runs Python from a copy in /opt, not a package: nothing else updates
+    # it, and the hub's ran without a reconnect fix and the files' time bounds (2026-12-28).
+    - name: The readings responder's scripts, this tree's
+      ansible.builtin.copy:
+        src: "{{ item }}"
+        dest: /opt/zebridge-readings/examples/16-archive/
+        mode: "0644"
+      with_fileglob: "{{ zb_repo }}/examples/16-archive/*.py"
+      register: zb_readings_scripts
+      when: "'zebridge-readings.service' in ansible_facts.services"
+
+    - name: Its zb_archiver package, this tree's
+      ansible.builtin.copy:
+        src: "{{ zb_repo }}/zb-archiver/{{ item }}"
+        dest: "/opt/zebridge-readings/zb-archiver/{{ item }}"
+        mode: "0644"
+      loop: "{{ ['pyproject.toml'] + (query('fileglob', zb_repo ~ '/zb-archiver/src/zb_archiver/*.py') | map('regex_replace', '^.*/zb-archiver/', '') | list) }}"
+      register: zb_readings_package
+      when: "'zebridge-readings.service' in ansible_facts.services"
+
+    - name: Installed in its venv (it imports the installed copy, not the folder)
+      ansible.builtin.command: /opt/zebridge-readings/venv/bin/pip install -q --no-deps /opt/zebridge-readings/zb-archiver
+      args:
+        chdir: /tmp
+      when: zb_readings_package is changed and not ansible_check_mode
+
     - name: The hand-installed units → restarted too
       ansible.builtin.systemd_service:
         name: "{{ item }}"
         state: restarted
       loop: [zebridge-admission, zebridge-archiver, zebridge-readings, zebridge-temperatures]
-      when: zb_installed is changed and not ansible_check_mode and (item ~ '.service') in ansible_facts.services
+      when: >-
+        not ansible_check_mode and (item ~ '.service') in ansible_facts.services and
+        (zb_installed is changed or (item == 'zebridge-readings' and (zb_readings_scripts is changed or zb_readings_package is changed)))
 
     - name: The old copies gone (/usr/local/bin comes first in PATH)
       ansible.builtin.file:
