@@ -1584,8 +1584,9 @@ pub fn main(init: std.process.Init) !void {
         // shape as the two size-cap bugs found on 2026-08-16: the row packs, the publish is
         // refused, and nothing in the data path says why. A buffer larger than the server
         // will accept is not a tuning choice, it is a configuration that cannot work.
-        if (publisher.js) |*js| {
-            if (nats_publisher.serverMaxPayload(js)) |max_payload| {
+        if (publisher.borrow()) |borrowed| {
+            defer borrowed.release();
+            if (nats_publisher.serverMaxPayload(borrowed.js)) |max_payload| {
                 if (event_buf_bytes + Config.Nats.payload_envelope_margin_bytes > max_payload) {
                     log.err(
                         "🔴 BASE_BUF={d} allows a {d} KB row, but this NATS server accepts at most {d} KB per message and the envelope (subject, headers, column keys, batch framing) needs roughly {d} KB more. A row in that range packs successfully and is then REJECTED at publish time. Lower BASE_BUF to {d} or raise max_payload in nats-server.conf.",
@@ -3033,7 +3034,10 @@ fn reconcileReadingsStreams(
     topo: *const topology_mod.Topology,
     limits: Config.StreamLimits,
 ) !void {
-    const js = if (publisher.js) |*j| j else return error.NotConnected;
+    // Also called by a catalogue reload, while other threads publish (Publisher.borrow).
+    const borrowed = publisher.borrow() orelse return error.NotConnected;
+    defer borrowed.release();
+    const js = borrowed.js;
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -3258,11 +3262,14 @@ fn reconcileCdcStreams(
     topo: *const topology_mod.Topology,
     limits: Config.StreamLimits,
 ) !void {
-    const js = if (publisher.js) |*j| j else return error.NotConnected;
+    // Also called by a catalogue reload, while other threads publish (Publisher.borrow).
+    const borrowed = publisher.borrow() orelse return error.NotConnected;
+    defer borrowed.release();
+    const js = borrowed.js;
 
     // Restricted leaves consume filtered manifest projections, never the shared KV.
     if (publisher.config.endpoint.js_domain) |domain|
-        try @import("leaf_scope.zig").ensureProjections(allocator, publisher.conn.?, topo, domain);
+        try @import("leaf_scope.zig").ensureProjections(allocator, borrowed.conn, topo, domain);
 
     // ── per-tenant streams: ensure, create when missing ─────────────────────────
     for (topo.tenants) |tenant| {
