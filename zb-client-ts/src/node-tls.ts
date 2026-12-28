@@ -28,7 +28,7 @@ export function bindEndpointTls(options: any): any {
         return !isIP(hostname) ? hostname : undefined;
       },
       checkServerIdentity: (_fallback: string, cert: any) => {
-        if (!hostname) return new Error('Endpoint TLS name missing: the pinned @nats-io/transport-node 3.4.0 is required');
+        if (!hostname) return new Error('Endpoint TLS name missing: the pinned @nats-io/transport-node 3.5.0 is required');
         if (tlsSelection !== selection) return new Error('TLS options were copied before this endpoint selection; unsupported NATS transport');
         const expected = hostname;
         return checkServerIdentity(expected, cert) ?? customCheck?.(expected, cert);
