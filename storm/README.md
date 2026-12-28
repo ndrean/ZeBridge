@@ -50,7 +50,7 @@ On the load machine (Debian or Ubuntu, Python 3.11 or later), as root, then the 
 useradd -m soak && sudo -u soak mkdir -m 700 /home/soak/storm
 scp storm/storm.py storm/soak.py storm/zb-soak.service soak-codes.txt root@LOAD:/home/soak/storm/ && rm soak-codes.txt   # from the Mac
 chown -R soak: /home/soak/storm && cd /home/soak/storm
-sudo -u soak python3 -m venv .venv && sudo -u soak .venv/bin/pip install -q zebridge==0.3.8   # the hub's version: bridge --version
+sudo -u soak python3 -m venv .venv && sudo -u soak .venv/bin/pip install -q zebridge==0.3.9   # the hub's version: bridge --version
 sudo -u soak .venv/bin/python storm.py enroll soak-codes.txt ids --bridge https://bridge.zebridge.eu --parallel 2 && rm soak-codes.txt
 install -m 0644 zb-soak.service /etc/systemd/system/ && systemctl daemon-reload && systemctl enable --now zb-soak
 journalctl -u zb-soak -f
