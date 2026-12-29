@@ -1,3 +1,8 @@
+## 0.3.10
+
+- On an iPhone or a Mac, a server that closes the connection while libzb is connecting is one failed attempt, and libzb tries again. Before, that case was undefined behaviour.
+- When a saved position cannot be checked, the log line names the cause: the hub refused the read (a missing permission), or it did not answer (a leader election, a slow link).
+
 ## 0.3.6
 
 - No change in the package: its version follows ZeBridge's releases (this one changes the readings archiver).
