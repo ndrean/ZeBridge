@@ -32,6 +32,7 @@ services:
     command: ["postgres", "-c", "wal_level=logical", "-c", "max_connections=200", "-c", "max_slot_wal_keep_size=2GB"]
     volumes:
       - pg-data:/var/lib/postgresql
+    init: true   # PostgreSQL as PID 1 takes a health check that timed out for a crashed child, and restarts
     healthcheck:
       test: ["CMD", "pg_isready", "-U", "postgres", "-d", "app"]
       interval: 2s
