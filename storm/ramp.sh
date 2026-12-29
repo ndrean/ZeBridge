@@ -40,7 +40,7 @@ run)
   # 255 is ssh's own: the connection dropped, the run did not end. Follow it again (its log from the start).
   while :; do
     r=0
-    on 'sudo journalctl -u ramp -o cat -f -n +1 & J=$!; while systemctl is-active -q ramp; do sleep 3; done; sleep 2; sudo kill $J; exit 0' > "$R/ramp.log" || r=$?
+    on 'sudo journalctl -u ramp -o cat -f --no-tail & J=$!; while systemctl is-active -q ramp; do sleep 3; done; sleep 2; sudo kill $J; exit 0' > "$R/ramp.log" || r=$?
     [ $r -eq 255 ] || break
     echo "the connection to $GEN dropped: following again" >&2; sleep 5
   done
