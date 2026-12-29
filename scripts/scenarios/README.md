@@ -225,7 +225,7 @@ The outage scenarios stop, kill or cut one component under a running stack and a
 Before replaying them (`run.py` checks the first two itself):
 
 1. **Re-apply the init SQL** (`bridge --init-sql`, both templates) on the stack's database. The bridge now reads the GC floor with `zebridge_gc_floor_acquire()` inside every write's transaction and refuses writes (`GcFloorUnavailable`, retried) while it is missing; the sweeper needs `zebridge_gc_advance()` and `zebridge_gc_sweeper_lock()`.
-2. **Rebuild `bridge`, `bridge_sweeper` and libzb** (`zig build -Doptimize=ReleaseFast`, and `libzb` with `-Dtest-faults=true -p zig-out-faults` for the fault checks).
+2. **Rebuild `bridge`, `bridge_sweeper` and libzb** (`zig build -Doptimize=ReleaseSafe`, the mode production ships; `cd libzb && zig build -Doptimize=ReleaseFast`, and again with `-Dtest-faults=true -p zig-out-faults` for the fault checks).
 3. **Stop any sweeper daemon of the stack** for the scenarios that start their own (`sweeper*`, `reaps`, `drip`): one sweeper per database, a second idles on the lock and `--once` exits 2.
 4. A host that is not the native macOS stack says where its PostgreSQL is: `ZB_PG_CTL` (a wrapper script is fine), `ZB_PGDATA`, `ZB_PG_LOG`, `ZB_PG_OPTS` (the flags, `wal_level=logical` among them) — `pg_restart`, `sweeper_restart` and `matrix` read them.
 

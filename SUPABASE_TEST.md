@@ -17,7 +17,7 @@ What runs where:
   curl -6 https://ifconfig.co     # prints an IPv6 address: good
   ```
 
-* The bridge built (`zig build -Doptimize=ReleaseFast`), `nats-server` and `psql` on the PATH.
+* The bridge built (`zig build -Doptimize=ReleaseSafe`), `nats-server` and `psql` on the PATH.
 
 ## 1. The connection file
 

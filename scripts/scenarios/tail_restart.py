@@ -6,7 +6,7 @@ restarted, which forgets them; rows written afterwards reach the same client pro
 position is the client's, so the new consumers start where the replica is, after a random
 hold so that a fleet does not ask NATS at once. The bridge's side of a NATS restart: bridge_nats.py.
 
-Needs psql and nats-server, a ReleaseFast bridge and libzb, and a PostgreSQL superuser at
+Needs psql and nats-server, a ReleaseSafe bridge, a ReleaseFast libzb, and a PostgreSQL superuser at
 127.0.0.1:${ZB_TEST_PG_PORT:-5432}. Private stack.
 """
 import asyncio, os, pathlib, sys, tempfile, time

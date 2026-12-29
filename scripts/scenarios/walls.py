@@ -31,7 +31,7 @@ library: 128 with the fork's `zebridge 42` (the pinned one), 46 without it). Eac
 
 Usage:  python scripts/scenarios/walls.py [--only A,C]
 Needs PostgreSQL superuser at 127.0.0.1:5432, nats-server, zig-out/bin/bridge, and for E the
-fault build:  zig build -Doptimize=ReleaseFast -Dtest-faults=true -p zig-out-faults
+fault build:  zig build -Doptimize=ReleaseSafe -Dtest-faults=true -p zig-out-faults
 """
 import asyncio, json, os, pathlib, re, signal, subprocess, sys, tempfile, time, urllib.request
 

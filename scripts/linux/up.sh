@@ -9,7 +9,7 @@
 #
 # Needs: PostgreSQL server binaries (initdb, pg_ctl, psql: the postgresql package; ZB_PGBIN names the directory
 # if they are not on PATH or in /usr/lib/postgresql/*/bin), nats-server >= 2.15, the nats and nsc command-line
-# tools, a built bridge (zig build -Doptimize=ReleaseFast: its --init-sql output is what is applied) and .env.bridge
+# tools, a built bridge (zig build -Doptimize=ReleaseSafe: its --init-sql output is what is applied) and .env.bridge
 # with BRIDGE_CDC_PUBLICATION. Run as root (a container, a sandbox) PostgreSQL is started as the `postgres` user:
 # it refuses to run as root.
 set -euo pipefail
@@ -24,7 +24,7 @@ NATS_PID="$ROOT/scripts/native/nats-server.pid"   # where chaos.py, nats_outage.
 die() { echo "[linux] $*" >&2; exit 1; }
 need() { command -v "$1" >/dev/null 2>&1 || die "$1 is not on PATH — $2"; }
 
-[ -x "$BRIDGE" ] || die "no bridge at $BRIDGE — build it first: zig build -Doptimize=ReleaseFast"
+[ -x "$BRIDGE" ] || die "no bridge at $BRIDGE — build it first: zig build -Doptimize=ReleaseSafe"
 need nats-server "install nats-server >= 2.15 (https://github.com/nats-io/nats-server/releases)"
 need nats "install the NATS CLI (https://github.com/nats-io/natscli/releases)"
 need nsc "install nsc (https://github.com/nats-io/nsc/releases)"

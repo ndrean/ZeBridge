@@ -23,7 +23,7 @@ does not follow) and `run_stale_manifest` (the manifest survived, the messages u
 `run_leaf`: the clients are connected to a seeding leaf that stays up, so no reconnect tells them.
 A part's name as the argument plays it alone.
 
-Needs psql and nats-server, a ReleaseFast bridge and libzb, and a PostgreSQL superuser at
+Needs psql and nats-server, a ReleaseSafe bridge, a ReleaseFast libzb, and a PostgreSQL superuser at
 127.0.0.1:${ZB_TEST_PG_PORT:-5432}. Private stack.
 """
 import asyncio, os, pathlib, shutil, signal, sys, tempfile, threading, time

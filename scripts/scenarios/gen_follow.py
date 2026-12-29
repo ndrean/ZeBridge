@@ -28,7 +28,7 @@ Isolated like burst_tls.py: a scratch database (rendered from the templates), a 
 nats-server without auth, the bridge on its own slot and port. Nothing of the dev stack is
 written to, but the scratch slot's WAL is the dev cluster's: keep a disk guard on.
 
-Needs nats-server, the nats CLI, envsubst, psql, a ReleaseFast bridge and libzb, and
+Needs nats-server, the nats CLI, envsubst, psql, a ReleaseSafe bridge, a ReleaseFast libzb, and
 `.env.admin` and `.env.bridge` sourced (the role URLs and the template variables).
 """
 import argparse, ctypes, json, os, pathlib, signal, subprocess, sys, tempfile, threading, time

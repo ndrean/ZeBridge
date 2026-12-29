@@ -21,7 +21,7 @@ SYS_SEED and NATS_URL (the three members) and sends the new account JWT on $SYS.
   C6  --rotate-client-key run on member 0's conf with NATS_URL: a user the old key signed is refused
       on every member, and both revocations hold
 
-F2 needs the bridge fault build: zig build -Doptimize=ReleaseFast -Dtest-faults=true -p zig-out-faults
+F2 needs the bridge fault build: zig build -Doptimize=ReleaseSafe -Dtest-faults=true -p zig-out-faults
 (ZB_FAULT_BRIDGE_BIN picks another).
 
 RC_NO_PUSH=1 runs it without SYS_SEED (the control: the conf of member 0 alone is amended and

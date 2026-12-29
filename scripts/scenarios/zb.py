@@ -529,7 +529,7 @@ class Bridge:
 
     def __enter__(self):
         if not BRIDGE.exists():
-            sys.exit(f"{BRIDGE} not found — run `zig build -Doptimize=ReleaseFast`")
+            sys.exit(f"{BRIDGE} not found — run `zig build -Doptimize=ReleaseSafe`")
         self.log = open(self.log_path, "w")
         self.proc = subprocess.Popen(
             [str(BRIDGE), *BRIDGE_ARGS], env=self.env, stdout=subprocess.DEVNULL, stderr=self.log
