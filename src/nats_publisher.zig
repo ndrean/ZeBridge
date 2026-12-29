@@ -85,12 +85,35 @@ pub const Publisher = struct {
     /// the flush thread, and `main` hung in its join after a SIGTERM with NATS down.
     stop: ?*const std.atomic.Value(bool) = null,
     io: std.Io = undefined,
-    /// Publish windows open on `conn`. Each holds a subscription on it, and a subscription
-    /// must be released before its connection (nats.zig's contract: destroying a connection
-    /// with live subscriptions panics; before 072c4a7 it freed them under the window).
-    /// `teardown` waits for this to reach 0; `beginWindow` counts under `reconnect_mutex`,
-    /// so no window opens while a reconnect waits.
-    open_windows: std.atomic.Value(u32) = .init(0),
+    /// Guards `conn` and `js`, which three threads use: the flush thread, the HTTP threads
+    /// (enrollment) and the main thread (housekeeping, catalogue reloads). Each use holds
+    /// it shared (`borrow`), a publish window for its whole life; `teardown` holds it
+    /// exclusive, so a reconnect on one thread never frees the connection under another's
+    /// request, nor under a window's subscription (nats.zig panics on a connection
+    /// destroyed with live subscriptions). Not re-entrant, and a waiting writer blocks new
+    /// readers: a borrower never calls a method that borrows or reconnects.
+    conn_lock: std.Io.RwLock = .init,
+
+    /// `conn` and `js` for one use, under `conn_lock` held shared: they stay valid until
+    /// `release`. Bound every use by a timeout, as JetStream requests are: a reconnect
+    /// waits for it.
+    pub const Borrowed = struct {
+        publisher: *Publisher,
+        js: *nats.JetStream,
+        conn: *nats.Connection,
+
+        pub fn release(self: Borrowed) void {
+            self.publisher.conn_lock.unlockShared(self.publisher.io);
+        }
+    };
+
+    /// Null when there is no connection (before `connect`, or a reconnect gave up).
+    pub fn borrow(self: *Publisher) ?Borrowed {
+        self.conn_lock.lockSharedUncancelable(self.io);
+        if (self.js) |*js| return .{ .publisher = self, .js = js, .conn = self.conn.? };
+        self.conn_lock.unlockShared(self.io);
+        return null;
+    }
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -113,9 +136,8 @@ pub const Publisher = struct {
     /// outstanding acks, which is only correct when the caller is about to fail the
     /// flush into the retry path anyway.
     pub fn beginWindow(self: *Publisher, allocator: std.mem.Allocator) !PublishWindow {
-        self.reconnect_mutex.lockUncancelable(self.io);
-        defer self.reconnect_mutex.unlock(self.io);
-        const conn = self.conn orelse return error.NotConnected;
+        const borrowed = self.borrow() orelse return error.NotConnected;
+        errdefer borrowed.release();
         // Unique per window: monotonic time plus a process-wide counter. This only has
         // to never collide with another subscription of this process on this server —
         // no unguessability requirement, so no need for a CSPRNG.
@@ -127,9 +149,8 @@ pub const Publisher = struct {
         errdefer allocator.free(prefix);
         const wildcard = try std.fmt.allocPrint(allocator, "{s}*", .{prefix});
         defer allocator.free(wildcard);
-        const sub = try conn.subscribeSync(wildcard);
-        _ = self.open_windows.fetchAdd(1, .acq_rel);
-        return .{ .publisher = self, .sub = sub, .prefix = prefix, .allocator = allocator };
+        const sub = try borrowed.conn.subscribeSync(wildcard);
+        return .{ .publisher = self, .borrowed = borrowed, .sub = sub, .prefix = prefix, .allocator = allocator };
     }
 
     /// The resolved address, for anything that needs to connect the same way.
@@ -177,8 +198,10 @@ pub const Publisher = struct {
         defer self.allocator.free(url);
         try conn.connect(url);
 
+        self.conn_lock.lockUncancelable(self.io);
         self.conn = conn;
         self.js = nats.JetStream.init(conn, .{ .domain = self.config.endpoint.js_domain });
+        self.conn_lock.unlock(self.io);
 
         log.info("🟢 Connected to NATS at {s}:{d}", .{ ep.host, ep.port });
         log.info("✅ JetStream context acquired", .{});
@@ -279,11 +302,11 @@ pub const Publisher = struct {
     /// Separate from `deinit` because `reconnect` needs exactly this and nothing else —
     /// no logging, no "was_connected" bookkeeping.
     fn teardown(self: *Publisher) void {
-        // A window open on this connection belongs to the flush thread, whose drain is
-        // bounded (publish_ack_timeout_ms): it ends, releases its subscription, and only
-        // then may the connection go. The flush thread itself never gets here with its
-        // window open (flushRunWindowed closes it before falling back to `publish`).
-        while (self.open_windows.load(.acquire) > 0) utils.sleep(5 * std.time.ns_per_ms);
+        // Waits for every borrower: a window's drain (publish_ack_timeout_ms), a request
+        // (its own timeout). The flush thread never gets here with its window open
+        // (publishCDCSubBatch closes it before falling back to `publish`).
+        self.conn_lock.lockUncancelable(self.io);
+        defer self.conn_lock.unlock(self.io);
         self.js = null; // borrows the connection; drop it first
         if (self.conn) |conn| {
             conn.deinit();
@@ -294,7 +317,9 @@ pub const Publisher = struct {
 
     /// Check if NATS connection is alive
     pub fn isConnected(self: *Publisher) bool {
-        return self.is_connected.load(.seq_cst) and self.js != null;
+        const borrowed = self.borrow() orelse return false;
+        borrowed.release();
+        return self.is_connected.load(.seq_cst);
     }
 
     /// Publish a message to JetStream with headers (synchronous)
@@ -326,37 +351,24 @@ pub const Publisher = struct {
         msg_id: ?[]const u8,
         data: []const u8,
     ) !void {
-        if (self.js) |*js| {
-            var res = js.publish(subject, data, .{ .msg_id = msg_id }) catch |err| {
-                // NATS answered: no stream takes this subject. The connection is fine, and
-                // a reconnect would only repeat the same answer.
-                if (err == error.NoStreamResponse) return err;
-                log.warn("NATS publish failed: {s} - attempting reconnection", .{@errorName(err)});
-                self.is_connected.store(false, .seq_cst);
+        self.publishOnce(subject, msg_id, data) catch |err| {
+            // NATS answered: no stream takes this subject. The connection is fine, and
+            // a reconnect would only repeat the same answer.
+            if (err == error.NoStreamResponse) return err;
+            if (err != error.NotConnected) log.warn("NATS publish failed: {s} - attempting reconnection", .{@errorName(err)});
+            self.is_connected.store(false, .seq_cst);
+            if (!self.reconnect()) return if (err == error.NotConnected) error.NotConnected else error.ReconnectionFailed;
+            return self.publishOnce(subject, msg_id, data);
+        };
+    }
 
-                if (!self.reconnect()) return error.ReconnectionFailed;
-
-                if (self.js) |*js_retry| {
-                    var retry = try js_retry.publish(subject, data, .{ .msg_id = msg_id });
-                    log.debug("[INSTR] PubAck(retry) {s} msg_id={s} -> stream={s} seq={d} dup={}", .{ subject, msg_id orelse "-", retry.value.stream, retry.value.seq, retry.value.duplicate });
-                    retry.deinit();
-                    return;
-                }
-                return error.NotConnected;
-            };
-            log.debug("[INSTR] PubAck {s} msg_id={s} -> stream={s} seq={d} dup={}", .{ subject, msg_id orelse "-", res.value.stream, res.value.seq, res.value.duplicate });
-            res.deinit();
-            return;
-        }
-
-        if (!self.reconnect()) return error.NotConnected;
-
-        if (self.js) |*js| {
-            var res = try js.publish(subject, data, .{ .msg_id = msg_id });
-            res.deinit();
-        } else {
-            return error.NotConnected;
-        }
+    /// One attempt. Releases the connection before returning: `reconnect` needs it.
+    fn publishOnce(self: *Publisher, subject: []const u8, msg_id: ?[]const u8, data: []const u8) !void {
+        const borrowed = self.borrow() orelse return error.NotConnected;
+        defer borrowed.release();
+        var res = try borrowed.js.publish(subject, data, .{ .msg_id = msg_id });
+        defer res.deinit();
+        log.debug("[INSTR] PubAck {s} msg_id={s} -> stream={s} seq={d} dup={}", .{ subject, msg_id orelse "-", res.value.stream, res.value.seq, res.value.duplicate });
     }
 
     /// Publish without headers (for simple messages)
@@ -381,12 +393,11 @@ pub const Publisher = struct {
     /// analysed because nothing called it. The library's own `js.getStreamInfo` is the
     /// real API; this wraps it for a bool.
     pub fn streamExists(self: *Publisher, stream_name: []const u8) bool {
-        if (self.js) |*js| {
-            var res = js.getStreamInfo(stream_name) catch return false;
-            res.deinit();
-            return true;
-        }
-        return false;
+        const borrowed = self.borrow() orelse return false;
+        defer borrowed.release();
+        var res = borrowed.js.getStreamInfo(stream_name) catch return false;
+        res.deinit();
+        return true;
     }
 
     /// True only when JetStream answers that the stream does not exist. Unlike
@@ -394,53 +405,11 @@ pub const Publisher = struct {
     /// answer and returns false: a caller that drops events on `true` must never do it
     /// on a guess.
     pub fn streamMissing(self: *Publisher, stream_name: []const u8) bool {
-        if (self.js) |*js| {
-            var res = js.getStreamInfo(stream_name) catch |err| return err == error.StreamNotFound;
-            res.deinit();
-        }
+        const borrowed = self.borrow() orelse return false;
+        defer borrowed.release();
+        var res = borrowed.js.getStreamInfo(stream_name) catch |err| return err == error.StreamNotFound;
+        res.deinit();
         return false;
-    }
-
-    /// Purge all messages from a stream
-    /// Automatically attempts reconnection on connection failures.
-    pub fn purgeStream(self: *Publisher, stream_name: []const u8) !void {
-        // Fast path: try purge if connected
-        if (self.js) |*js| {
-            js.PURGE(stream_name) catch |err| {
-                // Connection might be lost, mark as disconnected
-                log.warn("NATS purge failed: {s} - attempting reconnection", .{@errorName(err)});
-                self.is_connected.store(false, .seq_cst);
-
-                // Attempt reconnection
-                if (!self.reconnect()) {
-                    return error.ReconnectionFailed;
-                }
-
-                // Retry purge after reconnection
-                if (self.js) |*js_retry| {
-                    try js_retry.PURGE(stream_name);
-                    log.info("☑️ Stream '{s}' purged", .{stream_name});
-                    return;
-                }
-
-                return error.NotConnected;
-            };
-            log.info("☑️ Stream '{s}' purged", .{stream_name});
-            return;
-        }
-
-        // Not connected, try to reconnect first
-        if (!self.reconnect()) {
-            return error.NotConnected;
-        }
-
-        // Retry after reconnection
-        if (self.js) |*js| {
-            try js.PURGE(stream_name);
-            log.info("☑️ Stream '{s}' purged", .{stream_name});
-        } else {
-            return error.NotConnected;
-        }
     }
 };
 
@@ -456,41 +425,6 @@ pub fn serverMaxPayload(js: *nats.JetStream) ?u64 {
     return if (mp > 0) @intCast(mp) else null;
 }
 
-/// Verify a stream exists, by asking JetStream.
-///
-/// ⚠️ Was a no-op — the vendored client exposed no INFO API, so "verified" meant nothing
-/// and a missing stream surfaced later as publishes that silently went nowhere. It now
-/// actually checks, which is the difference between the startup log being a claim and
-/// being a fact.
-pub fn ensureStream(js: *nats.JetStream, allocator: std.mem.Allocator, stream_name: []const u8) !void {
-    _ = allocator;
-    var res = js.getStreamInfo(stream_name) catch |err| {
-        log.err("🔴 Stream '{s}' is not reachable: {s}", .{ stream_name, @errorName(err) });
-        return error.StreamNotFound;
-    };
-    defer res.deinit();
-}
-
-/// Check multiple JetStream streams exist
-///
-/// Verifies that all required streams are created and accessible.
-pub fn checkStreams(
-    publisher: *Publisher,
-    allocator: std.mem.Allocator,
-    stream_names: []const []const u8,
-) !void {
-    log.info("Verifying {d} NATS JetStream stream(s)...", .{stream_names.len});
-
-    if (publisher.js) |*js| {
-        for (stream_names) |stream_name| {
-            try ensureStream(js, allocator, stream_name);
-            log.info("  ✅ Stream '{s}' verified", .{stream_name});
-        }
-    } else {
-        return error.NotConnected;
-    }
-}
-
 /// A bounded in-flight JetStream publish window on one connection — see
 /// `Publisher.beginWindow`. The recovery contract: any missing ack, error ack, or
 /// status frame fails the WHOLE window, and the caller re-publishes the whole batch
@@ -501,6 +435,8 @@ var window_counter: std.atomic.Value(u64) = std.atomic.Value(u64).init(0);
 
 pub const PublishWindow = struct {
     publisher: *Publisher,
+    /// Held until `deinit`: the connection cannot be torn down under the subscription.
+    borrowed: Publisher.Borrowed,
     sub: *nats.Subscription,
     prefix: []u8,
     allocator: std.mem.Allocator,
@@ -511,7 +447,7 @@ pub const PublishWindow = struct {
 
     /// Write one message with a per-publish reply inbox and return without waiting.
     pub fn publish(self: *PublishWindow, subject: []const u8, msg_id: ?[]const u8, data: []const u8) !void {
-        const conn = self.publisher.conn orelse return error.NotConnected;
+        const conn = self.borrowed.conn;
         const msg = try conn.newMsg();
         defer msg.deinit();
         try msg.setSubject(subject, false);
@@ -568,9 +504,9 @@ pub const PublishWindow = struct {
 
     pub fn deinit(self: *PublishWindow) void {
         self.sub.deinit();
-        _ = self.publisher.open_windows.fetchSub(1, .acq_rel); // after: the connection may go now
         self.inflight.deinit(self.allocator);
         self.allocator.free(self.prefix);
+        self.borrowed.release(); // last: the connection may go now
     }
 };
 
@@ -608,5 +544,36 @@ test "a reconnect from another thread waits for the open publish window (needs Z
     win_open = false;
     t.join();
     try std.testing.expect(done.load(.acquire));
+    try std.testing.expect(p.isConnected());
+}
+
+test "a reconnect on one thread never frees the connection under another's request (needs ZB_TEST_NATS_PORT)" {
+    // As in production: the flush or an HTTP thread reconnects while the main thread (or
+    // another HTTP thread) has a request in flight on the same connection.
+    const port_s = std.c.getenv("ZB_TEST_NATS_PORT") orelse return error.SkipZigTest;
+    const port = try std.fmt.parseInt(u16, std.mem.span(port_s), 10);
+    var p = try Publisher.init(std.testing.allocator, .{ .endpoint = .{ .host = "127.0.0.1", .port = port } }, std.testing.io);
+    defer p.deinit();
+    try p.connect();
+
+    const Requests = struct {
+        fn run(pp: *Publisher, stop: *std.atomic.Value(bool), calls: *std.atomic.Value(u32)) void {
+            while (!stop.load(.acquire)) {
+                _ = pp.streamMissing("ZB_PUBLISHER_LOCK_TEST");
+                pp.publish("zb.publisher.lock.test", null, "x") catch {};
+                _ = calls.fetchAdd(1, .monotonic);
+            }
+        }
+    };
+    var stop: std.atomic.Value(bool) = .init(false);
+    var calls: std.atomic.Value(u32) = .init(0);
+    const t = try std.Thread.spawn(.{}, Requests.run, .{ &p, &stop, &calls });
+    for (0..50) |_| {
+        p.is_connected.store(false, .seq_cst);
+        try std.testing.expect(p.reconnect());
+    }
+    stop.store(true, .release);
+    t.join();
+    try std.testing.expect(calls.load(.monotonic) > 0);
     try std.testing.expect(p.isConnected());
 }

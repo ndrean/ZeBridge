@@ -1119,7 +1119,9 @@ pub const EventProcessor = struct {
     /// on, and the stale key is at worst what it was before 2026-08-29 (NOTES §1.12).
     pub fn purgeTenantKey(self: *EventProcessor, principal: []const u8) void {
         const publ = self.publisher orelse return;
-        const js = if (publ.js) |*j| j else return;
+        const borrowed = publ.borrow() orelse return;
+        defer borrowed.release();
+        const js = borrowed.js;
         if (js.kvBucket(self.topology.kv_tenants)) |kv_const| {
             var kv = kv_const;
             defer kv.deinit();
@@ -1141,7 +1143,9 @@ pub const EventProcessor = struct {
     /// right behind it cannot purge before the ban lands (`liftRevoked`).
     pub fn publishRevoked(self: *EventProcessor, principal: []const u8) void {
         const publ = self.publisher orelse return;
-        const js = if (publ.js) |*j| j else return;
+        const borrowed = publ.borrow() orelse return;
+        defer borrowed.release();
+        const js = borrowed.js;
         var buf: [256]u8 = undefined;
         const subject = std.fmt.bufPrint(&buf, "{s}.{s}.revoked", .{ self.topology.mutation_ack_prefix, principal }) catch return;
         // §10kn: `--revoke --purge` recorded before the mapping delete that brought us
@@ -1195,7 +1199,9 @@ pub const EventProcessor = struct {
             return false;
         }
         const publ = self.publisher orelse return false;
-        const js = if (publ.js) |*j| j else return false;
+        const borrowed = publ.borrow() orelse return false;
+        defer borrowed.release();
+        const js = borrowed.js;
         var buf: [256]u8 = undefined;
         const subject = std.fmt.bufPrint(&buf, "{s}.{s}.revoked", .{ self.topology.mutation_ack_prefix, principal }) catch return false;
         if (js.purgeStream(self.topology.stream_verdicts, .{ .filter = subject })) |res| {
@@ -1231,7 +1237,9 @@ pub const EventProcessor = struct {
     /// revoked principal inside the max-age — so this is one request plus a purge each.
     fn liftStaleBans(self: *EventProcessor, arena: std.mem.Allocator) usize {
         const publ = self.publisher orelse return 0;
-        const js = if (publ.js) |*j| j else return 0;
+        const borrowed = publ.borrow() orelse return 0;
+        defer borrowed.release();
+        const js = borrowed.js;
         const api = js.apiSubject(arena, "STREAM.INFO.{s}", .{self.topology.stream_verdicts}) catch return 0;
         const body = std.fmt.allocPrint(arena, "{{\"subjects_filter\":\"{s}.*.revoked\"}}", .{self.topology.mutation_ack_prefix}) catch return 0;
         const reply = js.nc.request(api, body, js.opts.request_timeout) catch |err| {
@@ -1261,7 +1269,9 @@ pub const EventProcessor = struct {
     /// it read — a replacement published in between survives the purge.
     fn pruneDroppedTable(self: *EventProcessor, arena: std.mem.Allocator, table: []const u8, dropped_inc: ?i64) void {
         const publ = self.publisher orelse return;
-        const js = if (publ.js) |*j| j else return;
+        const borrowed = publ.borrow() orelse return;
+        defer borrowed.release();
+        const js = borrowed.js;
 
         const open = self.topology.open_tenant;
         const tenant_scoped = self.tenant_rules.contains(table);
@@ -2429,23 +2439,36 @@ pub const EventProcessor = struct {
         // A key that cannot be read is put. A notice lost with a stopped bridge is not this
         // pass's to reissue: the roster row it belonged to was never confirmed, and the slot
         // replays it.
-        var tenants_kv = if (self.publisher) |publ| (if (publ.js) |*js| (js.kvBucket(self.topology.kv_tenants) catch null) else null) else null;
-        defer if (tenants_kv) |*kv| kv.deinit();
+        // Read under the borrow, queue after it: a slot can wait for room in the ring, the
+        // ring for the flush thread, and the flush thread for a reconnect that waits for
+        // this borrow.
+        var same: std.StringHashMapUnmanaged(void) = .empty;
+        if (self.publisher) |publ| if (publ.borrow()) |borrowed| {
+            defer borrowed.release();
+            if (borrowed.js.kvBucket(self.topology.kv_tenants)) |kv_const| {
+                var kv = kv_const;
+                defer kv.deinit();
+                var it = self.roster.iterator();
+                while (it.next()) |e| {
+                    if (e.value_ptr.items.len == 0) continue;
+                    var entry = kv.get(e.key_ptr.*) catch continue;
+                    defer entry.deinit();
+                    if (std.mem.eql(u8, entry.value, try Topology.tenantsValue(arena, e.value_ptr.items)))
+                        try same.put(arena, e.key_ptr.*, {});
+                }
+            } else |_| {}
+        };
         var published: usize = 0;
         var unchanged: usize = 0;
         var pit = self.roster.iterator();
         while (pit.next()) |e| {
             if (e.value_ptr.items.len == 0) continue;
-            if (tenants_kv) |*kv| if (kv.get(e.key_ptr.*)) |entry_const| {
-                var entry = entry_const;
-                defer entry.deinit();
+            if (same.contains(e.key_ptr.*)) {
                 const value = try Topology.tenantsValue(arena, e.value_ptr.items);
-                if (std.mem.eql(u8, entry.value, value)) {
-                    try self.releaseSlotToQueue(try self.packRosterNote(arena, e.key_ptr.*, value, 0, boot_lsn));
-                    unchanged += 1;
-                    continue;
-                }
-            } else |_| {};
+                try self.releaseSlotToQueue(try self.packRosterNote(arena, e.key_ptr.*, value, 0, boot_lsn));
+                unchanged += 1;
+                continue;
+            }
             const slot_idx = try self.packRosterSet(arena, e.key_ptr.*, 0, boot_lsn);
             try self.releaseSlotToQueue(slot_idx);
             published += 1;
@@ -2460,7 +2483,9 @@ pub const EventProcessor = struct {
         // pull. Measured on the dev stack: 25 tenants deleted with the bridge down,
         // `$KV.tenants.mapper` still answered after the next boot.
         var stale: usize = 0;
-        if (self.publisher) |publ| if (publ.js) |*js| {
+        if (self.publisher) |publ| if (publ.borrow()) |borrowed| {
+            defer borrowed.release();
+            const js = borrowed.js;
             if (js.kvBucket(self.topology.kv_tenants)) |kv_const| {
                 var kv = kv_const;
                 defer kv.deinit();
@@ -2524,17 +2549,37 @@ pub const EventProcessor = struct {
         const arena = arena_state.allocator();
 
         const publ = self.publisher orelse return;
-        const js = if (publ.js) |*j| j else return;
-        var kv = js.kvBucket(self.topology.kv_schemas) catch |err| {
-            log.warn("🗑️ schemas bucket unreachable at boot ({s}) — drops not reconciled", .{@errorName(err)});
-            return;
-        };
-        defer kv.deinit();
-        const listed = kv.keys() catch |err| {
-            log.warn("🗑️ could not list $KV.{s} to reconcile drops: {s} — a table dropped while this bridge was down would stand", .{ self.topology.kv_schemas, @errorName(err) });
-            return;
-        };
-        defer listed.deinit();
+        // The keys under a borrow, the rest after it: the loop queues slots (a slot can
+        // wait for the flush thread, the flush thread for a reconnect, the reconnect for
+        // every borrow), and `pruneDroppedTable` borrows on its own.
+        var candidates: std.ArrayList([]const u8) = .empty;
+        var listed_count: usize = 0;
+        {
+            const borrowed = publ.borrow() orelse return;
+            defer borrowed.release();
+            var kv = borrowed.js.kvBucket(self.topology.kv_schemas) catch |err| {
+                log.warn("🗑️ schemas bucket unreachable at boot ({s}) — drops not reconciled", .{@errorName(err)});
+                return;
+            };
+            defer kv.deinit();
+            const listed = kv.keys() catch |err| {
+                log.warn("🗑️ could not list $KV.{s} to reconcile drops: {s} — a table dropped while this bridge was down would stand", .{ self.topology.kv_schemas, @errorName(err) });
+                return;
+            };
+            defer listed.deinit();
+            listed_count = listed.value.len;
+            for (listed.value) |key| {
+                if (Preflight.isInternalTable(key)) continue;
+                // Already a tombstone: leave it. Re-publishing one every boot would hand
+                // every client the same death notice for ever and churn the bucket.
+                if (kv.get(key)) |entry_const| {
+                    var entry = entry_const;
+                    defer entry.deinit();
+                    if (std.mem.find(u8, entry.value, "\"dropped\":true") != null) continue;
+                } else |_| {}
+                try candidates.append(arena, try arena.dupe(u8, key));
+            }
+        }
 
         var standard_pg_config = self.pg_config.*;
         standard_pg_config.replication = false;
@@ -2552,17 +2597,8 @@ pub const EventProcessor = struct {
         };
 
         var tombstoned: usize = 0;
-        log.debug("🗑️ reconcile: {d} key(s) in $KV.{s}", .{ listed.value.len, self.topology.kv_schemas });
-        for (listed.value) |key| {
-            if (Preflight.isInternalTable(key)) continue;
-            // Already a tombstone: leave it. Re-publishing one every boot would hand
-            // every client the same death notice for ever and churn the bucket.
-            if (kv.get(key)) |entry_const| {
-                var entry = entry_const;
-                defer entry.deinit();
-                if (std.mem.find(u8, entry.value, "\"dropped\":true") != null) continue;
-            } else |_| {}
-
+        log.debug("🗑️ reconcile: {d} key(s) in $KV.{s}", .{ listed_count, self.topology.kv_schemas });
+        for (candidates.items) |key| {
             const key_z = try arena.dupeSentinel(u8, key, 0);
             const params = [_]?[*:0]const u8{key_z.ptr};
             // Absent, and the incarnation that ended, in ONE statement: the bound for the
