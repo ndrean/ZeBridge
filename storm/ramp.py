@@ -16,7 +16,7 @@ Run it through ramp.sh, which watches the hub and stops this when the hub is in 
       machine's guard file while they are good. A limit passed stops the run at once; a guard that
       dies, or a Mac that sleeps, stops it too, by silence.
 """
-import argparse, bisect, json, math, os, pathlib, queue, resource, signal, subprocess, sys, threading, time
+import argparse, bisect, json, math, os, pathlib, queue, resource, shutil, signal, sqlite3, subprocess, sys, threading, time
 from datetime import datetime, timezone
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -163,6 +163,28 @@ class Ramp:
                 age = math.inf
             if age > self.args.guard_age:
                 raise Abort(f"the guard is silent ({age:.0f} s): nobody watches the hub")
+        if shutil.disk_usage(self.logs).free < 2 << 30:
+            raise Abort("less than 2 GB left on this machine's disk")
+
+    def trim(self):
+        """Every --trim seconds, the replicas' write-ahead logs go back into their databases. libzb leaves that to
+        SQLite at 10,000 pages of 16 KB: 160 MB a client, reached in about an hour at one write a second. 4,000
+        clients write 150 MB/s of it, and filled a 50 GB disk in minutes. PASSIVE never holds a client up, and only
+        a log that exists is touched: a database being created must find nobody else on it. From this process, which
+        has no libzb: two copies of SQLite in one process break each other's locks."""
+        while True:
+            time.sleep(self.args.trim)
+            for wal in pathlib.Path(self.args.dbs).glob("*.db-wal"):
+                try:
+                    if wal.stat().st_size < 1 << 20:
+                        continue
+                    db = sqlite3.connect(f"file:{str(wal)[:-4]}?mode=rw", uri=True, timeout=0)
+                    try:
+                        db.execute("PRAGMA wal_checkpoint(PASSIVE)")
+                    finally:
+                        db.close()
+                except (OSError, sqlite3.Error):
+                    pass   # busy or gone: the next pass
 
     def wait(self, seconds):
         end = time.monotonic() + seconds
@@ -286,6 +308,8 @@ class Ramp:
             sys.exit(f"--steps {self.args.steps}: rising numbers from 2, at most the {have} identities in {self.args.ids}")
         for s in (signal.SIGTERM, signal.SIGINT):
             signal.signal(s, lambda *_: setattr(self, "stopped", "stopped by a signal"))
+        if self.args.trim:
+            threading.Thread(target=self.trim, daemon=True).start()
         plan = [(t, False) for t in self.steps] + [(self.steps[-1], i == 0 and not self.args.no_cut) for i in range(self.args.hold)]
         say(f"▶ {self.steps} then {self.args.hold} hold period(s), {self.args.period:.0f} s each: about {len(plan) * self.args.period / 60:.0f} min")
         try:
@@ -322,17 +346,31 @@ while True:
 
 def guard(args):
     ssh = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=3"]
-    hub = subprocess.Popen(["sh", "-c", args.sampler] if args.sampler else [*ssh, args.hub, "python3 -I -u -"],
-                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
-    if not args.sampler:
-        hub.stdin.write(SAMPLER)
-        hub.stdin.close()
+
+    def numbers():
+        """The hub's, for as long as the run lasts: a connection that drops is opened again, and meanwhile nothing
+        touches the guard file (the clients stop after --guard-age)."""
+        for again in range(args.retries + 1):
+            if again:
+                say("the hub's numbers stopped: asking again")
+                time.sleep(args.retry_wait)
+            hub = subprocess.Popen(["sh", "-c", args.sampler] if args.sampler else [*ssh, args.hub, "python3 -I -u -"],
+                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+            try:
+                hub.stdin.write("" if args.sampler else SAMPLER)
+                hub.stdin.close()
+            except BrokenPipeError:
+                pass   # refused at once: its output ends too
+            for line in hub.stdout:
+                try:
+                    yield json.loads(line)
+                except ValueError:
+                    pass   # cut in the middle of a line
 
     def gen(cmd):
         return subprocess.run(["sh", "-c", cmd] if args.sampler else [*ssh, args.gen, cmd], timeout=30).returncode
     first, out = None, open(args.out, "a")
-    for line in hub.stdout:
-        s = json.loads(line)
+    for s in numbers():
         if first is None:
             first = s
             out.write(",".join(s) + "\n")
@@ -371,11 +409,13 @@ def main():
     r.add_argument("--cut-cmd", default="", help="instead of ss -K (ramp_smoke.py)")
     r.add_argument("--guard", default="", help="end when this file is older than --guard-age seconds")
     r.add_argument("--guard-age", type=float, default=90)
+    r.add_argument("--trim", type=float, default=30, help="seconds between two passes over the replicas' write-ahead logs (0: never)")
     r.add_argument("--logs", default=str(HERE / "ramp-logs")); r.add_argument("--out", default="ramp.jsonl")
     w.add_argument("--offset", type=int, required=True); w.add_argument("--count", type=int, required=True)
     g.add_argument("--hub", default=""); g.add_argument("--gen", default=""); g.add_argument("--out", default="hub.csv")
     g.add_argument("--min-free-mb", type=int, default=4096); g.add_argument("--max-consumers", type=int, default=15000, help="the fullest stream's; nats-server refuses more at 20000")
     g.add_argument("--touch-cmd", default="touch ramp/guard"); g.add_argument("--stop-cmd", default="sudo systemctl stop ramp")
+    g.add_argument("--retries", type=int, default=1000, help="times the connection to the hub is opened again"); g.add_argument("--retry-wait", type=float, default=5)
     g.add_argument("--sampler", default="", help="a local command instead of the hub (ramp_smoke.py)")
     a = ap.parse_args()
     sys.exit({"run": lambda: Ramp(a).run(), "worker": lambda: worker(a), "guard": lambda: guard(a)}[a.cmd]())

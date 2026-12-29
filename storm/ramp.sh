@@ -12,7 +12,7 @@ H=$(cd "$(dirname "$0")" && pwd)
 : "${GEN:?the load machine, user@address}"
 HUB=${HUB:-debian@141.95.95.12} BRIDGE=${BRIDGE:-https://bridge.zebridge.eu}
 [ "${GEN#*@}" != "${HUB#*@}" ] || { echo "GEN is the hub: the clients would share its memory" >&2; exit 1; }
-on() { ssh -o BatchMode=yes "$GEN" "$@"; }
+on() { ssh -o BatchMode=yes -o ServerAliveInterval=10 -o ServerAliveCountMax=6 "$GEN" "$@"; }
 cmd=${1:?setup, enroll, run or stop}; shift
 case $cmd in
 setup)
@@ -35,8 +35,15 @@ run)
   on "cd ramp && sudo systemd-run -q --unit ramp --collect -p LimitNOFILE=1048576 -p TasksMax=infinity -p RuntimeMaxSec=4h \
     -p WorkingDirectory=\$PWD \$PWD/venv/bin/python ramp.py run ids --bridge $BRIDGE --guard \$PWD/guard $*"
   caffeinate -i python3 -I "$H/ramp.py" guard --hub "$HUB" --gen "$GEN" --out "$R/hub.csv" & G=$!
-  trap 'kill $G 2>/dev/null; echo "the watch ends: the clients stop within 90 s"' EXIT INT TERM
-  on 'sudo journalctl -u ramp -o cat -f -n +1 & J=$!; while systemctl is-active -q ramp; do sleep 3; done; sleep 2; sudo kill $J' | tee "$R/ramp.log" || true
+  touch "$R/ramp.log"; tail -F "$R/ramp.log" 2>/dev/null & T=$!
+  trap 'kill $G $T 2>/dev/null; echo "the watch ends: the clients stop within 90 s"' EXIT INT TERM
+  # 255 is ssh's own: the connection dropped, the run did not end. Follow it again (its log from the start).
+  while :; do
+    r=0
+    on 'sudo journalctl -u ramp -o cat -f -n +1 & J=$!; while systemctl is-active -q ramp; do sleep 3; done; sleep 2; sudo kill $J; exit 0' > "$R/ramp.log" || r=$?
+    [ $r -eq 255 ] || break
+    echo "the connection to $GEN dropped: following again" >&2; sleep 5
+  done
   on 'cat ramp/ramp.jsonl' > "$R/ramp.jsonl" || true
   echo "results: $R"
   ;;

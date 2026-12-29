@@ -5,7 +5,8 @@
      Linux only): every client opens, comes back and holds the writer's rows, PostgreSQL's
   B  a replica that lost rows under its client ends the run, and is named
   C  a silent guard ends the run, and every connection with it
-  D  the guard stops the run when a number of the hub passes its limit, and not before
+  D  the guard stops the run when a number of the hub passes its limit, and not before; it asks again when the
+     connection to the hub drops
 
 Needs a built bridge and libzb (ZB_LIBZB), PostgreSQL at 127.0.0.1:5432, nats-server.
 """
@@ -70,7 +71,7 @@ async def main():
 
             # A
             flag = tmp / "cut"
-            p = ramp("a", "--steps", "60,110", "--period", "20", "--hold", "1", "--cut-after", "3", "--cut-cmd", f"touch {flag}")
+            p = ramp("a", "--steps", "60,110", "--period", "20", "--hold", "1", "--cut-after", "3", "--cut-cmd", f"touch {flag}", "--trim", "5")
             while not flag.exists() and p.poll() is None:
                 await asyncio.sleep(.1)
             if flag.exists():
@@ -86,6 +87,11 @@ async def main():
             check(bool(lat) and lat["arrivals"] > 109 * 20 and lat["not_arrived"] == 0 and set(got[-1]["outcomes"]) == {"applied"},
                   f"A  only applied verdicts, every write timed at every reader ({lat})")
             check(bool(got) and got[-1]["md5"] == s.sql(PG_MD5), "A  the writer's md5 is PostgreSQL's")
+
+            logs = {f.name: f.stat().st_size >> 10 for f in (tmp / "a").glob("*.db-wal")}
+            writer, readers = logs.pop("00000.db-wal", 0), sorted(logs.values())   # the writer's outbox is in its replica too
+            check(len(readers) >= 109 and readers[-1] < 4096 and writer < 16384,
+                  f"A  the write-ahead logs stay small (readers: median {readers[len(readers) // 2]} KB, largest {readers[-1]} KB; the writer {writer} KB)")
 
             # B: client 70 is in the second process
             p = ramp("b", "--steps", "110", "--period", "15", "--hold", "3", "--no-cut", "--settle", "5")
@@ -113,10 +119,16 @@ async def main():
             # D
             good = dict(free_mb=9000, slow=0, consumers=100, nats="a", bridge="b")
             (tmp / "hub.txt").write_text("\n".join(json.dumps(x) for x in (good, good, dict(good, free_mb=3000), good)) + "\n")
-            r = subprocess.run([*RAMP, "guard", "--sampler", f"cat {tmp}/hub.txt", "--touch-cmd", f"echo x >> {tmp}/touched", "--stop-cmd", f"touch {tmp}/stopped",
+            r = subprocess.run([*RAMP, "guard", "--retries", "2", "--retry-wait", "0.1", "--sampler", f"cat {tmp}/hub.txt", "--touch-cmd", f"echo x >> {tmp}/touched", "--stop-cmd", f"touch {tmp}/stopped",
                                 "--out", str(tmp / "hub.csv")], capture_output=True, text=True, timeout=30)
             check(r.returncode == 1 and (tmp / "touched").read_text().count("x") == 2 and (tmp / "stopped").exists() and "3000 MB" in r.stdout,
                   f"D  two good readings, then the stop ({r.stdout.strip()})")
+            n = tmp / "calls"   # the first connection drops in the middle of a line, the second has a full hub
+            (tmp / "one.txt").write_text(json.dumps(good) + "\n" + json.dumps(good)[:20])
+            r = subprocess.run([*RAMP, "guard", "--retries", "2", "--retry-wait", "0.1", "--sampler",
+                                f"echo x >> {n}; [ $(wc -l < {n}) -gt 1 ] && tail -n 2 {tmp}/hub.txt || cat {tmp}/one.txt",
+                                "--touch-cmd", "true", "--stop-cmd", f"touch {tmp}/stopped2", "--out", str(tmp / "hub2.csv")], capture_output=True, text=True, timeout=30)
+            check(r.returncode == 1 and "asking again" in r.stdout and (tmp / "stopped2").exists(), f"D  asked again after a dropped connection ({r.stdout.strip()})")
         finally:
             s.stop()
     print("PASS" if not fails else f"FAIL: {fails}")
