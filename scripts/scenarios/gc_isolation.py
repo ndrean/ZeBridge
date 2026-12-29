@@ -145,17 +145,26 @@ class Writer:
             try: self.verdicts[m.subject.rsplit(".", 1)[-1]] = zb.decode(m.data)
             except Exception: pass
 
-    async def send(self, op, rid, version, deleted=False, note="stale client write"):
+    async def send(self, op, rid, version, deleted=False, note="stale client write", resend_for=0):
+        """`resend_for` seconds: the same message (same Nats-Msg-Id) sent again until JetStream
+        acknowledges it, as a client's outbox does; JetStream's dedup absorbs the extra copies.
+        Spans a cluster's leader election (stream_replicas R6), which outlasts one publish."""
         msg_id = f"gciso-{uuid.uuid4().hex[:16]}"
         data = {"id": rid, "tenant_id": TENANT, "note": note, "updated_at": version, "deleted_at": version if deleted else None}
         payload = {"key": {"id": rid}, "data": data, "version": version, "client_id": "c-gciso"}
         subject = zb.subject(zb.TOPOLOGY["subjects"]["mutations_prefix"], PRINCIPAL, T) + "." + op
         import msgpack
-        await self.js.publish(subject, msgpack.packb(payload), headers={"Nats-Msg-Id": msg_id})
-        return msg_id
+        end = time.monotonic() + resend_for
+        while True:
+            try:
+                await self.js.publish(subject, msgpack.packb(payload), headers={"Nats-Msg-Id": msg_id})
+                return msg_id
+            except Exception:
+                if time.monotonic() >= end: raise
+                await asyncio.sleep(0.5)
 
-    async def insert(self, rid, version):
-        return await self.send("insert", rid, version)
+    async def insert(self, rid, version, resend_for=0):
+        return await self.send("insert", rid, version, resend_for=resend_for)
 
     async def verdict(self, msg_id, timeout=20):
         end = time.monotonic() + timeout
