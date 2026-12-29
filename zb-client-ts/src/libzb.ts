@@ -6171,33 +6171,24 @@ export class ZeBridge {
   private msgCheckOff = false;
 
   /// The `Nats-Msg-Id` at `seq`: '' when the stream holds no message there, null when it cannot be told
-  /// (no direct get, the read refused or unanswered). A failed read costs a whole request timeout, so the
-  /// first one turns the check off until the next pass, and says why, as libzb does (`Transport.msgAtTold`):
-  /// a refused read and a leader election both arrive as a timeout, and the stream's info, which every
-  /// client may ask for, separates them. Unanswered too: NATS is away (an election, an outage), expected,
-  /// only noted. Answered: the read is tried once more (an election that ended in between), and a second
-  /// failure is a hub without the grant, which must not look healthy.
+  /// (no direct get, the read refused or unanswered). A failed read turns the check off until the next
+  /// pass, and says why, in libzb's words (`Transport.msgAtTold`): NATS answering nothing is a leader
+  /// election or an outage, expected, and only noted; a read the server refuses is a hub without the
+  /// grant, which must not look healthy. nats.js fails a refused request at once, its `cause` a
+  /// `PermissionViolationError`; nothing is asked of the stream, whose leader may be the one being elected.
   private async messageIdAt(jsm: any, stream: string, seq: number): Promise<string | null> {
     if (this.msgCheckOff || !jsm.direct?.getMessage) return null;
-    const read = async () => {
+    try {
       const m = await jsm.direct.getMessage(stream, { seq });
       return m ? (m.header?.get?.('Nats-Msg-Id') || null) : '';
-    };
-    const absent = (e: any) => e?.code === '404' || e?.code === 404 || /no message found|not found/i.test(String(e?.message ?? e));
-    try {
-      return await read();
     } catch (e: any) {
-      if (absent(e)) return '';
+      if (e?.code === '404' || e?.code === 404 || /no message found|not found/i.test(String(e?.message ?? e))) return '';
+      this.msgCheckOff = true;
+      const refused = [e, e?.cause].some((x: any) => x?.name === 'PermissionViolationError' || /permissions violation/i.test(String(x?.message ?? '')));
+      if (refused) this.appendLog('SYNC', `${stream}: the message at ${seq} cannot be read: the hub refuses it — the client grants lack direct reads (bridge --init-nats --check, then --update); the power-loss check is skipped this pass`, 'WARNING');
+      else this.appendLog('SYNC', `${stream}: the message at ${seq} cannot be read: NATS does not answer — a NATS leader election or an outage; the power-loss check is skipped this pass`, 'INFO');
+      return null;
     }
-    let answers = true;
-    try { await jsm.streams.info(stream); } catch { answers = false; }
-    if (answers) {
-      try { return await read(); } catch (e: any) { if (absent(e)) return ''; }
-    }
-    this.msgCheckOff = true;
-    if (answers) this.appendLog('SYNC', `${stream}: the message at ${seq} cannot be read while the stream answers — the hub's client grants lack direct reads (bridge --init-nats --check, then --update); the power-loss check is skipped this pass`, 'WARNING');
-    else this.appendLog('SYNC', `${stream}: the message at ${seq} cannot be read and the stream does not answer — a NATS leader election or an outage; the power-loss check is skipped this pass`, 'INFO');
-    return null;
   }
 
   /// Is the message at the position still the one this client applied, or was seeded at? Null when it
