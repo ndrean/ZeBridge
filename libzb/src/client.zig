@@ -642,6 +642,13 @@ pub const SyncClient = struct {
     /// served; it is retried after `retry_at_ms` with a doubling backoff, and the poll
     /// report names its tenant (`unreadable`). Keys in the client arena.
     dark: std.array_hash_map.String(Dark) = .empty,
+    /// The (table, tenant) pairs whose seed NATS refused for want of room for one more consumer
+    /// (`MaximumConsumersLimit`), key `<table>/<tenant>`: asked again with the same doubling wait.
+    /// Asked again at every poll, a fence made the shortage worse: each attempt drops the route's
+    /// tails, a client cannot delete a consumer, and the next poll opened new ones (one client:
+    /// 1,220 left behind in 40 s, consumer_limit.py). Per pair, not per stream: the other tables
+    /// on the route are still followed. Keys in the client arena.
+    seed_refused: std.array_hash_map.String(Dark) = .empty,
     /// The ONE inbox every tail answers into (nats.zig `PullInbox`): `poll` is a single
     /// wait over all streams, ended by the first message from any of them.
     tail_inbox: ?*@import("nats").PullInbox = null,
@@ -2411,13 +2418,26 @@ pub const SyncClient = struct {
                 // still seed, and the next poll's gap check retries this one. A chain
                 // that is not there yet, or cannot splice, leaves `reseed_pending` set.
                 const pending_before = self.reseed_pending;
+                const pair = try std.fmt.allocPrint(a, "{s}/{s}", .{ table, tenant });
+                if (self.seed_refused.get(pair)) |w| if (nowMillis() < w.retry_at_ms) {
+                    if (by_choice) continue; // the CDC backlog carries it
+                    self.reseed_pending = true;
+                    try blocked.put(a, route, {});
+                    continue;
+                };
                 self.reseed_pending = false;
                 self.chain_applied = false;
                 self.applying_by_choice = by_choice;
                 const applied_result = self.applyChain(table, tenant);
                 self.applying_by_choice = false;
+                if (applied_result) |_| {
+                    _ = self.seed_refused.swapRemove(pair);
+                } else |_| {}
                 const ok = if (applied_result) |_| !self.reseed_pending else |err| blk: {
-                    log.err("{s}: seeding failed: {s} — retried at the next poll", .{ table, @errorName(err) });
+                    if (err == error.MaximumConsumersLimit) {
+                        const wait_ms = try self.refuseSeed(pair);
+                        log.err("{s}: seeding failed: {s} — NATS has no room for another consumer; retried in {d} s", .{ table, @errorName(err), @divTrunc(wait_ms, 1000) });
+                    } else log.err("{s}: seeding failed: {s} — retried at the next poll", .{ table, @errorName(err) });
                     self.rememberUnseeded(table, @errorName(err));
                     break :blk false;
                 };
@@ -4973,6 +4993,20 @@ pub const SyncClient = struct {
             log.warn("⚠️ {s}: unreadable ({s}) — set aside, the other streams go on; retried with backoff", .{ stream, @errorName(err) });
         }
         self.dropTail(stream);
+    }
+
+    /// NATS refused this (table, tenant) pair's seed: when to ask again, doubling. Returns the wait.
+    fn refuseSeed(self: *SyncClient, pair: []const u8) !i64 {
+        const e = try self.seed_refused.getOrPut(self.aa(), pair);
+        if (!e.found_existing) {
+            errdefer _ = self.seed_refused.swapRemove(pair);
+            e.key_ptr.* = try self.aa().dupe(u8, pair);
+        }
+        const backoff = if (e.found_existing) @min(e.value_ptr.backoff_ms * 2, dark_backoff_max_ms) else dark_backoff_first_ms;
+        // Up to half again at random, as in `markDark`: a fleet is refused together.
+        const wait_ms = backoff + self.randomBelow(@intCast(@divTrunc(backoff, 2)));
+        e.value_ptr.* = .{ .retry_at_ms = nowMillis() + wait_ms, .backoff_ms = backoff };
+        return wait_ms;
     }
 
     /// Readable again: back into the fetch, and whatever it left unseeded is asked for.
