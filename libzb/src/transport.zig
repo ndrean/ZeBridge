@@ -473,19 +473,16 @@ pub const Transport = struct {
         };
     }
 
-    /// Why `msgAtTold` could not read the message: the server refused the read (a grant the hub
-    /// lacks), or nothing answered it (a leader election, an outage).
-    pub const Unreadable = error{ Unanswered, Refused };
+    /// Why `msgAtTold` could not read the message: the server refused this read (a grant the hub
+    /// lacks), or it failed some other way (a leader election, an outage, a timeout).
+    pub const Unreadable = error{ Failed, Refused };
 
-    /// `msgAt`, with the cause of a failure told apart. Both arrive as a timeout, but a refused read
-    /// also gets a `-ERR 'Permissions Violation'` at once, which the connection counts. No request
-    /// to the stream (its info is served by its leader, which may be the one being elected).
-    /// shortcut: a refusal of another request in flight on this connection is taken for this one's;
-    /// libzb reads from one thread in `poll`, so none is.
+    /// `msgAt`, with a refusal told apart. The server names the subject it refuses, and nats.zig fails
+    /// the request on that subject with `PermissionViolation` (fork patch 48), so a refusal of any other
+    /// message on the connection is never taken for this read's.
     pub fn msgAtTold(self: *Transport, stream: []const u8, seq: u64) Unreadable!?*nats.Message {
-        const before = self.conn.permissionRefusals();
-        return self.msgAt(stream, seq) catch
-            if (self.conn.permissionRefusals() != before) error.Refused else error.Unanswered;
+        return self.msgAt(stream, seq) catch |err|
+            if (err == error.PermissionViolation) error.Refused else error.Failed;
     }
 
     pub const WindowWrite = struct { subject: []const u8, data: []const u8, msg_id: []const u8 };
@@ -713,9 +710,10 @@ test "live: creds connect, schema KV, chain manifest, chain object" {
     try std.testing.expect(is_map or is_zstd);
 }
 
-test "live: msgAtTold tells a refused read from an unanswered one (ZB_TEST_NATS_PORT, ZB_TEST_NATS_PID)" {
-    // A nats-server with JetStream and two users: `admin` may do anything, `reader` all but direct
-    // reads. Its PID is stopped to make NATS unanswered, as while a cluster elects a stream's leader.
+test "live: msgAtTold tells a refused read from a failed one (ZB_TEST_NATS_PORT, ZB_TEST_NATS_PID)" {
+    // A nats-server with JetStream and three users: `admin` may do anything, `reader` all but direct
+    // reads, `noisy` all but `zb.denied`. Its PID is stopped to make NATS silent, as while a cluster
+    // elects a stream's leader.
     const port_c = std.c.getenv("ZB_TEST_NATS_PORT") orelse return error.SkipZigTest;
     const pid_c = std.c.getenv("ZB_TEST_NATS_PID") orelse return error.SkipZigTest;
     const a = std.testing.allocator;
@@ -731,11 +729,22 @@ test "live: msgAtTold tells a refused read from an unanswered one (ZB_TEST_NATS_
     ack.deinit();
     (try admin.msgAtTold("ZB_TOLD", 1)).?.deinit();
 
+    // Refused: this read is denied.
     const reader = try Transport.connect(a, .{ .url = url, .user = "reader", .password = "reader" });
     defer reader.deinit();
     try std.testing.expectError(error.Refused, reader.msgAtTold("ZB_TOLD", 1));
 
+    // Failed, not Refused: a message sent just before without waiting (as an ack) is refused, and
+    // the read then fails for another reason (no such stream).
+    const noisy = try Transport.connect(a, .{ .url = url, .user = "noisy", .password = "noisy" });
+    defer noisy.deinit();
+    try noisy.conn.publish("zb.denied", "x");
+    try std.testing.expectError(error.Failed, noisy.msgAtTold("ZB_NONE", 1));
+    // And a read the same connection may make still succeeds after the refusal.
+    (try noisy.msgAtTold("ZB_TOLD", 1)).?.deinit();
+
+    // Failed: nothing answers.
     try std.posix.kill(pid, std.posix.SIG.STOP);
     defer std.posix.kill(pid, std.posix.SIG.CONT) catch {};
-    try std.testing.expectError(error.Unanswered, admin.msgAtTold("ZB_TOLD", 1));
+    try std.testing.expectError(error.Failed, admin.msgAtTold("ZB_TOLD", 1));
 }
