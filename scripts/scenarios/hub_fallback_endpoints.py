@@ -439,6 +439,8 @@ async def main():
                 # and none on CDC_acme (no followed table rides it).
                 tails = await hub.cdc_consumers_since(opened_at)
                 check(tails == {"CDC_PUBLIC": 1}, f"{label}: one tail consumer per followed stream through failover and leaf recovery ({tails})")
+                # The client's log says which path opened the second one; it goes with the temporary folder.
+                if mode and tails != {"CDC_PUBLIC": 1}: print(client.log.read_text(errors="replace")[-8000:])
                 await client.close()
                 override_opts = dict(opts, natsUrl=hub.ws_url if mode == "ws" else hub.url)
                 override = Native(lib, override_opts) if mode is None else Typescript(hub, label + "-override", override_opts, mode)
