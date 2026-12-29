@@ -6171,8 +6171,11 @@ export class ZeBridge {
   private msgCheckOff = false;
 
   /// The `Nats-Msg-Id` at `seq`: '' when the stream holds no message there, null when it cannot be told
-  /// (no direct get, the read refused or unanswered). The first refusal turns the check off until the next
-  /// pass, and says so: a hub without the grant must not look healthy.
+  /// (no direct get, the read refused or unanswered). A failed read turns the check off until the next
+  /// pass, and says why, in libzb's words (`Transport.msgAtTold`): NATS answering nothing is a leader
+  /// election or an outage, expected, and only noted; a read the server refuses is a hub without the
+  /// grant, which must not look healthy. nats.js fails a refused request at once, its `cause` a
+  /// `PermissionViolationError`; nothing is asked of the stream, whose leader may be the one being elected.
   private async messageIdAt(jsm: any, stream: string, seq: number): Promise<string | null> {
     if (this.msgCheckOff || !jsm.direct?.getMessage) return null;
     try {
@@ -6180,8 +6183,10 @@ export class ZeBridge {
       return m ? (m.header?.get?.('Nats-Msg-Id') || null) : '';
     } catch (e: any) {
       if (e?.code === '404' || e?.code === 404 || /no message found|not found/i.test(String(e?.message ?? e))) return '';
-      if (!this.msgCheckOff) this.appendLog('SYNC', `${stream}: the message at ${seq} cannot be read (${e?.message ?? e}) — the power-loss check is skipped this pass. Expected during a NATS leader election; if it repeats while NATS is healthy, the hub's client grants may need bridge --init-nats --update`, 'WARNING');
       this.msgCheckOff = true;
+      const refused = [e, e?.cause].some((x: any) => x?.name === 'PermissionViolationError' || /permissions violation/i.test(String(x?.message ?? '')));
+      if (refused) this.appendLog('SYNC', `${stream}: the message at ${seq} cannot be read: the hub refuses it — the client grants lack direct reads (bridge --init-nats --check, then --update); the power-loss check is skipped this pass`, 'WARNING');
+      else this.appendLog('SYNC', `${stream}: the message at ${seq} cannot be read: NATS does not answer — a NATS leader election or an outage; the power-loss check is skipped this pass`, 'INFO');
       return null;
     }
   }

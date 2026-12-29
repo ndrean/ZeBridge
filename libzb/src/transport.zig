@@ -473,6 +473,21 @@ pub const Transport = struct {
         };
     }
 
+    /// Why `msgAtTold` could not read the message: the server refused the read (a grant the hub
+    /// lacks), or nothing answered it (a leader election, an outage).
+    pub const Unreadable = error{ Unanswered, Refused };
+
+    /// `msgAt`, with the cause of a failure told apart. Both arrive as a timeout, but a refused read
+    /// also gets a `-ERR 'Permissions Violation'` at once, which the connection counts. No request
+    /// to the stream (its info is served by its leader, which may be the one being elected).
+    /// shortcut: a refusal of another request in flight on this connection is taken for this one's;
+    /// libzb reads from one thread in `poll`, so none is.
+    pub fn msgAtTold(self: *Transport, stream: []const u8, seq: u64) Unreadable!?*nats.Message {
+        const before = self.conn.permissionRefusals();
+        return self.msgAt(stream, seq) catch
+            if (self.conn.permissionRefusals() != before) error.Refused else error.Unanswered;
+    }
+
     pub const WindowWrite = struct { subject: []const u8, data: []const u8, msg_id: []const u8 };
 
     /// A window of JetStream publishes, every write sent before any PubAck is awaited:
@@ -696,4 +711,31 @@ test "live: creds connect, schema KV, chain manifest, chain object" {
     const is_map = (b0 >= 0x80 and b0 <= 0x8f) or b0 == 0xde or b0 == 0xdf;
     const is_zstd = blob.len >= 4 and b0 == 0x28 and blob[1] == 0xb5 and blob[2] == 0x2f and blob[3] == 0xfd;
     try std.testing.expect(is_map or is_zstd);
+}
+
+test "live: msgAtTold tells a refused read from an unanswered one (ZB_TEST_NATS_PORT, ZB_TEST_NATS_PID)" {
+    // A nats-server with JetStream and two users: `admin` may do anything, `reader` all but direct
+    // reads. Its PID is stopped to make NATS unanswered, as while a cluster elects a stream's leader.
+    const port_c = std.c.getenv("ZB_TEST_NATS_PORT") orelse return error.SkipZigTest;
+    const pid_c = std.c.getenv("ZB_TEST_NATS_PID") orelse return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const url = try std.fmt.allocPrint(a, "nats://127.0.0.1:{s}", .{std.mem.span(port_c)});
+    defer a.free(url);
+    const pid = try std.fmt.parseInt(std.posix.pid_t, std.mem.span(pid_c), 10);
+
+    const admin = try Transport.connect(a, .{ .url = url, .user = "admin", .password = "admin" });
+    defer admin.deinit();
+    var made = try admin.js.addStream(.{ .name = "ZB_TOLD", .subjects = &.{"zb.told"}, .allow_direct = true });
+    made.deinit();
+    var ack = try admin.js.publish("zb.told", "x", .{ .msg_id = "told-1" });
+    ack.deinit();
+    (try admin.msgAtTold("ZB_TOLD", 1)).?.deinit();
+
+    const reader = try Transport.connect(a, .{ .url = url, .user = "reader", .password = "reader" });
+    defer reader.deinit();
+    try std.testing.expectError(error.Refused, reader.msgAtTold("ZB_TOLD", 1));
+
+    try std.posix.kill(pid, std.posix.SIG.STOP);
+    defer std.posix.kill(pid, std.posix.SIG.CONT) catch {};
+    try std.testing.expectError(error.Unanswered, admin.msgAtTold("ZB_TOLD", 1));
 }

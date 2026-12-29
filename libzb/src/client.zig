@@ -2148,14 +2148,18 @@ pub const SyncClient = struct {
     }
 
     /// The `Nats-Msg-Id` at `seq`: "" when the stream holds no message there, null when it cannot be told
-    /// (the read refused or unanswered). A refused read costs a whole request timeout, so the first one
-    /// turns the check off until the next pass, and says so: a hub without the grant must not look healthy.
-    /// A denied read and a leader election both arrive as a timeout, so the warning names both.
+    /// (the read refused or unanswered). A failed read costs a whole request timeout, so the first one
+    /// turns the check off until the next pass, and says why (`Transport.msgAtTold`): NATS answering
+    /// nothing is a leader election or an outage, expected, and only noted; a read the server refuses
+    /// is a hub without the grant, which must not look healthy.
     fn messageIdAt(self: *SyncClient, a: std.mem.Allocator, stream: []const u8, seq: u64) ?[]const u8 {
         if (self.msg_check_off) return null;
-        const m = self.t.msgAt(stream, seq) catch |err| {
+        const m = self.t.msgAtTold(stream, seq) catch |err| {
             self.msg_check_off = true;
-            log.warn("{s}: the message at {d} cannot be read ({s}) — the power-loss check is skipped this pass. Expected during a NATS leader election; if it repeats while NATS is healthy, the hub's client grants may need bridge --init-nats --update", .{ stream, seq, @errorName(err) });
+            switch (err) {
+                error.Unanswered => log.info("{s}: the message at {d} cannot be read: NATS does not answer — a NATS leader election or an outage; the power-loss check is skipped this pass", .{ stream, seq }),
+                error.Refused => log.warn("{s}: the message at {d} cannot be read: the hub refuses it — the client grants lack direct reads (bridge --init-nats --check, then --update); the power-loss check is skipped this pass", .{ stream, seq }),
+            }
             return null;
         } orelse return "";
         defer m.deinit();
