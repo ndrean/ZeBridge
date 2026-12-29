@@ -1,0 +1,45 @@
+#!/bin/sh
+# From the Mac: a ramp of clients on a rented machine (GEN) against the hub in use (HUB), watched all along (ramp.py).
+#
+#   GEN=debian@1.2.3.4 storm/ramp.sh setup              # Python, the package at the hub's version, the scripts
+#   GEN=debian@1.2.3.4 storm/ramp.sh enroll storm/ramp-codes.txt   # one identity per invite; the codes stay in no file on GEN
+#   GEN=debian@1.2.3.4 storm/ramp.sh run [ramp.py run's options]
+#   GEN=debian@1.2.3.4 storm/ramp.sh stop               # at any moment
+#
+# HUB only answers questions (its /varz, /jsz, memory); nothing is changed on it. Results: storm/results/ramp-<date>/
+set -eu
+H=$(cd "$(dirname "$0")" && pwd)
+: "${GEN:?the load machine, user@address}"
+HUB=${HUB:-debian@141.95.95.12} BRIDGE=${BRIDGE:-https://bridge.zebridge.eu}
+[ "${GEN#*@}" != "${HUB#*@}" ] || { echo "GEN is the hub: the clients would share its memory" >&2; exit 1; }
+on() { ssh -o BatchMode=yes "$GEN" "$@"; }
+cmd=${1:?setup, enroll, run or stop}; shift
+case $cmd in
+setup)
+  V=${VERSION:-$(ssh -o BatchMode=yes "$HUB" '/usr/bin/bridge --version' | awk '{print $2}')}
+  on 'mkdir -p ramp && chmod 700 ramp'
+  scp -q "$H/storm.py" "$H/soak.py" "$H/ramp.py" "$GEN:ramp/"
+  on "sudo DEBIAN_FRONTEND=noninteractive sh -c 'apt-get update -q && apt-get install -y -q python3-venv iproute2' >/dev/null &&
+    cd ramp && { [ -x venv/bin/python ] || python3 -m venv venv; } && venv/bin/pip install -q zebridge==$V && venv/bin/pip list 2>/dev/null | grep zebridge && free -m | sed -n 2p"
+  ;;
+enroll)
+  # 8 at once is far under the hub's 300 requests per 10 s and address
+  on "cd ramp && umask 077 && exec venv/bin/python storm.py enroll /dev/stdin ids --bridge $BRIDGE --parallel 8" < "${1:?the file of invite codes}"
+  ;;
+run)
+  R=$H/results/ramp-$(date +%Y%m%d-%H%M)
+  mkdir -p "$R"
+  on 'systemctl is-active -q ramp' && { echo "already running on $GEN" >&2; exit 1; }
+  on 'cd ramp && sudo rm -rf ramp-run ramp-logs ramp.jsonl && touch guard'
+  # as root for the cut (ss -K); 4 h is the last resort, over the guard's 90 s of silence
+  on "cd ramp && sudo systemd-run -q --unit ramp --collect -p LimitNOFILE=1048576 -p TasksMax=infinity -p RuntimeMaxSec=4h \
+    -p WorkingDirectory=\$PWD \$PWD/venv/bin/python ramp.py run ids --bridge $BRIDGE --guard \$PWD/guard $*"
+  caffeinate -i python3 -I "$H/ramp.py" guard --hub "$HUB" --gen "$GEN" --out "$R/hub.csv" & G=$!
+  trap 'kill $G 2>/dev/null; echo "the watch ends: the clients stop within 90 s"' EXIT INT TERM
+  on 'sudo journalctl -u ramp -o cat -f -n +1 & J=$!; while systemctl is-active -q ramp; do sleep 3; done; sleep 2; sudo kill $J' | tee "$R/ramp.log" || true
+  on 'cat ramp/ramp.jsonl' > "$R/ramp.jsonl" || true
+  echo "results: $R"
+  ;;
+stop) on 'sudo systemctl stop ramp' ;;
+*) echo "setup, enroll, run or stop" >&2; exit 1 ;;
+esac

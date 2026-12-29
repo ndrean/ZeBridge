@@ -5,3 +5,7 @@ codes.txt
 *.json
 .venv/
 run-*/
+ramp-codes.txt
+results/
+ramp-run/
+ramp-logs/
