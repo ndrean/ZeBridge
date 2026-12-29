@@ -7,7 +7,19 @@ prometheus.scrape "zebridge" {
   targets = [{__address__ = "127.0.0.1:27434", service = "cdc-bridge", environment = "production"}]
   job_name        = "zebridge"
   scrape_interval = "15s"
-  forward_to      = [prometheus.remote_write.grafana_cloud.receiver]
+  forward_to      = [prometheus.relabel.zebridge.receiver]
+}
+
+// Not the per-client series of the load test's tenant (storm/README.md "Ramp"): three for each of 4,000
+// clients went past Grafana Cloud's active-series limit (15,000), and it refused every new series, ours
+// included. The tenant's totals (bridge_fleet_clients_live) stay, and so do the other tenants' clients.
+prometheus.relabel "zebridge" {
+  forward_to = [prometheus.remote_write.grafana_cloud.receiver]
+  rule {
+    source_labels = ["__name__", "tenant"]
+    regex         = "bridge_fleet_client_(lag_events|last_seen_seconds);ramp"
+    action        = "drop"
+  }
 }
 
 prometheus.scrape "nats" {
