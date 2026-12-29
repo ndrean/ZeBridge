@@ -63,3 +63,38 @@ SELECT md5(string_agg(id || ':' || note, ',' ORDER BY id COLLATE "C")) FROM stor
 ```
 
 At the end: `systemctl stop zb-soak` on the load machine (it also stops it at any moment), then on the hub revoke the 50 principals (`bridge --revoke soak-0001` … `soak-0050`, with the administrator's environment as for any revocation, OPERATIONS) and delete the rows: `DELETE FROM storm_items WHERE tenant_id = 'soak'`.
+
+## Ramp
+
+[ramp.py](ramp.py) puts pressure on the hub in use, in steps and under watch: 500, 1,000, 1,500, then 2,000 clients in tenant `ramp`, 15 minutes each, then seven more periods at 2,000 (2 h 45 in all). Client 0 writes one row a second. Every 15 minutes the writes pause and every replica must hold exactly the writer's rows. Two minutes into the first period at 2,000, all the connections are cut at once, and each client is timed back.
+
+The clients run on a rented machine, never on the hub. One client takes about 9 MB there, so 2,000 need a machine with 30 GB. [ramp.sh](ramp.sh) runs from the Mac and only reads the hub's numbers. It stops the clients when the hub has less than 4 GB of memory left, when NATS reports a slow consumer, when one stream has more than 15,000 consumers, or when NATS or the bridge restarts. If the Mac sleeps or loses its network, the clients stop by themselves within 90 seconds.
+
+Once, on the Mac, against the hub's database (prove which one first: `SELECT system_identifier FROM pg_control_system()`):
+
+```sh
+set -a; . ./.env.supabase; set +a
+psql "$SB_ADMIN_URL" -v ON_ERROR_STOP=1 -v pub=my_pub -v tenant=ramp -v rows=1000 -f storm/setup.sql
+(umask 077; psql "$SB_ADMIN_URL" -XAtc "SELECT zebridge_invite('ramp-' || lpad(i::text, 4, '0'), 'ramp', interval '1 day') FROM generate_series(1, 2000) AS i" > storm/ramp-codes.txt)
+```
+
+Then the machine, a rehearsal of a few minutes, and the run:
+
+```sh
+export GEN=debian@LOAD
+storm/ramp.sh setup
+storm/ramp.sh enroll storm/ramp-codes.txt && rm storm/ramp-codes.txt
+storm/ramp.sh run --steps 20,60 --period 60 --hold 2 --cut-after 10
+storm/ramp.sh run
+```
+
+`storm/ramp.sh stop` ends it at any moment. The results are in `storm/results/ramp-<date>/`: `ramp.jsonl` (one line per period), `ramp.log`, and `hub.csv` (the hub's memory, load, connections and consumers, every 10 s).
+
+At the end, delete the rented machine: the identities are on it. Then, in the database, close the 2,000 accesses (`/renew` refuses them at once, and the JWTs they hold end within the day) and delete the rows:
+
+```sql
+DELETE FROM zebridge_user_tenants WHERE tenant_id = 'ramp' AND principal LIKE 'ramp-%';
+DELETE FROM storm_items WHERE tenant_id = 'ramp';
+```
+
+`scripts/scenarios/ramp_smoke.py` runs it on a private stack with 110 clients in about two minutes, and proves that a damaged replica, a silent guard and a hub past its limits each end the run.
