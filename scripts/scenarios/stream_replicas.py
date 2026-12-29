@@ -15,8 +15,13 @@ cluster of three nats-servers on this machine, one JetStream domain, routes betw
       first is killed: a write still gets its verdict and lands in PostgreSQL, its change reaches the
       CDC stream, and both processes stay up (R6_ONE_URL=1 gives them that one server only: the
       control, which fails)
+  R7  the member that leads a tenant's CDC stream dies (not the one the bridge dials) while rows are
+      written: the stream is leaderless until the survivors elect one, and the bridge's publishes
+      meet "no stream" meanwhile. Measured: the election's length, the bridge's retries; expected:
+      the bridge stays up and every row reaches the stream
 
-Usage:  python scripts/scenarios/stream_replicas.py
+Usage:  python scripts/scenarios/stream_replicas.py [R7]   (R7: that case alone)
+
 Needs what recreate_recovery.py needs (PostgreSQL superuser at 127.0.0.1:5432, nats-server,
 a built bridge; ZB_BRIDGE_BIN picks another). Cleans up its databases and servers.
 """
@@ -71,7 +76,9 @@ class ClusterStack(Stack):
         self.env = dict(self.env, NATS_URL=self.url)
         # JetStream needs a metadata leader before a stream can be made
         end = time.monotonic() + 60
-        while not any("metadata leader" in open(self.log(f"nats{i}"), errors="replace").read() for i in range(NODES)):
+        # Every member, not one: a bridge started when only the leader knew itself met
+        # ClusterNoPeers making its first 3-copy stream.
+        while not all("metadata leader" in open(self.log(f"nats{i}"), errors="replace").read().replace("no metadata leader", "") for i in range(NODES)):
             if time.monotonic() > end: raise RuntimeError("the cluster elected no JetStream metadata leader")
             time.sleep(0.5)
 
@@ -92,11 +99,9 @@ async def replicas(stack):
 
 
 async def cdc_messages(stack, url):
-    nc = await nats.connect(url, user_credentials=stack.bridge_creds, connect_timeout=5)
-    try:
-        return (await nc.jetstream(domain="hub").stream_info(f"CDC_{TENANT}")).state.messages
-    finally:
-        await nc.close()
+    # -1 while the stream has no leader (an election after a member's death): not an answer.
+    n = await js_call(url, stack.bridge_creds, lambda nc, js: js.stream_info(f"CDC_{TENANT}"), timeout=5)
+    return n.state.messages if n else -1
 
 
 async def own_member_dies(s):
@@ -115,7 +120,9 @@ async def own_member_dies(s):
         before = await cdc_messages(s, s.urls[1])
         s.procs["nats0"].kill(); s.procs["nats0"].wait()
         try:
-            v = await w.verdict(await w.insert("r6-after", version_ago(s, "1 second")), timeout=60)
+            # Resent while the cluster elects new leaders for what n0 led (3.6–8.8 s measured,
+            # past nats-py's 5 s publish timeout), as a client's outbox would.
+            v = await w.verdict(await w.insert("r6-after", version_ago(s, "1 second"), resend_for=30), timeout=60)
         except Exception as e:             # nobody took the write: admission lost its only server
             v = {"error": f"{type(e).__name__}: {e}"}
         ok("R6 n0 dead: a write still gets its verdict", (v or {}).get("status") == "accepted", f"{v}")
@@ -131,6 +138,95 @@ async def own_member_dies(s):
         await w.close()
 
 
+async def js_call(url, creds, fn, timeout=2):
+    """One JetStream call on a fresh connection; None when it fails (a leaderless stream times out)."""
+    try:
+        nc = await nats.connect(url, user_credentials=creds, connect_timeout=3, max_reconnect_attempts=0)
+    except Exception:
+        return None
+    try:
+        return await fn(nc, nc.jetstream(domain="hub", timeout=timeout))
+    except Exception:
+        return None
+    finally:
+        await nc.close()
+
+
+async def cdc_leader_dies(s):
+    stream = f"CDC_{TENANT}"
+    s.start({PRINCIPAL: TENANT})
+    s.create_table({TENANT: 1}, "r7-")
+    s.env = dict(s.env, NATS_REPLICAS="3", NATS_URL=",".join(s.urls))
+    b = s.bridge_up()
+    leader = lambda url: js_call(url, s.bridge_creds, lambda nc, js: js.stream_info(stream))
+    # The leader must not be n0, the member the bridge is connected to: losing that one is an
+    # outage (the transport reconnects, no retry budget spent), which is R6's case, not this one.
+    for _ in range(20):
+        info = await leader(s.urls[1])
+        name = info.cluster.leader if info and info.cluster else None
+        if name and name != "n0": break
+        if name == "n0":
+            await js_call(s.urls[1], s.bridge_creds, lambda nc, js: nc.request(f"$JS.hub.API.STREAM.LEADER.STEPDOWN.{stream}", b"", timeout=5))
+        await asyncio.sleep(1)
+    ok("R7 setup: the CDC stream is led by a member the bridge is not connected to", name not in (None, "n0"), f"leader {name}")
+    if name in (None, "n0"): return
+    dead = int(name[1:])
+    survivor = s.urls[3 - dead]                     # the member that is neither n0 nor the leader
+    before = info.state.messages
+
+    rows, stop = [], asyncio.Event()
+
+    async def write():
+        i = 0
+        while not stop.is_set():
+            i += 1
+            rid = f"r7-w{i:04d}"
+            await asyncio.to_thread(s.sql, f"INSERT INTO public.{T} (id, tenant_id, note) VALUES ('{rid}', '{TENANT}', 'r7')")
+            rows.append(rid)
+            await asyncio.sleep(0.1)
+
+    writer = asyncio.create_task(write())
+    await asyncio.sleep(3)
+    s.procs[f"nats{dead}"].kill(); s.procs[f"nats{dead}"].wait()
+    killed = time.monotonic()
+    elected = None
+    while time.monotonic() - killed < 30:
+        info = await leader(survivor)
+        if info and info.cluster and info.cluster.leader and info.cluster.leader != name:
+            elected = time.monotonic() - killed
+            break
+        await asyncio.sleep(0.2)
+    await asyncio.sleep(max(0, 22 - (time.monotonic() - killed)))
+    stop.set(); await writer
+
+    # Rows, not messages: a backlog is published several events to a message (encodeGroup).
+    async def ids_on_stream(nc, js):
+        last = (await js.stream_info(stream)).state.last_seq
+        found = set()
+        for seq in range(before + 1, last + 1):
+            m = await js.get_msg(stream, seq)
+            found.update(x.decode() for x in __import__("re").findall(rb"r7-w\d{4}", m.data or b""))
+        return found
+    end = time.monotonic() + 60
+    found = set()
+    while time.monotonic() < end:
+        found = await js_call(survivor, s.bridge_creds, ids_on_stream, timeout=5) or found
+        if found >= set(rows): break
+        await asyncio.sleep(2)
+    missing = sorted(set(rows) - found)
+    got = len(set(rows) & found)
+    text = open(s.log(b), errors="replace").read()
+    attempts = [int(a) for a in __import__("re").findall(r"NATS publish failed \(attempt (\d+)/", text)]
+    print(f"  R7 measured: {stream} led by {name}, killed; new leader after "
+          f"{'%.1f s' % elected if elected is not None else 'no election within 30 s'}; "
+          f"bridge publish failures {len(attempts)}, highest attempt {max(attempts, default=0)}, "
+          f"\"no stream\" answers {text.count('NoStreamResponse')}, waits as unavailable {text.count('NATS unavailable')}; "
+          f"{got}/{len(rows)} rows on the stream")
+    ok("R7 the bridge stays up through the election", s.procs[b].poll() is None and "Exhausted retries" not in text,
+       text[text.find('FATAL') - 300:text.find('FATAL') + 300] if "FATAL" in text else text[-600:])
+    ok("R7 every row written reaches the CDC stream", not missing, f"{got}/{len(rows)}, missing {missing[:5]}{'…' if len(missing) > 5 else ''}")
+
+
 def wait_for(fn, timeout=60):
     end = time.monotonic() + timeout
     while time.monotonic() < end:
@@ -142,6 +238,8 @@ def wait_for(fn, timeout=60):
 
 def main():
     tmp = pathlib.Path(tempfile.mkdtemp(prefix="zb_repl_"))
+    if sys.argv[1:] == ["R7"]:
+        return r7(tmp)
     tenants = {"alice": "acme", "bob": "globex"}
 
     # ── R1–R3: a three-member cluster ──────────────────────────────────────────
@@ -203,6 +301,15 @@ def main():
     finally:
         s6.stop()
 
+    r7(tmp)
+
+
+def r7(tmp):
+    s7 = ClusterStack(tmp, "repl7", 3600, {})
+    try:
+        asyncio.run(cdc_leader_dies(s7))
+    finally:
+        s7.stop()
     print(f"\n{'PASS' if not FAILS else 'FAIL: ' + ', '.join(FAILS)}")
     sys.exit(1 if FAILS else 0)
 
