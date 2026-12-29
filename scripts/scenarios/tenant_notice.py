@@ -19,7 +19,7 @@ notice subject with its own credentials, on ONE connection kept open for the who
 
 Exit 0 when every check passes, 1 when one fails, 2 when the setup is incomplete.
 Needs the compose dev stack (ZB_NATS_CONTAINER: the probe bridge signs with the stack's
-client key) and the fault build (zig build -Doptimize=ReleaseFast -Dtest-faults=true -p zig-out-faults).
+client key) and the fault build (zig build -Doptimize=ReleaseSafe -Dtest-faults=true -p zig-out-faults).
 """
 import asyncio, json, os, pathlib, re, subprocess, sys, tempfile, time, urllib.request
 import nats
@@ -218,7 +218,7 @@ def main():
     if not os.environ.get("ZB_NATS_CONTAINER"):
         print("ZB_NATS_CONTAINER unset: this scenario needs the compose dev stack"); return 2
     if not FAULT_BRIDGE.exists():
-        print(f"{FAULT_BRIDGE} missing: zig build -Doptimize=ReleaseFast -Dtest-faults=true -p zig-out-faults"); return 2
+        print(f"{FAULT_BRIDGE} missing: zig build -Doptimize=ReleaseSafe -Dtest-faults=true -p zig-out-faults"); return 2
     teardown()
     try:
         rc = asyncio.run(run())

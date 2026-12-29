@@ -239,7 +239,7 @@ Our test sequence gives:
 ### Run it
 
 On a laptop, with no enrollment: a NATS server open to anyone, and each editor simply names
-itself. From the repository's root, with the bridge built (`zig build -Doptimize=ReleaseFast`);
+itself. From the repository's root, with the bridge built (`zig build -Doptimize=ReleaseSafe`);
 the parentheses keep each env file's values inside that one command.
 
 **1. NATS** — an open server (JetStream on, no authentication) and `zb-nats/.env.nats`:

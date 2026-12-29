@@ -22,8 +22,8 @@ PostgreSQL no longer has, for ever.
 tests is the RULES, and they do not know the difference.
 
 Usage:  python scripts/scenarios/incremental.py [--keep]
-Needs `.env.admin` and `.env.bridge` sourced, a ReleaseFast bridge, bridge_sweeper and
-libzb (`zig build -Doptimize=ReleaseFast` in both roots). It builds its own scratch
+Needs `.env.admin` and `.env.bridge` sourced, a ReleaseSafe bridge and bridge_sweeper
+(`zig build -Doptimize=ReleaseSafe`), a ReleaseFast libzb (`cd libzb && zig build -Doptimize=ReleaseFast`). It builds its own scratch
 database and nats-server, like the firehose harness it borrows them from.
 """
 
@@ -178,7 +178,7 @@ def main() -> int:
     a = ap.parse_args()
     for path, what in ((LIBZB, "libzb"), (bt.BRIDGE, "the bridge"), (SWEEPER, "bridge_sweeper")):
         if not path.exists():
-            sys.exit(f"{what} missing at {path} — build it with zig build -Doptimize=ReleaseFast")
+            sys.exit(f"{what} missing at {path} — zig build -Doptimize=ReleaseSafe (libzb: cd libzb && zig build -Doptimize=ReleaseFast)")
 
     bt.keep_awake()
     tmp = pathlib.Path(tempfile.mkdtemp(prefix="zb_incremental_"))

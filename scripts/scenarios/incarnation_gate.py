@@ -51,7 +51,7 @@ window can be held open (`ZB_TEST_FAULT=incarnation_pause` while a file exists):
      recovers.
 
 Needs a PostgreSQL superuser on 127.0.0.1:5432, nats-server and the fault build of the
-bridge (`zig build -Doptimize=ReleaseFast -Dtest-faults=true -p zig-out-faults`).
+bridge (`zig build -Doptimize=ReleaseSafe -Dtest-faults=true -p zig-out-faults`).
 """
 import asyncio, json, os, pathlib, subprocess, sys, tempfile, time, uuid
 
@@ -519,7 +519,7 @@ async def run(tmp):
 
 def main():
     if not FAULT_BRIDGE.exists():
-        print(f"{FAULT_BRIDGE} missing: zig build -Doptimize=ReleaseFast -Dtest-faults=true -p zig-out-faults"); return 2
+        print(f"{FAULT_BRIDGE} missing: zig build -Doptimize=ReleaseSafe -Dtest-faults=true -p zig-out-faults"); return 2
     with tempfile.TemporaryDirectory(prefix="zb-incarnation-gate-") as tmp:
         return asyncio.run(run(pathlib.Path(tmp)))
 

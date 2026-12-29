@@ -15,7 +15,7 @@ a libzb replica:
 
 Usage:  python scripts/scenarios/decode_fatal.py
 Needs PostgreSQL superuser at 127.0.0.1:5432, nats-server, libzb, zig-out/bin/bridge and the
-fault build:  zig build -Doptimize=ReleaseFast -Dtest-faults=true -p zig-out-faults
+fault build:  zig build -Doptimize=ReleaseSafe -Dtest-faults=true -p zig-out-faults
 """
 import asyncio, pathlib, re, sys, tempfile, time
 import zb

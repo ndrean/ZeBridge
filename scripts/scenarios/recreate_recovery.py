@@ -118,7 +118,7 @@ FAULT_LIBRARY = pathlib.Path(os.environ.get("ZB_FAULT_LIBZB", zb.ROOT / "libzb/z
 FAULT_BUILD = "cd libzb && zig build -Doptimize=ReleaseFast -Dtest-faults=true -p zig-out-faults"
 # Checks 7 and 8: the bridge's own fault hooks (ZB_TEST_OBSERVE_SLEEP_MS, ZB_TEST_PRUNE_SLEEP_MS).
 FAULT_BRIDGE = pathlib.Path(os.environ.get("ZB_FAULT_BRIDGE_BIN", zb.ROOT / "zig-out-faults/bin/bridge"))
-FAULT_BRIDGE_BUILD = "zig build -Doptimize=ReleaseFast -Dtest-faults=true -p zig-out-faults"
+FAULT_BRIDGE_BUILD = "zig build -Doptimize=ReleaseSafe -Dtest-faults=true -p zig-out-faults"
 from rotate_client_key import client_creds
 
 T = "rr_items"

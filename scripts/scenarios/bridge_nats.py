@@ -22,7 +22,7 @@ Nothing restarts a stopped bridge but its supervisor (Compose `restart: unless-s
 `Restart=on-failure`): F shows that supervisor's restart is all recovery needs.
 
 A libzb client follows tenant t_a and is the witness: after each case its replica must equal
-PostgreSQL. Needs psql and nats-server, a ReleaseFast bridge and libzb, and a PostgreSQL superuser
+PostgreSQL. Needs psql and nats-server, a ReleaseSafe bridge, a ReleaseFast libzb, and a PostgreSQL superuser
 at 127.0.0.1:${ZB_TEST_PG_PORT:-5432}. Private stack; about 5 minutes.
 """
 import asyncio, itertools, os, pathlib, sys, tempfile, threading, time

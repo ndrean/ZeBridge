@@ -24,7 +24,7 @@ with the same words in the log lines, because the scenarios grep them.
 ## Build and test
 
 ```sh
-zig build                                   # the bridge (add -Doptimize=ReleaseFast for the scenarios)
+zig build                                   # the bridge (add -Doptimize=ReleaseSafe for the scenarios)
 zig build test --summary all                # bridge unit tests (a few need a live PostgreSQL / are skipped)
 zig build archiver test-archiver                # the native readings archiver (Debug: leaks are reported) and its unit tests
 zig build -Dtsan=true -p zig-out-tsan       # the bridge with ThreadSanitizer (a check run, never a release)
@@ -35,6 +35,10 @@ cd libzb && zig build wasm-core             # core.zig → zig-out/wasm (pnpm wa
 cd zb-client-ts && pnpm typecheck && pnpm test    # node:test with node:sqlite; one test skips without a libzb wasm build
 ```
 
+- **Scenarios run the bridge in ReleaseSafe**, the mode production ships (`deploy/build-linux.sh`): a broken assumption panics, where
+  ReleaseFast runs on into undefined behaviour (the first such battery, 2026-12-29, found `setsockopt` on a reset socket). libzb stays
+  ReleaseFast, as shipped; the benchmarks keep ReleaseFast, so their recorded figures stay comparable. Never Debug: it is too slow for
+  the timed scenarios.
 - No `-fincremental`: on macOS Zig 0.17 panics linking any of these binaries (`TODO(MachO2): load archive`, they all link C
   libraries); on Linux arm64 it works but rebuilt the bridge no faster (14.4 s against 13.9 s).
 - The Zig test runner **fails a test that logs at `err`**: use `log.warn` for conditions a test provokes.

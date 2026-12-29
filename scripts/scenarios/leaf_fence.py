@@ -29,7 +29,7 @@ The client's schema watch is held (libzb ZB_TEST_SCHEMA_PAUSE_FILE, a fault buil
 `before_decision` hold file) until the new chain is on the leaf, and the tails keep applying meanwhile:
 the position runs ahead of the chain's cut.
 
-Needs nats-server, psql with a disposable database, a ReleaseFast bridge, and for libzb the fault build
+Needs nats-server, psql with a disposable database, a ReleaseSafe bridge, and for libzb the fault build
 (cd libzb && zig build -Doptimize=ReleaseFast -Dtest-faults=true -p zig-out-faults).
 """
 import argparse, asyncio, json, os, pathlib, re, subprocess, sys, tempfile, time, urllib.request

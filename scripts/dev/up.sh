@@ -5,7 +5,7 @@
 #
 #   scripts/dev/up.sh
 #
-# Needs Docker with the compose plugin, a built bridge (zig build -Doptimize=ReleaseFast: its
+# Needs Docker with the compose plugin, a built bridge (zig build -Doptimize=ReleaseSafe: its
 # --init-sql output is what is applied) and .env.bridge with DATABASE_READER_URL,
 # DATABASE_WRITER_URL and BRIDGE_CDC_PUBLICATION pointing at 127.0.0.1:5432.
 set -euo pipefail
@@ -15,7 +15,7 @@ ROOT="$(cd "$HERE/../.." && pwd)"
 BRIDGE="${ZB_BRIDGE_BIN:-$ROOT/zig-out/bin/bridge}"
 dc() { docker compose -f "$HERE/compose.yml" "$@"; }
 
-[ -x "$BRIDGE" ] || { echo "[dev] no bridge at $BRIDGE — build it first: zig build -Doptimize=ReleaseFast" >&2; exit 1; }
+[ -x "$BRIDGE" ] || { echo "[dev] no bridge at $BRIDGE — build it first: zig build -Doptimize=ReleaseSafe" >&2; exit 1; }
 docker info >/dev/null 2>&1 || { echo "[dev] the Docker daemon is not reachable" >&2; exit 1; }
 
 # The bootstrap container writes as root and hands the files back to this user.

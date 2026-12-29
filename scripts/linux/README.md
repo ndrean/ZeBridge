@@ -34,7 +34,7 @@ Everything runs from the repository root.
 **1. Build:**
 
 ```sh
-zig build -Doptimize=ReleaseFast
+zig build -Doptimize=ReleaseSafe
 (cd libzb && zig build -Doptimize=ReleaseFast)
 (cd libzb && zig build endpoint-probe)                                                  # hub_fallback
 zig build -Doptimize=ReleaseSafe -Dtest-faults=true -p zig-out-faults                   # walls (case E)
