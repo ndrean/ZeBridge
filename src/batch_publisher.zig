@@ -1189,15 +1189,21 @@ pub const BatchPublisher = struct {
         }
 
         log.debug("📦 Flush run spans {d} distinct lanes — async PubAck window", .{groups.items.len});
-        var win = try self.publisher.beginWindow(self.allocator);
-        defer win.deinit();
         var total: usize = 0;
-        for (groups.items) |*g| {
-            const eg = try self.encodeGroup(g.indices.items);
-            try win.publish(eg.subject, eg.msg_id, eg.payload);
-            total += eg.count;
-        }
-        win.drain(Config.Nats.publish_ack_timeout_ms) catch |err| {
+        const drained = drained: {
+            // The window is closed before anything below may publish: `publish` can
+            // reconnect, and a reconnect waits for every window on the connection to close
+            // (Publisher.teardown) — this thread's own included.
+            var win = try self.publisher.beginWindow(self.allocator);
+            defer win.deinit();
+            for (groups.items) |*g| {
+                const eg = try self.encodeGroup(g.indices.items);
+                try win.publish(eg.subject, eg.msg_id, eg.payload);
+                total += eg.count;
+            }
+            break :drained win.drain(Config.Nats.publish_ack_timeout_ms);
+        };
+        drained catch |err| {
             if (err != error.NoStreamResponse or self.tenant_routing == null) return err;
             // Some lane has no stream (the window stops at the first such ack). Publish
             // the groups one by one: each carries its msg id, so a group the window

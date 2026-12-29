@@ -85,6 +85,12 @@ pub const Publisher = struct {
     /// the flush thread, and `main` hung in its join after a SIGTERM with NATS down.
     stop: ?*const std.atomic.Value(bool) = null,
     io: std.Io = undefined,
+    /// Publish windows open on `conn`. Each holds a subscription on it, and a subscription
+    /// must be released before its connection (nats.zig's contract: destroying a connection
+    /// with live subscriptions panics; before 072c4a7 it freed them under the window).
+    /// `teardown` waits for this to reach 0; `beginWindow` counts under `reconnect_mutex`,
+    /// so no window opens while a reconnect waits.
+    open_windows: std.atomic.Value(u32) = .init(0),
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -107,6 +113,8 @@ pub const Publisher = struct {
     /// outstanding acks, which is only correct when the caller is about to fail the
     /// flush into the retry path anyway.
     pub fn beginWindow(self: *Publisher, allocator: std.mem.Allocator) !PublishWindow {
+        self.reconnect_mutex.lockUncancelable(self.io);
+        defer self.reconnect_mutex.unlock(self.io);
         const conn = self.conn orelse return error.NotConnected;
         // Unique per window: monotonic time plus a process-wide counter. This only has
         // to never collide with another subscription of this process on this server —
@@ -120,6 +128,7 @@ pub const Publisher = struct {
         const wildcard = try std.fmt.allocPrint(allocator, "{s}*", .{prefix});
         defer allocator.free(wildcard);
         const sub = try conn.subscribeSync(wildcard);
+        _ = self.open_windows.fetchAdd(1, .acq_rel);
         return .{ .publisher = self, .sub = sub, .prefix = prefix, .allocator = allocator };
     }
 
@@ -270,6 +279,11 @@ pub const Publisher = struct {
     /// Separate from `deinit` because `reconnect` needs exactly this and nothing else —
     /// no logging, no "was_connected" bookkeeping.
     fn teardown(self: *Publisher) void {
+        // A window open on this connection belongs to the flush thread, whose drain is
+        // bounded (publish_ack_timeout_ms): it ends, releases its subscription, and only
+        // then may the connection go. The flush thread itself never gets here with its
+        // window open (flushRunWindowed closes it before falling back to `publish`).
+        while (self.open_windows.load(.acquire) > 0) utils.sleep(5 * std.time.ns_per_ms);
         self.js = null; // borrows the connection; drop it first
         if (self.conn) |conn| {
             conn.deinit();
@@ -554,7 +568,45 @@ pub const PublishWindow = struct {
 
     pub fn deinit(self: *PublishWindow) void {
         self.sub.deinit();
+        _ = self.publisher.open_windows.fetchSub(1, .acq_rel); // after: the connection may go now
         self.inflight.deinit(self.allocator);
         self.allocator.free(self.prefix);
     }
 };
+
+test "a reconnect from another thread waits for the open publish window (needs ZB_TEST_NATS_PORT)" {
+    // A plain nats-server on 127.0.0.1:<port>; skipped without one (CI has none).
+    const port_s = std.c.getenv("ZB_TEST_NATS_PORT") orelse return error.SkipZigTest;
+    const port = try std.fmt.parseInt(u16, std.mem.span(port_s), 10);
+    const a = std.testing.allocator;
+    var p = try Publisher.init(a, .{ .endpoint = .{ .host = "127.0.0.1", .port = port } }, std.testing.io);
+    defer p.deinit();
+    try p.connect();
+
+    var win = try p.beginWindow(a);
+    var win_open = true;
+    defer if (win_open) win.deinit();
+    const before = p.conn;
+
+    // As the HTTP thread does when its publish fails: the flush thread's window is open.
+    const Other = struct {
+        fn go(pp: *Publisher, done: *std.atomic.Value(bool)) void {
+            pp.is_connected.store(false, .seq_cst);
+            _ = pp.reconnect();
+            done.store(true, .release);
+        }
+    };
+    var done: std.atomic.Value(bool) = .init(false);
+    const t = try std.Thread.spawn(.{}, Other.go, .{ &p, &done });
+    utils.sleep(300 * std.time.ns_per_ms);
+    // Before the fix the reconnect tore the connection down here, under the window's
+    // subscription (nats.zig 072c4a7 panics: "live subscriptions").
+    try std.testing.expect(!done.load(.acquire));
+    try std.testing.expect(p.conn == before);
+
+    win.deinit();
+    win_open = false;
+    t.join();
+    try std.testing.expect(done.load(.acquire));
+    try std.testing.expect(p.isConnected());
+}
