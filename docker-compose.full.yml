@@ -47,6 +47,7 @@ services:
       - "commit_siblings=5"
       # - "-c" 
       # - "fsync=off" # <-- local testing+ speed
+    init: true   # PostgreSQL as PID 1 takes a health check that timed out for a crashed child, and restarts
     healthcheck:
       test: [ "CMD-SHELL", "pg_isready -U postgres" ]
       interval: 3s

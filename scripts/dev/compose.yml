@@ -68,6 +68,7 @@ services:
       - -c
       - wal_compression=zstd
     shm_size: 1gb
+    init: true   # PostgreSQL as PID 1 takes a health check that timed out for a crashed child, and restarts
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U postgres"]
       interval: 2s

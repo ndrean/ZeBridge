@@ -239,6 +239,7 @@ services:
       # variable would stop a stack that uses an external PostgreSQL. The image itself
       # refuses to start without a password.
       POSTGRES_PASSWORD: ${PG_ADMIN_PASSWORD:-}
+    init: true   # PostgreSQL as PID 1 takes a health check that timed out for a crashed child, and restarts
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U postgres -d zebridge"]
       interval: 3s
