@@ -214,6 +214,11 @@
         state: restarted
       when: zb_resolver is changed
 
+    - name: Memory nats-server returned stays returned
+      ansible.builtin.include_role:
+        name: nats
+        tasks_from: memory
+
     - name: The account's grants against the new bridge
       ansible.builtin.command: "{{ zb_bin }}/bridge --init-nats --check --dir /etc/zebridge"
       register: zb_grants

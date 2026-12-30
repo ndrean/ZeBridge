@@ -1,0 +1,17 @@
+# Linux refills the memory nats-server gives back. Go returns freed memory in small pieces; with
+# max_ptes_none at its default (511) the kernel's khugepaged makes whole 2 MB pages of those holes
+# again, so nats-server's memory climbs back with no load (the hub, 2026-12-29: 1.0 to 2.8 GB in
+# 28 minutes, begun 25 minutes after 3,000 clients had left). 0 is what Go's guide asks for:
+# https://go.dev/doc/gc-guide#Linux_transparent_huge_pages. It is the machine's setting, not one of
+# nats-server's: no restart, and memory already refilled comes back when nats-server next restarts.
+- name: The kernel leaves the memory nats-server returned alone (at every boot)
+  ansible.builtin.copy:
+    dest: /etc/tmpfiles.d/zebridge-huge-pages.conf
+    mode: "0644"
+    content: |
+      w /sys/kernel/mm/transparent_hugepage/khugepaged/max_ptes_none - - - - 0
+  register: zb_huge_pages
+
+- name: And from now
+  ansible.builtin.command: systemd-tmpfiles --create /etc/tmpfiles.d/zebridge-huge-pages.conf
+  when: zb_huge_pages is changed and not ansible_check_mode

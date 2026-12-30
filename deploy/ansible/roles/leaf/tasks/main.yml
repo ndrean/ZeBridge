@@ -21,6 +21,11 @@
     name: binaries
     tasks_from: nats
 
+- name: Memory nats-server returned stays returned
+  ansible.builtin.include_role:
+    name: nats
+    tasks_from: memory
+
 - name: The directories, readable by the nats group
   ansible.builtin.file:
     path: "{{ item }}"

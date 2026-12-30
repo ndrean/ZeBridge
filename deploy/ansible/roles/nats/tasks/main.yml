@@ -163,6 +163,9 @@
     validate: nats-server -t -c %s
   notify: Restart nats
 
+- name: Memory returned stays returned
+  ansible.builtin.import_tasks: memory.yml
+
 - name: The nats.service unit
   ansible.builtin.copy:
     dest: /etc/systemd/system/nats.service
