@@ -17,7 +17,7 @@ x-client: &client
 
 services:
   postgres:
-    image: postgres:18.6-alpine
+    image: postgres:18.7-alpine
     environment: { POSTGRES_DB: app, POSTGRES_HOST_AUTH_METHOD: trust }
     command: ["postgres", "-c", "wal_level=logical"]
     init: true   # PostgreSQL as PID 1 takes a health check that timed out for a crashed child, and restarts

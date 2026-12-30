@@ -28,7 +28,7 @@ sys.path.insert(0, str(HERE.parents[1] / "scenarios"))
 from recreate_recovery import Stack, port  # noqa: E402
 
 SHARD = 20000          # trucks per process: a container has about 28,000 ports towards one server
-PG, NATS = "postgres:18.6-alpine", "nats:2.15-alpine"
+PG, NATS = "postgres:18.7-alpine", "nats:2.15-alpine"
 CONSUMER = {"file": "state on disk, the server's default on a file stream", "mem": "state in memory (mem_storage)",
             "memnoack": "in memory, no acknowledgement (no client does this)"}
 
