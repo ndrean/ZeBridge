@@ -250,6 +250,56 @@ test('rewind fences buffered timers and waits for active flushes and idle checks
   }
 });
 
+/// A pass opens its tails one stream at a time. The first one can meet a hole before the pass has
+/// opened the last: the repair it asks for must wait for the pass, not be dropped with it, or
+/// nothing reads that stream again (rekey_two_parents, 2026-12-30: 2 min 10 s without a tail).
+test('a hole met while its own pass still runs is repaired once that pass ends', async () => {
+  await loadCore(readFileSync(new URL('../wasm/zb_core.wasm', import.meta.url)));
+  for (const replaced of [false, true]) {
+    const { db, c } = fixture();
+    try {
+      c.syncedTables.clear();
+      c.cdcStreams = () => ['CDC_acme', 'CDC_PUBLIC'];
+      c.streamCreated.set('CDC_PUBLIC', 'same');
+      c.globalSyncState.seq.CDC_acme = 10;
+      db.exec("INSERT INTO _zebridge_stream_seq (stream, last_seq, created) VALUES ('CDC_acme', 10, 'same')");
+      let firstSeq = 1;
+      let opened = 0;
+      let release!: () => void;
+      const publicOpens = new Promise<void>((r) => { release = r; });
+      const holes: string[] = [];
+      c.appendLog = (_s: string, m: any) => { if (String(m).includes('taking the gap')) holes.push(m); };
+      c.transport.jetstreamManager = async () => ({
+        streams: { info: async () => ({ created: 'same', state: { first_seq: firstSeq, last_seq: 13 } }) },
+        consumers: { add: async (stream: string) => {
+          if (stream === 'CDC_PUBLIC') await publicOpens; else { opened++; firstSeq = 13; }
+          return { name: stream, num_pending: 1 };
+        } },
+      });
+      c.transport.jetstream = () => ({ consumers: { get: async (stream: string) => ({ consume: async () => {
+        let sent = stream !== 'CDC_acme' || opened > 1;
+        return {
+          [Symbol.asyncIterator]() { return this; },
+          next: () => sent ? new Promise(() => {}) : (sent = true, Promise.resolve({ done: false, value: { seq: 13, info: { deliverySequence: 1 }, ack() {} } })),
+          stop() {},
+        };
+      } }) } });
+      // As the first repair does it: the flag stands for the whole pass.
+      c.resyncing = true;
+      const pass = c.subscribeStreams().finally(() => { c.resyncing = false; });
+      for (let i = 0; i < 20 && !holes.length; i++) await new Promise((r) => setTimeout(r, 5));
+      assert.equal(holes.length, 1, 'the hole is met while the pass still opens CDC_PUBLIC');
+      assert.equal(opened, 1);
+      if (replaced) await c.stopTail('CDC_acme');
+      release();
+      await pass;
+      await new Promise((r) => setTimeout(r, 400));
+      assert.equal(opened, replaced ? 1 : 2, replaced ? 'a tail already replaced asks for nothing' : 'the stream is read again');
+      assert.equal(c.resyncing, false);
+    } finally { c.nc = null; for (const s of ['CDC_acme', 'CDC_PUBLIC']) await c.stopTail(s); db.close(); }
+  }
+});
+
 test('a stream with no followed table gets no tail consumer', async () => {
   await loadCore(readFileSync(new URL('../wasm/zb_core.wasm', import.meta.url)));
   const { db, c } = fixture();

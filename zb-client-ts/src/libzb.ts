@@ -5791,14 +5791,19 @@ export class ZeBridge {
           // deletes, a replica that disagreed until reopened.
           let lastSeen = last;
           let holeFound = false;
+          // The pass under way may be the one that opened this tail: it has looked at the stream
+          // already and will not see the hole. Waited for, never skipped: this tail ends here,
+          // and nothing else asks. A tail replaced meanwhile has nothing left to heal.
           const healFromChain = () => {
-            if (this.resyncing) return;
-            this.resyncing = true;
-            const wait = this.gapBackoffMs;
             void (async () => {
-              if (wait > 0) await new Promise((r) => setTimeout(r, wait));
-              await this.subscribeStreams();
-            })().catch(() => {}).finally(() => { this.resyncing = false; });
+              while (this.resyncing) await new Promise((r) => setTimeout(r, 100));
+              if (!this.nc || superseded()) return;
+              this.resyncing = true;
+              try {
+                if (this.gapBackoffMs > 0) await new Promise((r) => setTimeout(r, this.gapBackoffMs));
+                await this.subscribeStreams();
+              } finally { this.resyncing = false; }
+            })().catch(() => {});
           };
           while (this.nc && !superseded()) {
           if (!curIter) {
