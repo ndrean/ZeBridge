@@ -128,7 +128,38 @@ pub const Db = struct {
         const sql = w.written();
         return d.queryCount(sql[0 .. sql.len - 1 :0]);
     }
+
+    /// The Parquet files of `dir` as one at `parquet_path`, a reading resent across two of them
+    /// once, as the readers' view counts it. The SQL is the Python archiver's (archiver.py, merge).
+    pub fn mergeParquet(d: *Db, gpa: std.mem.Allocator, dir: []const u8, parquet_path: []const u8) !Merged {
+        var w: std.Io.Writer.Allocating = .init(gpa);
+        defer w.deinit();
+        const glob = try std.fmt.allocPrint(gpa, "{s}/*.parquet", .{dir});
+        defer gpa.free(glob);
+        try w.writer.writeAll("COPY (SELECT * FROM read_parquet(");
+        try quoted(&w.writer, glob);
+        try w.writer.writeAll(") QUALIFY row_number() OVER (PARTITION BY sensor_id, kind, sensor_ts ORDER BY stream_seq DESC) = 1 ORDER BY sensor_ts) TO ");
+        try quoted(&w.writer, parquet_path);
+        try w.writer.writeAll(" (FORMAT parquet, COMPRESSION zstd)");
+        try w.writer.writeByte(0);
+        const sql = w.written();
+        const rows = try d.queryCount(sql[0 .. sql.len - 1 :0]);
+        return .{ .rows = rows, .min_ms = try d.bound(gpa, "min", parquet_path), .max_ms = try d.bound(gpa, "max", parquet_path) };
+    }
+
+    fn bound(d: *Db, gpa: std.mem.Allocator, comptime which: []const u8, parquet_path: []const u8) !i64 {
+        var w: std.Io.Writer.Allocating = .init(gpa);
+        defer w.deinit();
+        try w.writer.writeAll("SELECT epoch_ms(" ++ which ++ "(sensor_ts)) FROM read_parquet(");
+        try quoted(&w.writer, parquet_path);
+        try w.writer.writeByte(')');
+        try w.writer.writeByte(0);
+        const sql = w.written();
+        return @intCast(try d.queryCount(sql[0 .. sql.len - 1 :0]));
+    }
 };
+
+pub const Merged = struct { rows: u64, min_ms: i64, max_ms: i64 };
 
 /// A SQL string literal: single quotes, a quote doubled.
 fn quoted(w: *std.Io.Writer, s: []const u8) !void {

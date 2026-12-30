@@ -11,7 +11,8 @@ reads the manifest and follows the stream from the next sequence. Each flush:
   4. only then writes the manifest, on the revision it read: a second archiver fails here.
 
 Killed between 2 and 4, the file is an orphan nobody reads, and the next archiver covers the
-same readings again. It refuses to start when the stream no longer holds `covers_up_to + 1`
+same readings again. After a flush, the files of a day that is over become one (`compact`), so
+the manifest stays small. It refuses to start when the stream no longer holds `covers_up_to + 1`
 (readings lost before any file held them), or when the stream keeps readings for less time
 than two flushes plus the S3 outage it should survive.
 
@@ -25,7 +26,7 @@ Parquet; Python handles S3 uploads and manifest commits. The fetcher is required
 """
 from __future__ import annotations
 
-import asyncio, dataclasses, datetime, enum, json, os, shutil, tempfile, time
+import asyncio, dataclasses, datetime, enum, json, os, pathlib, shutil, tempfile, time
 from typing import Callable
 
 from . import env, layout
@@ -177,6 +178,34 @@ def flush_csv(cfg, s3, manifest, csv_path, summary) -> ExitCode:
         return upload(cfg, s3, manifest, out, key, size, nrows, summary)
 
 
+def compact(cfg, s3, manifest, first: int, end: int) -> None:
+    """The manifest's files [first, end) as one: fetched, merged, uploaded, checked, and only then in
+    the manifest (not yet written). The old objects stay in S3: a reader may still hold the manifest
+    that names them. The same steps and SQL as src/archiver.zig, compact.
+    shortcut: nothing deletes them, so the bucket holds each reading twice; when that costs, delete by the days' keys."""
+    import duckdb
+    parts = manifest["files"][first:end]
+    bucket = cfg.bucket or env.bucket()
+    with tempfile.TemporaryDirectory() as d:
+        paths = [str(p) for p in env.fetch_files(parts, pathlib.Path(d), bucket, s3)]
+        out = f"{d}/merged.parquet"
+        with duckdb.connect() as db:
+            rows = db.execute(
+                f"COPY (SELECT * FROM read_parquet({paths!r}) QUALIFY row_number() OVER "
+                f"(PARTITION BY sensor_id, kind, sensor_ts ORDER BY stream_seq DESC) = 1 ORDER BY sensor_ts) "
+                f"TO '{out}' (FORMAT parquet, COMPRESSION zstd)").fetchone()[0]
+            min_ms, max_ms = db.execute(f"SELECT epoch_ms(min(sensor_ts)), epoch_ms(max(sensor_ts)) FROM read_parquet('{out}')").fetchone()
+        size = os.path.getsize(out)
+        first_seq, last_seq = parts[0]["first_seq"], parts[-1]["last_seq"]
+        key = layout.file_key(cfg.tenant, layout.day_of(parts[0]), first_seq, last_seq)
+        s3.upload_file(out, bucket, key)
+        if s3.head_object(Bucket=bucket, Key=key)["ContentLength"] != size:
+            raise ValueError("WrongSize")
+    cfg.say(f"compacted {len(parts)} file(s) into {key} ({rows} reading(s), {size} bytes)", flush=True)
+    manifest["files"][first:end] = [{"key": key, "rows": rows, "bytes": size, "first_seq": first_seq,
+                                     "last_seq": last_seq, "min_ms": min_ms, "max_ms": max_ms}]
+
+
 async def archive_loop(cfg, nc, js, stream, manifest, rev, start, fetch, stop: asyncio.Event) -> ExitCode:
     """Read chunks with bridge_readings_fetch and commit their archive coverage.
 
@@ -228,6 +257,18 @@ async def archive_loop(cfg, nc, js, stream, manifest, rev, start, fetch, stop: a
                     pos = summary["last_seq"]
                     if summary["messages"] < cfg.batch:
                         break
+                # One day per cycle: an archive with many days behind it never holds the readings up for long.
+                part = layout.compactable(manifest["files"])
+                if part and not stop.is_set():
+                    try:
+                        await asyncio.to_thread(compact, cfg, s3, manifest, *part)
+                    except Exception as e:
+                        say(f"⚠️ {layout.day_of(manifest['files'][part[0]])}: its {part[1] - part[0]} files stay as they are "
+                            f"({type(e).__name__}: {e}); tried again at the next flush", flush=True)
+                    else:
+                        code, rev = await commit(js, cfg, manifest, rev)
+                        if code:
+                            return code
                 waiting_since = None
                 continue
             await asyncio.sleep(0.25)

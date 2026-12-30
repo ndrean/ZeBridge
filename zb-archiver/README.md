@@ -34,7 +34,7 @@ sensors ─▶ NATS / MQTT ─▶ READINGS_<tenant>  ─▶ archiver ─▶ Parq
 | ---------------------- | --------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
 | The archiver           | A Kafka Connect S3 sink, a Kinesis Firehose delivery stream     | No Kafka or Connect cluster. The position (`covers_up_to`) and the file list commit together, in one write made only after the upload is verified |
 | Archiver and responder | Thanos (sidecar and querier), Druid (hand-off to deep storage)  | JetStream is the hot tier, Parquet in S3 the cold one, the NATS KV manifest records the hand-off, and the responder queries both              |
-| The manifest           | A table-format catalog (Iceberg, Delta Lake, DuckLake)          | A list of files and a position, nothing more: no snapshots, no schema evolution, no compaction                                               |
+| The manifest           | A table-format catalog (Iceberg, Delta Lake, DuckLake)          | A list of files and a position, nothing more: no snapshots, no schema evolution                                                              |
 
 It is not a stream processor (Flink, Spark): it transforms, joins and aggregates nothing.
 Aggregations happen when the data is read.
@@ -56,7 +56,8 @@ stops rather than skip readings that left the stream before a file held them
 - One numeric value per reading, with fixed subjects and columns.
 - One writer per tenant, so throughput scales across tenants, not within one. Throughput is
   [measured in the example](https://github.com/ndrean/zebridge/blob/main/examples/16-archive/README.md#performance).
-- One file per chunk and no compaction, so a slow tenant makes many small files.
+- One file per chunk while a day is being written, then one file for the day (up to 128 MB each). The small files
+  leave the manifest, not the bucket: nothing deletes them.
 - No downsampling and no retention rules for the files.
 - The example's responder downloads every file the manifest names. Past a modest history, query
   the Parquet with an engine that prunes files by time range.

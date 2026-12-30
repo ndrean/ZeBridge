@@ -183,10 +183,75 @@ pub const Manifest = struct {
         m.setCoversUpTo(last_seq);
     }
 
+    /// The next files to merge into one, as `[from, to)`; null when there is none.
+    ///
+    /// Each flush adds a file, so the manifest, which readers fetch whole, grew by 290 entries
+    /// a day, and one over nats-server's `max_payload` (1 MB, about 5,700 files) cannot be
+    /// written at all. A run is neighbours of one day, up to `compact_bytes`, with a file
+    /// behind it: the day being written is left alone.
+    pub fn compactable(m: Manifest) ?[2]usize {
+        const files = m.root.object.get("files").?.array.items;
+        var i: usize = 0;
+        while (i < files.len) {
+            var j = i;
+            var size: u64 = 0;
+            while (j < files.len) : (j += 1) {
+                const bytes = fileInt(files[j], "bytes") orelse break;
+                if (size + bytes > compact_bytes or !std.mem.eql(u8, dayOf(files[j]), dayOf(files[i]))) break;
+                size += bytes;
+            }
+            if (j - i >= 2 and j < files.len) return .{ i, j };
+            i = @max(j, i + 1);
+        }
+        return null;
+    }
+
+    pub fn file(m: Manifest, i: usize) std.json.Value {
+        return m.root.object.get("files").?.array.items[i];
+    }
+
+    /// The files `[from, to)` give way to the one that holds their readings. The coverage stays.
+    pub fn replaceFiles(m: *Manifest, arena: std.mem.Allocator, run: [2]usize, key: []const u8, rows: u64, bytes: u64, min_ms: i64, max_ms: i64) !void {
+        const covers = m.coversUpTo();
+        const first = fileInt(m.file(run[0]), "first_seq") orelse return error.BadManifest;
+        const last = fileInt(m.file(run[1] - 1), "last_seq") orelse return error.BadManifest;
+        try m.addFile(arena, key, rows, bytes, first, last, min_ms, max_ms);
+        m.setCoversUpTo(covers);
+        const files = &m.root.object.getPtr("files").?.array;
+        const merged = files.pop().?;
+        try files.replaceRange(run[0], run[1] - run[0], &.{merged});
+    }
+
     pub fn serialize(m: Manifest, gpa: std.mem.Allocator) ![]u8 {
         return std.json.Stringify.valueAlloc(gpa, m.root, .{});
     }
 };
+
+/// A merged file's size at most: it is uploaded from memory.
+pub const compact_bytes: u64 = 128 << 20;
+
+/// A whole number of a manifest's file entry, null when it is not one.
+pub fn fileInt(entry: std.json.Value, name: []const u8) ?u64 {
+    if (entry != .object) return null;
+    const v = entry.object.get(name) orelse return null;
+    return if (v == .integer and v.integer >= 0) @intCast(v.integer) else null;
+}
+
+pub fn fileKeyOf(entry: std.json.Value) []const u8 {
+    if (entry != .object) return "";
+    const v = entry.object.get("key") orelse return "";
+    return if (v == .string) v.string else "";
+}
+
+/// `<yyyy-mm-dd>` of a file entry: its key's folder.
+pub fn dayOf(entry: std.json.Value) []const u8 {
+    return std.fs.path.basenamePosix(std.fs.path.dirnamePosix(fileKeyOf(entry)) orelse "");
+}
+
+/// `fileKey` for a day already known.
+pub fn mergedKey(buf: []u8, tenant: []const u8, day: []const u8, first_seq: u64, last_seq: u64) ![]const u8 {
+    return std.fmt.bufPrint(buf, "{s}/" ++ table ++ "/{s}/{d:0>12}-{d:0>12}.parquet", .{ tenant, day, first_seq, last_seq });
+}
 
 // ─── tests ──────────────────────────────────────────────────────────────────────
 
@@ -274,4 +339,52 @@ test "a manifest the archiver cannot read is not overwritten" {
     const out = try e.serialize(testing.allocator);
     defer testing.allocator.free(out);
     try testing.expectEqualStrings("{\"covers_up_to\":0,\"files\":[],\"schema\":1}", out);
+}
+
+test "a day is compacted once another file is behind it" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var m = try Manifest.empty(arena);
+    const big = compact_bytes / 2;
+    // The same cases as zb-archiver/tests/test_archiver.py.
+    const Case = struct { []const struct { []const u8, u64 }, ?[2]usize };
+    for ([_]Case{
+        .{ &.{}, null },
+        .{ &.{ .{ "01", 1 }, .{ "01", 1 } }, null }, // the day being written
+        .{ &.{ .{ "01", 1 }, .{ "01", 1 }, .{ "02", 1 } }, .{ 0, 2 } },
+        .{ &.{ .{ "01", 1 }, .{ "02", 1 }, .{ "02", 1 }, .{ "03", 1 } }, .{ 1, 3 } },
+        .{ &.{ .{ "01", 1 }, .{ "02", 1 }, .{ "01", 1 }, .{ "02", 1 } }, null }, // neighbours only: sequences stay in order
+        .{ &.{ .{ "01", big }, .{ "01", big }, .{ "01", 1 } }, .{ 0, 2 } }, // full: no need to wait for the day's end
+        .{ &.{ .{ "01", big + 1 }, .{ "01", big }, .{ "02", 1 } }, null },
+        .{ &.{ .{ "01", 2 * big + 1 }, .{ "01", 1 }, .{ "01", 1 }, .{ "02", 1 } }, .{ 1, 3 } },
+    }) |c| {
+        m.root.object.getPtr("files").?.array.clearRetainingCapacity();
+        for (c[0], 0..) |f, i| {
+            var buf: [64]u8 = undefined;
+            const key = try std.fmt.bufPrint(&buf, "acme/readings/2026-01-{s}/{d}-{d}.parquet", .{ f[0], i, i });
+            try m.addFile(arena, key, 1, f[1], i + 1, i + 1, 0, 0);
+        }
+        try testing.expectEqualDeep(c[1], m.compactable());
+    }
+}
+
+test "a merged file takes its parts' place" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var m = try Manifest.empty(arena);
+    for ([_][]const u8{ "t/readings/d1/a", "t/readings/d1/b", "t/readings/d2/c" }, 1..) |k, i| try m.addFile(arena, k, 1, 1, i * 10, i * 10 + 9, 0, 0);
+    m.setCoversUpTo(45);
+    var buf: [128]u8 = undefined;
+    const key = try mergedKey(&buf, "t", dayOf(m.file(0)), 10, 29);
+    try testing.expectEqualStrings("t/readings/d1/000000000010-000000000029.parquet", key);
+    try m.replaceFiles(arena, m.compactable().?, key, 2, 7, 3, 4);
+    try testing.expectEqual(@as(usize, 2), m.fileCount());
+    try testing.expectEqual(@as(u64, 45), m.coversUpTo());
+    try testing.expectEqualStrings(key, fileKeyOf(m.file(0)));
+    try testing.expectEqual(@as(?u64, 10), fileInt(m.file(0), "first_seq"));
+    try testing.expectEqual(@as(?u64, 29), fileInt(m.file(0), "last_seq"));
+    try testing.expectEqualStrings("t/readings/d2/c", fileKeyOf(m.file(1)));
+    try testing.expectEqual(@as(?[2]usize, null), m.compactable());
 }

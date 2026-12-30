@@ -46,7 +46,7 @@ TENANT = "_default"
 NC: list = []
 PY = sys.executable
 ARCHIVER_OPTIONS = []
-ENV = dict(os.environ, NATS_URL=zb.nats_server(), NATS_CREDS=zb.creds_for("bridge"),
+ENV = dict(os.environ, ZB_MANIFEST_S="1", NATS_URL=zb.nats_server(), NATS_CREDS=zb.creds_for("bridge"),
            PYTHONPATH=str(REPO / "zb-python" / "src"))
 
 

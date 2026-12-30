@@ -61,6 +61,33 @@ def file_key(tenant: str, day: str, first_seq: int, last_seq: int) -> str:
     return f"{tenant}/{TABLE}/{day}/{first_seq:012d}-{last_seq:012d}.parquet"
 
 
+COMPACT_BYTES = 128 << 20   # a merged file's size at most
+
+
+def day_of(entry: dict) -> str:
+    """`<yyyy-mm-dd>` of a manifest's file: its key's folder."""
+    return entry["key"].split("/")[-2]
+
+
+def compactable(files: list[dict]) -> tuple[int, int] | None:
+    """The next files to merge into one, as [from, to); None when there is none.
+
+    Each flush adds a file, so the manifest, which readers fetch whole, grew by 290 entries a day,
+    and one over nats-server's max_payload (1 MB, about 5,700 files) cannot be written at all. A run
+    is neighbours of one day, up to COMPACT_BYTES, with a file behind it: the day being written is
+    left alone (archive_core.zig, compactable: the same rule)."""
+    i = 0
+    while i < len(files):
+        j, size = i, 0
+        while j < len(files) and size + files[j].get("bytes", COMPACT_BYTES + 1) <= COMPACT_BYTES and day_of(files[j]) == day_of(files[i]):
+            size += files[j]["bytes"]
+            j += 1
+        if j - i >= 2 and j < len(files):
+            return i, j
+        i = max(j, i + 1)
+    return None
+
+
 def empty_manifest() -> dict:
     return {"covers_up_to": 0, "files": [], "schema": SCHEMA}
 
