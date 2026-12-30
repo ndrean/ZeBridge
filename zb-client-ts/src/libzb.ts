@@ -163,9 +163,10 @@ export interface ZeBridgeConfig {
   /// read and proven, the position not yet: a harness that waits here lets the tails keep
   /// applying, so the position runs ahead of the chain's cut), `after_chunk` (a window of the
   /// replacement committed), `before_verify`, `before_commit`, and `shared_lookup` (the
-  /// shared route's stream lookup; a throw there makes the route unreadable). A harness
+  /// shared route's stream lookup; a throw there makes the route unreadable) — and at
+  /// `idle_check`, between an idle tail's two questions to the server. A harness
   /// crashes the process, sleeps while it prunes the stream, or throws. Never set in an app.
-  faultHook?: (point: 'before_decision' | 'after_chunk' | 'before_verify' | 'before_commit' | 'after_commit' | 'shared_lookup' | 'tenant_renew_pause' | 'tenant_reconnect_fail_once') => void | Promise<void>;
+  faultHook?: (point: 'before_decision' | 'after_chunk' | 'before_verify' | 'before_commit' | 'after_commit' | 'shared_lookup' | 'tenant_renew_pause' | 'tenant_reconnect_fail_once' | 'idle_check') => void | Promise<void>;
   /// §10ix (libzb: same name): apply a chain step AS IT ARRIVES — chunks inflated and
   /// decoded into windows of `seedChunkRows`, never the whole document. Measured on a
   /// 3M-row base: 2.5 GB peak when the document was materialised whole (§10iw).
@@ -5279,7 +5280,7 @@ export class ZeBridge {
   }
 
   /// The test harness's fault point (config.faultHook); nothing in an app.
-  private async fault(point: 'before_decision' | 'after_chunk' | 'before_verify' | 'before_commit' | 'after_commit' | 'shared_lookup' | 'tenant_renew_pause' | 'tenant_reconnect_fail_once'): Promise<void> {
+  private async fault(point: 'before_decision' | 'after_chunk' | 'before_verify' | 'before_commit' | 'after_commit' | 'shared_lookup' | 'tenant_renew_pause' | 'tenant_reconnect_fail_once' | 'idle_check'): Promise<void> {
     await this.config.faultHook?.(point);
   }
 
@@ -5970,6 +5971,8 @@ export class ZeBridge {
           };
 
           let lastMsgAt = Date.now();
+          // The stream's end at the previous idle check: as far as this one may move the position.
+          let endSeen = 0;
           const itRef = curIter;
           idleGuard = setInterval(() => {
             if (superseded() || idleWork || Date.now() - lastMsgAt < 25_000) return;
@@ -5983,7 +5986,10 @@ export class ZeBridge {
                 // over: some waiting and none delivered is deaf; none waiting is idle; a
                 // consumer the server no longer knows is gone, recreated as before.
                 const stored = this.globalSyncState.seq[streamName] ?? 0;
-                // The stream's end FIRST, then the consumer: see caughtUpPosition.
+                let pending = -1;
+                let ci: any = null;
+                try { ci = await jsm.consumers.info(streamName, curName); pending = ci?.num_pending ?? 0; } catch { /* gone */ }
+                if (streamName !== this.config.grammar.cdc_streams?.public) await this.fault('idle_check');
                 let lastSeq = 0;
                 let firstSeq = 0;
                 try {
@@ -5991,9 +5997,11 @@ export class ZeBridge {
                   lastSeq = st?.last_seq ?? 0;
                   firstSeq = st?.first_seq ?? 0;
                 } catch { /* keep 0: no move */ }
-                let pending = -1;
-                let ci: any = null;
-                try { ci = await jsm.consumers.info(streamName, curName); pending = ci?.num_pending ?? 0; } catch { /* gone */ }
+                // Never to the end just read: nats-server stores a message first and tells the stream's
+                // consumers after, so `pending` 0 can be older than it. The position moved onto a message still
+                // to be delivered, which was then dropped as a redelivery (libzb core.caughtUpPosition).
+                const end = Math.min(endSeen, lastSeq);
+                endSeen = lastSeq;
                 if (superseded()) return;
                 if (pending !== 0) {
                   this.appendLog('SYS', `${streamName}: consumer idle 25s with ${pending < 0 ? 'no consumer on the server' : `${pending} message(s) waiting`} (stored ${stored}) — deaf; recreating`, 'WARNING');
@@ -6021,7 +6029,7 @@ export class ZeBridge {
                 // §10ja: idle and caught up — the position is the stream's end, or a
                 // consumer filtered to other tables' silence stays at 0 and the next
                 // launch reads that as a gap.
-                const to = caughtUpPosition(stored, lastSeq, {
+                const to = caughtUpPosition(stored, end, {
                   firstSeq,
                   numPending: pending, numAckPending: ci?.num_ack_pending ?? 1,
                   deliveredCount: ci?.delivered?.consumer_seq ?? 1, delivered: ci?.delivered?.stream_seq ?? Number.MAX_SAFE_INTEGER,

@@ -171,7 +171,9 @@ class Ramp:
         SQLite at 10,000 pages of 16 KB: 160 MB a client, reached in about an hour at one write a second. 4,000
         clients write 150 MB/s of it, and filled a 50 GB disk in minutes. PASSIVE never holds a client up, and only
         a log that exists is touched: a database being created must find nobody else on it. From this process, which
-        has no libzb: two copies of SQLite in one process break each other's locks."""
+        has no libzb: two copies of SQLite in one process break each other's locks. Two connections checkpointing one
+        file can corrupt it in SQLite before 3.51.3 (sqlite.org/wal.html, "The WAL-Reset Bug"): here each file is
+        checkpointed every --trim seconds and written every second, not twice with no write between."""
         while True:
             time.sleep(self.args.trim)
             for wal in pathlib.Path(self.args.dbs).glob("*.db-wal"):

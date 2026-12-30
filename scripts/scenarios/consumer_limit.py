@@ -46,6 +46,23 @@ def replica_md5(db):
     return hashlib.md5(",".join(f"{i}:{n}" for i, n in sorted(rows)).encode()).hexdigest()
 
 
+async def mapped(s, names):
+    """Until NATS holds each principal's tenants. The bridge's "published to KV" line comes earlier, when the change
+    is queued: a client opened on it can find no tenant yet, and one with fixed credentials then never gets one."""
+    nc = await nats.connect(s.url, user_credentials=s.bridge_creds)
+    js = nc.jetstream(domain="hub")
+    for w in names:
+        for left in range(100, -1, -1):
+            try:
+                await js.get_last_msg("KV_tenants", f"$KV.tenants.{w}")
+                break
+            except nats.js.errors.NotFoundError:
+                if not left:
+                    raise
+                await asyncio.sleep(.2)
+    await nc.close()
+
+
 async def main():
     fails = []
 
@@ -65,8 +82,7 @@ async def main():
             for w in names:
                 (tmp / f"{w}.creds").write_text(mint_client(keys["SK_CLIENT_SEED"], account, w, "soak"))
                 s.sql(f"INSERT INTO zebridge_user_tenants VALUES ('{w}', 'soak')")
-            for w in names:
-                await s.wait_log("bridge", f"tenant mapping published to KV: '{w}'")
+            await mapped(s, names)
 
             def write():
                 s.sql("INSERT INTO storm_items (id, tenant_id, note, updated_at) VALUES ('w-' || gen_random_uuid(), 'soak', 'x', clock_timestamp()); "

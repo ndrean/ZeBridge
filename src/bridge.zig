@@ -1994,6 +1994,7 @@ pub fn main(init: std.process.Init) !void {
         // the gauge should be making.
         metrics.updateQueueUsage(batch_pub.getQueueUsage());
         if (now_s - last_metric_log_time >= metric_log_interval_seconds) {
+            event_proc.closeIdleLookup();
             const snap = try metrics.snapshot(allocator);
             defer allocator.free(snap.last_ack_lsn_str);
 

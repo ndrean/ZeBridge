@@ -447,8 +447,12 @@ pub fn advancePosition(stored: i64, batch: std.json.Array) i64 {
 /// then has nothing pending and looks caught up, and jumping to `last_seq` erased the
 /// hole (a follower behind a slow link: 330,000 rows missing, the tail idle and "fine").
 /// Stay, and let the gap rule heal it from the chain. `first_seq` 0: unknown, the old rule.
-/// ⚠️ The caller reads `last_seq` BEFORE the consumer's info, so `num_pending == 0` covers
-/// it; read the other way round, a message landing between the two is skipped.
+/// ⚠️ `last_seq` is an end of the stream the consumer has certainly been told of: one read
+/// before the consumer was created, or at the PREVIOUS idle check. Not one read just before the
+/// consumer's info: nats-server stores a message first and tells the stream's consumers after,
+/// so with thousands of them `num_pending == 0` can be older than `last_seq`. The position then
+/// moved onto a message still to be delivered, which was dropped as a redelivery (2026-12-29,
+/// 3,000 clients: one replica missed one update for good; idle_check.py).
 pub fn caughtUpPosition(pos: u64, first_seq: u64, last_seq: u64, num_pending: u64, num_ack_pending: u64, delivered_count: u64, delivered: u64) u64 {
     if (last_seq <= pos) return pos;
     if (first_seq > pos + 1) return pos;
