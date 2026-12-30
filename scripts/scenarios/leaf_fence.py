@@ -119,10 +119,17 @@ class LeafStack(Stack):
             await leaf.close()
 
     async def restore_object_cache(self, tenant):
+        """The cache made again, and refilled: a client that seeds before that rightly goes to the hub."""
         leaf = await nats.connect(self.leaf_url, connect_timeout=5)
         try:
             out = json.loads((await leaf.request(f"$JS.API.STREAM.CREATE.OBJ_gen-{tenant}", json.dumps(self.mirror_config[tenant]).encode(), timeout=15)).data)
-            return "error" not in out
+            t0 = time.monotonic()
+            while "error" not in out and time.monotonic() - t0 < 60:
+                out = json.loads((await leaf.request(f"$JS.API.STREAM.INFO.OBJ_gen-{tenant}", b"", timeout=15)).data)
+                if out.get("state", {}).get("messages") and out.get("mirror", {}).get("lag") == 0:
+                    return True
+                await asyncio.sleep(0.5)
+            return False
         finally:
             await leaf.close()
 
@@ -263,7 +270,7 @@ async def run(a, tmp, ts):
             check(f"{name}: exact against PostgreSQL ({ok} s)", ok is not None)
             c.stop()
             if name == "leaf_missing":
-                await s.restore_object_cache("t_a")
+                check(f"{name}: the leaf's object cache is full again", await s.restore_object_cache("t_a"))
         await js.close()
     finally:
         s.stop()
