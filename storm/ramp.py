@@ -7,7 +7,8 @@ Run it through ramp.sh, which watches the hub and stops this when the hub is in 
       On the load machine. Client 0 writes as the soak's does (soak.py). Every period: the step's
       clients are opened together, then the writes flow, then they pause and every replica must hold
       the writer's rows. In the first hold period every NATS connection of this machine is cut
-      (`ss -K` on the NATS port only) and each client is timed back. One JSON line per period in --out.
+      (`ss -K` on the NATS port only) and each client is timed back. One JSON line per period in --out,
+      and this machine's CPU, disk waits and memory every 10 s in machine.csv beside it.
       A failed check, clients that cannot open, or a --guard file not touched for --guard-age seconds
       end the run and every connection with it.
 
@@ -145,10 +146,41 @@ def worker(args):
     os._exit(0)   # the parent is gone: every connection with it
 
 
+# ── this machine's own figures: when clients fall behind, was it the load machine or the hub? ───────
+MACHINE = ("at", "clients", "cpu_pct", "disk_idle_pct", "steal_pct", "cpu_wait_pct", "disk_wait_pct", "free_mb", "load")
+
+
+def counters(proc):
+    """Linux's running totals: CPU ticks (all, idle, idle with a disk request out, taken by the host), and the
+    microseconds in which some task waited for a CPU, or for the disk (/proc/pressure; None on a kernel without it)."""
+    t = [int(v) for v in (proc / "stat").read_text().splitlines()[0].split()[1:9]]
+
+    def waited(what):
+        try:
+            return int((proc / "pressure" / what).read_text().splitlines()[0].rsplit("total=", 1)[1])
+        except OSError:
+            return None
+    return {"all": sum(t), "idle": t[3], "disk": t[4], "steal": t[7], "cpu_wait": waited("cpu"), "disk_wait": waited("io")}
+
+
+def machine_line(proc, before, now, seconds):
+    """One line of machine.csv (MACHINE, without `at` and `clients`): percentages of the time since `before`."""
+    ticks = max(1, now["all"] - before["all"])
+
+    def share(k):
+        return round(100 * (now[k] - before[k]) / ticks, 1)
+
+    def waited(k):
+        return "" if now[k] is None or before[k] is None else round((now[k] - before[k]) / (seconds * 1e4), 1)
+    free = next(l for l in (proc / "meminfo").read_text().splitlines() if l.startswith("MemAvailable"))
+    return [round(100 - share("idle") - share("disk") - share("steal"), 1), share("disk"), share("steal"), waited("cpu_wait"), waited("disk_wait"),
+            int(free.split()[1]) // 1024, float((proc / "loadavg").read_text().split()[0])]
+
+
 # ── the run ──────────────────────────────────────────────────────────────────────────────────────
 class Ramp:
     def __init__(self, args):
-        self.args, self.workers, self.answers, self.stopped = args, [], queue.Queue(), None
+        self.args, self.workers, self.answers, self.stopped, self.clients = args, [], queue.Queue(), None, 0
         self.steps = [int(s) for s in args.steps.split(",")]
         self.logs = pathlib.Path(args.logs)
         self.logs.mkdir(parents=True, exist_ok=True)
@@ -187,6 +219,18 @@ class Ramp:
                         db.close()
                 except (OSError, sqlite3.Error):
                     pass   # busy or gone: the next pass
+
+    def machine(self, proc=pathlib.Path("/proc")):
+        """Every 10 s, a line of machine.csv, beside --out."""
+        with open(pathlib.Path(self.args.out).with_name("machine.csv"), "w") as f:
+            f.write(",".join(MACHINE) + "\n")
+            before, t = counters(proc), time.monotonic()
+            while True:
+                time.sleep(10)
+                now, u = counters(proc), time.monotonic()
+                f.write(",".join(str(v) for v in [int(time.time()), self.clients, *machine_line(proc, before, now, u - t)]) + "\n")
+                f.flush()
+                before, t = now, u
 
     def wait(self, seconds):
         end = time.monotonic() + seconds
@@ -240,7 +284,7 @@ class Ramp:
 
     def period(self, n, target, cut):
         a, line = self.args, {"period": n, "at": datetime.now(timezone.utc).isoformat(), "clients": target}
-        start = time.monotonic()
+        start, self.clients = time.monotonic(), target
         while len(self.workers) * PER_PROCESS < target:
             self.spawn(len(self.workers) * PER_PROCESS)
         every = range(len(self.workers))
@@ -312,6 +356,8 @@ class Ramp:
             signal.signal(s, lambda *_: setattr(self, "stopped", "stopped by a signal"))
         if self.args.trim:
             threading.Thread(target=self.trim, daemon=True).start()
+        if sys.platform == "linux":
+            threading.Thread(target=self.machine, daemon=True).start()
         plan = [(t, False) for t in self.steps] + [(self.steps[-1], i == 0 and not self.args.no_cut) for i in range(self.args.hold)]
         say(f"▶ {self.steps} then {self.args.hold} hold period(s), {self.args.period:.0f} s each: about {len(plan) * self.args.period / 60:.0f} min")
         try:

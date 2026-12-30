@@ -30,7 +30,7 @@ run)
   R=$H/results/ramp-$(date +%Y%m%d-%H%M)
   mkdir -p "$R"
   on 'systemctl is-active -q ramp' && { echo "already running on $GEN" >&2; exit 1; }
-  on 'cd ramp && sudo rm -rf ramp-run ramp-logs ramp.jsonl && touch guard'
+  on 'cd ramp && sudo rm -rf ramp-run ramp-logs ramp.jsonl machine.csv && touch guard'
   # as root for the cut (ss -K); 4 h is the last resort, over the guard's 90 s of silence
   on "cd ramp && sudo systemd-run -q --unit ramp --collect -p LimitNOFILE=1048576 -p TasksMax=infinity -p RuntimeMaxSec=4h \
     -p WorkingDirectory=\$PWD \$PWD/venv/bin/python ramp.py run ids --bridge $BRIDGE --guard \$PWD/guard $*"
@@ -44,7 +44,7 @@ run)
     [ $r -eq 255 ] || break
     echo "the connection to $GEN dropped: following again" >&2; sleep 5
   done
-  on 'cat ramp/ramp.jsonl' > "$R/ramp.jsonl" || true
+  for f in ramp.jsonl machine.csv; do on "cat ramp/$f" > "$R/$f" || true; done
   echo "results: $R"
   ;;
 stop) on 'sudo systemctl stop ramp' ;;
