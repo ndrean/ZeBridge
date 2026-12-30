@@ -177,11 +177,23 @@ class Stack:
             time.sleep(0.2)
         raise RuntimeError(f"{label}: no '{text}'\n" + open(self.log(label), errors="replace").read()[-1500:])
 
+    def far_pg_port(self):
+        """The port the bridge dials: PostgreSQL's own or, with ZB_TEST_PG_DELAY_MS, a relay that makes
+        each round trip that long. The scenario's own statements stay direct."""
+        rtt = float(os.environ.get("ZB_TEST_PG_DELAY_MS") or 0)
+        if not rtt: return self.pg_port
+        far = port()
+        self.spawn("pglink", [sys.executable, str(zb.ROOT / "scripts" / "scenarios" / "netem.py"), "--listen", str(far),
+                              "--to", f"127.0.0.1:{self.pg_port}", "--delay-ms", str(rtt / 2)], dict(os.environ))
+        self.wait_log("pglink", "listening", 10)
+        return far
+
     def start(self, tenants):
         self.sql(f'CREATE DATABASE "{self.name}"', "postgres")
         r, w = self.name + "_r", self.name + "_w"
-        self.env = dict(os.environ, DATABASE_READER_URL=f"postgres://{r}:x@127.0.0.1:{self.pg_port}/{self.name}",
-                        DATABASE_WRITER_URL=f"postgres://{w}:x@127.0.0.1:{self.pg_port}/{self.name}", TARGET_DB=self.name,
+        far = self.far_pg_port()
+        self.env = dict(os.environ, DATABASE_READER_URL=f"postgres://{r}:x@127.0.0.1:{far}/{self.name}",
+                        DATABASE_WRITER_URL=f"postgres://{w}:x@127.0.0.1:{far}/{self.name}", TARGET_DB=self.name,
                         BRIDGE_CDC_PUBLICATION="rr_pub")
         self.sql(subprocess.run([str(BRIDGE), "--init-sql"], env=self.env, capture_output=True, text=True, check=True).stdout)
         self.sql("".join(f"INSERT INTO zebridge_user_tenants VALUES ('{p}', '{t}');" for p, t in tenants.items()))

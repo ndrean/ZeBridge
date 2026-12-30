@@ -161,16 +161,20 @@ def run(stack):
     check([l.split("'")[1] for l in banned() if PURGE in l] == ["fleet-50"], "and only the principal whose purge was asked for is told to purge")
     stack.sql(f"SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE datname = '{stack.name}' AND query LIKE '%revoked_at IS NOT NULL)::text' AND pid <> pg_backend_pid()")
     stack.sql("DELETE FROM zebridge_user_tenants WHERE principal IN ('dev2', 'fleet-1')")
+    # Whose ban the bridge kept. dev2 may be there already: far from PostgreSQL, C revokes its key before
+    # the bridge has asked about its first mapping.
+    kept = lambda: [l.split("'")[1] for l in logged().splitlines() if "mapped again, but it has a revoked key" in l]
+    before = len(kept())
     # The database refuses to map a revoked name again: the bridge's own check is for a row that got past it.
     stack.sql("ALTER TABLE zebridge_user_tenants DISABLE TRIGGER zebridge_refuse_revoked_mapping_t;"
               "INSERT INTO zebridge_user_tenants (principal, tenant_id) VALUES ('after-kill', 'acme'), ('dev2', 'acme'), ('fleet-1', 'acme');"
               "ALTER TABLE zebridge_user_tenants ENABLE TRIGGER zebridge_refuse_revoked_mapping_t")
     check(mapped("after-kill", 1)[0], "its connection killed: the next mapping is published")
     t = time.monotonic()
-    while "'dev2' mapped again, but it has a revoked key" not in logged() and time.monotonic() - t < 20: time.sleep(.2)
-    check("'dev2' mapped again, but it has a revoked key" in logged(), "and a principal with a revoked key keeps its ban")
+    while len(kept()) == before and time.monotonic() - t < 20: time.sleep(.2)
+    check(kept()[before:] == ["dev2"], "and a principal with a revoked key keeps its ban")
     while "'fleet-1' mapped again — the ban" not in logged() and time.monotonic() - t < 20: time.sleep(.2)
-    check("'fleet-1' mapped again — the ban" in logged() and logged().count("but it has a revoked key") == 1, "nobody else does: fleet-1, unmapped and mapped again, has its ban lifted")
+    check("'fleet-1' mapped again — the ban" in logged() and set(kept()) == {"dev2"}, "nobody else does: fleet-1, unmapped and mapped again, has its ban lifted")
 
     note(f"A, the end: {IDLE_SECONDS} s unused")
     time.sleep(IDLE_SECONDS * 1.25 + 5)
