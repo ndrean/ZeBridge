@@ -8,6 +8,7 @@
 //   ZB_TEST_FENCE_SLEEP_MS=<ms>                     hold before the fence's VERIFY
 //   ZB_TEST_SHARED_UNREADABLE=1                     the shared route's lookup fails
 //   ZB_TEST_FENCE_HOLD_FILE=<path>                  while the file exists, hold before the fence reads the position (the tails keep applying)
+//   ZB_TEST_IDLE_PAUSE_FILE=<path>                 while the file exists, an idle tail waits between its two questions
 //
 //   node --experimental-strip-types fence_client.mts <natsUrl> <creds> <db> <principal> <table[,table...]> [seedChunkRows]
 import { tenantFaultHook } from './tenant_faults.mts';
@@ -19,6 +20,7 @@ const [, , url, creds, db, principal, table, chunk] = process.argv;
 const abortAt = process.env.ZB_TEST_FENCE_ABORT;
 const holdMs = Number(process.env.ZB_TEST_FENCE_SLEEP_MS ?? 0);
 const holdFile = process.env.ZB_TEST_FENCE_HOLD_FILE;
+const idlePause = process.env.ZB_TEST_IDLE_PAUSE_FILE;
 const sharedUnreadable = !!process.env.ZB_TEST_SHARED_UNREADABLE;
 // leaf_fence.py: a client behind a seeding leaf (creds '-': the stack has no authentication).
 const seedDomain = process.env.ZB_SEED_DOMAIN;
@@ -47,6 +49,10 @@ const client = new ZeBridge({
     if (point === 'before_verify' && holdMs > 0) {
       say(`test: fence holding ${holdMs} ms before its verify`);
       await sleep(holdMs);
+    }
+    if (point === 'idle_check' && idlePause && existsSync(idlePause)) {
+      say('test: idle check paused');
+      while (existsSync(idlePause)) await sleep(25);
     }
     if (point === 'shared_lookup' && sharedUnreadable) throw new Error('test: the shared route is unreadable');
   },

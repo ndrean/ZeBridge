@@ -662,6 +662,9 @@ pub const SyncClient = struct {
         watch_ms: i64 = 0,
         /// When this consumer last handed a message over — or was opened.
         delivered_ms: i64 = 0,
+        /// The stream's end at the previous idle check: as far as this one may move the
+        /// position (core.caughtUpPosition). 0: none yet.
+        end_seen: u64 = 0,
     };
     /// An idle tail asks the server at most this often: is it caught up (the position
     /// moves to the stream's end), gone (reaped: reopen), or DEAF — messages pending on
@@ -4383,8 +4386,9 @@ pub const SyncClient = struct {
     /// test_types_v7 re-fetched 3M rows three times because test_types_v4 got a burst.
     /// Stream info unreadable → a hole: the conservative answer, as before.
     /// The drain's end: the position a caught-up consumer may move to (§10ja).
-    fn caughtUpTo(self: *SyncClient, stream: []const u8, consumer: []const u8, pos: u64) u64 {
-        return switch (self.tailHealth(stream, consumer, pos, 0)) {
+    /// `end`: the stream's end, read before the consumer was created.
+    fn caughtUpTo(self: *SyncClient, stream: []const u8, consumer: []const u8, pos: u64, end: u64) u64 {
+        return switch (self.tailHealth(stream, consumer, pos, 0, end)) {
             .fine => |to| to,
             else => pos,
         };
@@ -4501,6 +4505,8 @@ pub const SyncClient = struct {
     /// One pass of the drain. True when the stream pruned under it (the caller re-seeds).
     fn drainStreamOnce(self: *SyncClient, stream: []const u8) !bool {
         const last = try self.storedSeq(stream);
+        // Before the consumer: what it counts as pending when it is made covers this end.
+        const end: u64 = if (self.streamFacts(stream)) |f| f.last_seq else |_| 0;
         var sub = try self.openConsumer(stream, 30 * std.time.ns_per_s, null);
         defer sub.deinit(); // the server reaps the consumer itself — see openConsumer
 
@@ -4619,7 +4625,7 @@ pub const SyncClient = struct {
             }
         }
         const at = try self.storedSeq(stream);
-        const to = self.caughtUpTo(stream, sub.consumer_info.value.name, at);
+        const to = self.caughtUpTo(stream, sub.consumer_info.value.name, at, end);
         if (to > at) try self.advanceIdle(stream, to);
         log.info("{s}: drained to seq {d}", .{ stream, @max(to, at) });
         return false;
@@ -5104,18 +5110,25 @@ pub const SyncClient = struct {
         pruned: u64,
     };
 
-    fn tailHealth(self: *SyncClient, stream: []const u8, consumer: []const u8, pos: u64, idle_ms: i64) TailHealth {
-        const si = self.streamFacts(stream) catch |e| {
-            tr("{s}: idle check — stream info failed ({s})", .{ stream, @errorName(e) });
-            return .{ .fine = pos };
-        };
-        const last = si.last_seq;
+    /// `end`: how far the position may move, see core.caughtUpPosition.
+    fn tailHealth(self: *SyncClient, stream: []const u8, consumer: []const u8, pos: u64, idle_ms: i64, end: u64) TailHealth {
         var ci = self.t.js.getConsumerInfo(stream, consumer) catch |e| {
             tr("{s}: idle check — consumer {s} info failed ({s}): gone", .{ stream, consumer, @errorName(e) });
             return .gone;
         };
         defer ci.deinit();
         const c = ci.value;
+        // ZB_TEST_IDLE_PAUSE_FILE=<path> (idle_check.py): while it exists the check of a tenant's stream
+        // waits here, so that a message stored meanwhile is one this consumer's info knows nothing of.
+        if (comptime test_faults) if (std.c.getenv("ZB_TEST_IDLE_PAUSE_FILE")) |path| if (idle_ms > 0 and !std.mem.eql(u8, stream, self.cdc_public)) {
+            log.info("test: idle check of {s} paused", .{stream});
+            while (std.c.access(path, 0) == 0) std.Io.sleep(self.t.conn.io, .fromMilliseconds(25), .awake) catch {};
+        };
+        const si = self.streamFacts(stream) catch |e| {
+            tr("{s}: idle check — stream info failed ({s})", .{ stream, @errorName(e) });
+            return .{ .fine = pos };
+        };
+        const last = si.last_seq;
         tr("{s}: idle {d} s, position {d}; server: first {d} last {d}; consumer {s}: pending {d}, ack_pending {d}, delivered {d} (stream seq {d})", .{ stream, @divTrunc(idle_ms, 1000), pos, si.first_seq, last, consumer, c.num_pending, c.num_ack_pending, c.delivered.consumer_seq, c.delivered.stream_seq });
         if (c.num_pending > 0 and idle_ms >= tail_watch_ms) return .{ .deaf = c.num_pending };
         // §10jc: nothing in hand, yet deliveries unacknowledged — lost in transit, and the
@@ -5126,7 +5139,7 @@ pub const SyncClient = struct {
         // a filtered consumer created there has nothing pending and would look caught up.
         if (c.num_pending == 0 and c.num_ack_pending == 0 and si.first_seq > pos + 1)
             return .{ .pruned = si.first_seq };
-        return .{ .fine = core.caughtUpPosition(pos, si.first_seq, last, c.num_pending, c.num_ack_pending, c.delivered.consumer_seq, c.delivered.stream_seq) };
+        return .{ .fine = core.caughtUpPosition(pos, si.first_seq, @min(last, end), c.num_pending, c.num_ack_pending, c.delivered.consumer_seq, c.delivered.stream_seq) };
     }
 
     /// A request taken off a queue subscription and handed to the host: the id the host
@@ -5521,7 +5534,9 @@ pub const SyncClient = struct {
                 if (now - tl.watch_ms < tail_watch_ms) continue;
                 tl.watch_ms = now;
                 const pos = try self.storedSeq(stream);
-                switch (self.tailHealth(stream, tl.sub.consumer_info.value.name, pos, now - tl.delivered_ms)) {
+                const health = self.tailHealth(stream, tl.sub.consumer_info.value.name, pos, now - tl.delivered_ms, tl.end_seen);
+                if (self.streamFacts(stream)) |f| tl.end_seen = f.last_seq else |_| {} // the pass's own answer: no request
+                switch (health) {
                     .fine => |to| if (to > pos) try self.advanceIdle(stream, to),
                     .deaf => |pending| {
                         log.warn("{s}: tail deaf — {d} message(s) pending on the server for {s}, nothing delivered for {d} s (position {d}); reopening", .{ stream, pending, tl.sub.consumer_info.value.name, @divTrunc(now - tl.delivered_ms, 1000), pos });
