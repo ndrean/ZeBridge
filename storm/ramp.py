@@ -4,9 +4,9 @@ steps, held, cut off once all together, and compared with the writer at the end 
 Run it through ramp.sh, which watches the hub and stops this when the hub is in trouble (README "Ramp").
 
   ramp.py run IDS --bridge URL [--steps 500,1000,1500,2000] [--period 900] [--hold 7] [--guard FILE]
-      On the load machine. Client 0 writes as the soak's does (soak.py). Every period: the step's
-      clients are opened together, then the writes flow, then they pause and every replica must hold
-      the writer's rows. In the first hold period every NATS connection of this machine is cut
+      On the load machine. Clients 0 to --writers - 1 share --rate writes a second, each on rows of its
+      own. Every period: the step's clients are opened together, then the writes flow, then they pause:
+      client 0 must hold what every writer wrote, and every replica what client 0 holds. In the first hold period every NATS connection of this machine is cut
       (`ss -K` on the NATS port only) and each client is timed back. One JSON line per period in --out,
       and this machine's CPU, disk waits and memory every 10 s in machine.csv beside it.
       A failed check, clients that cannot open, or a --guard file not touched for --guard-age seconds
@@ -17,7 +17,8 @@ Run it through ramp.sh, which watches the hub and stops this when the hub is in 
       machine's guard file while they are good. A limit passed stops the run at once; a guard that
       dies, or a Mac that sleeps, stops it too, by silence.
 """
-import argparse, bisect, json, math, os, pathlib, queue, resource, shutil, signal, sqlite3, subprocess, sys, threading, time
+import argparse, bisect, json, math, os, pathlib, queue, random, resource, shutil, signal, sqlite3, subprocess, sys, threading, time
+from collections import Counter
 from datetime import datetime, timezone
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -38,7 +39,9 @@ def delays(sent, steady, seen):
     """Seconds from each write of `steady` to its arrival, None for one that never came. `sent`: every write of
     the period; `seen`: (time, changes received) of one client, all of them in by now. Paired from the last one
     back: a client that joined in the middle missed the first. The first change seen after a write is not its
-    own once writes follow each other faster than they arrive (10 a second read 0.03 s for 0.14)."""
+    own once writes follow each other faster than they arrive (10 a second read 0.03 s for 0.14). Writes of
+    several clients may arrive in another order than they were made: the mean stays exact, the extremes read
+    a little closer to it."""
     came, wanted = [t for t, n in seen for _ in range(n)], set(steady)
     out = []
     for back, w in enumerate(reversed(sent), 1):
@@ -48,7 +51,7 @@ def delays(sent, steady, seen):
 
 
 def worker(args):
-    from soak import TABLE, Soak   # these need the zebridge package; the guard does not
+    from soak import TABLE, Soak, now   # these need the zebridge package; the guard does not
     from zebridge import ZeBridge
 
     class Slice(Soak):
@@ -56,16 +59,20 @@ def worker(args):
             super().__init__(argparse.Namespace(ids=args.ids, clients=args.count, dbs=args.dbs, tenant=args.tenant,
                                                 bridge=args.bridge, rate=args.rate))
             self.idents = sorted(pathlib.Path(args.ids).glob("*.identity"))[args.offset:args.offset + args.count]
-            self.seen, self.sent = [[] for _ in range(args.count)], []
+            self.seen = [[] for _ in range(args.count)]
+            self.sent, self.settled = {}, {}   # msgId → when: the write made, its verdict received
+            self.mine, self.gone = [{} for _ in range(max(0, min(args.writers - args.offset, args.count)))], []
+            self.writing = threading.Lock()
 
         def open(self, i):
-            writer = args.offset + i == 0
+            writer = i < len(self.mine)
 
             def on_change(r):
                 if r.get("applied"):
                     self.seen[i].append((time.time(), r["applied"]))
                 for o in (r.get("outcomes") or []) if writer else []:
                     self.outcomes[o.get("outcome")] += 1
+                    self.settled[o.get("msgId")] = time.time()
 
             def on_error(_e):
                 self.errors["client"] += 1   # its words are in the worker's log
@@ -73,15 +80,50 @@ def worker(args):
             t = time.monotonic()
             c = ZeBridge(bridge_url=args.bridge, tables=[TABLE], identity_path=str(self.idents[i]),
                          db_path=str(self.dbs / f"{args.offset + i:05d}.db"), on_change=on_change, on_error=on_error)
-            if writer:
-                mutate = c.mutate
-
-                def timed(*a, **k):
-                    self.sent.append(time.time())   # before the call: a slow mutate() must not shorten the latency
-                    return mutate(*a, **k)
-                c.mutate = timed
             self.clients[i] = c
             return time.monotonic() - t
+
+        def write(self, i, k):
+            """One write of client i, on its own rows: two writers on one row would leave the last one to decide."""
+            rows, roll, stamp = self.mine[i], random.random(), now()
+            key = random.choice(list(rows)) if rows else None
+            t = time.time()   # before the call: a slow mutate() must not shorten the latency
+            if roll < 0.2 or len(rows) < max(2, 100 // args.writers):
+                key, note = f"r-{self.run_id}-{args.offset + i:05d}-{k:07d}", f"i{k}"
+                r = self.clients[i].mutate(TABLE, "INSERT", {"id": key}, {"id": key, "tenant_id": args.tenant, "note": note, "updated_at": stamp})
+            elif roll < 0.4:
+                note = None
+                r = self.clients[i].mutate(TABLE, "UPDATE", {"id": key}, {"deleted_at": stamp, "updated_at": stamp})
+            else:
+                note = f"u{k}"
+                r = self.clients[i].mutate(TABLE, "UPDATE", {"id": key}, {"note": note, "updated_at": stamp})
+            self.sent[r["msgId"]] = t
+            if note is None:
+                del rows[key]
+                self.gone.append(key)
+            else:
+                rows[key] = note
+
+        def writer(self):
+            """This process's writers in turn, at their share of --rate. A schedule, not a pause after each write:
+            a pause made 15 a second of 20."""
+            every, k, due = args.writers / (args.rate * len(self.mine)), 0, time.monotonic()
+            while True:
+                if self.paused.is_set():
+                    time.sleep(0.2)
+                    due = time.monotonic()
+                    continue
+                k += 1
+                i = k % len(self.mine)
+                with self.writing:
+                    if self.clients[i] and not self.paused.is_set():
+                        try:
+                            self.write(i, k)
+                        except Exception as e:
+                            self.errors["write"] += 1
+                            print(f"✗ {now()} client {args.offset + i}, write {k}: {e}", file=sys.stderr, flush=True)
+                due = max(due + every, time.monotonic() - 1)   # late: catch up on a second at most
+                time.sleep(max(0, due - time.monotonic()))
 
         def do(self, m):
             up = [i for i, c in enumerate(self.clients) if c]
@@ -99,7 +141,7 @@ def worker(args):
                 for t in new:
                     t.join()
                 return {"took": took, "failed": failed}
-            if m["do"] == "write":   # the writer's process only
+            if m["do"] == "write":   # the processes that hold writers
                 self.paused.clear()
                 if not getattr(self, "started", False):
                     self.started = True
@@ -107,19 +149,32 @@ def worker(args):
                 return {}
             if m["do"] == "pause":
                 self.paused.set()
-                time.sleep(1)   # the write in hand is queued
-                sent, self.sent = self.sent, []
-                return {"sent": sent}
-            if m["do"] == "live":   # the writer's rows, once its own verdicts are in
-                md5, rows = self.live(0)
-                return {"md5": md5, "rows": len(rows), "outcomes": dict(self.outcomes), "errors": dict(self.errors)}
+                with self.writing:   # the write in hand is queued
+                    return {"sent": list(self.sent.values())}
+            if m["do"] == "verdicts":   # what this process's writers wrote, once every verdict is in
+                end = time.monotonic() + m["settle"]
+                while (open_ := [w for w in self.sent if w not in self.settled]) and time.monotonic() < end:
+                    time.sleep(.2)
+                took = [round(self.settled[w] - t, 3) for w, t in self.sent.items() if w in self.settled]
+                got = {"took": took, "open": len(open_), "rows": {k: v for r in self.mine for k, v in r.items()}, "gone": self.gone,
+                       "outcomes": dict(self.outcomes), "write_errors": self.errors["write"]}
+                self.sent, self.settled, self.gone = {}, {}, []
+                return got
+            if m["do"] == "live":   # client 0's rows, once they are what the writers wrote
+                end = time.monotonic() + m["settle"]
+                while True:
+                    md5, rows = self.live(0)
+                    wrong = [k for k, v in m["rows"].items() if rows.get(k) != v] + [k for k in m["gone"] if k in rows]
+                    if not wrong or time.monotonic() > end:
+                        return {"md5": md5, "rows": len(rows), "wrong": len(wrong), "sample": sorted(wrong)[:10]}
+                    time.sleep(.5)
             if m["do"] == "rows":
                 return {"rows": self.live(m["client"] - args.offset)[1]}
             if m["do"] == "latency":
                 hist, lost = {}, 0
                 for i in up:
-                    if args.offset + i == 0:
-                        continue
+                    if args.offset + i < args.writers:
+                        continue   # a writer's own changes are not on the way to it
                     for d in delays(m["sent"], m["steady"], self.seen[i]):
                         if d is None:
                             lost += 1
@@ -252,7 +307,7 @@ class Ramp:
     def spawn(self, offset):
         a = self.args
         p = subprocess.Popen([sys.executable, __file__, "worker", a.ids, "--offset", str(offset), "--count", str(min(PER_PROCESS, self.steps[-1] - offset)),
-                              "--bridge", a.bridge, "--tenant", a.tenant, "--rate", str(a.rate), "--dbs", a.dbs],
+                              "--bridge", a.bridge, "--tenant", a.tenant, "--rate", str(a.rate), "--writers", str(a.writers), "--dbs", a.dbs],
                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=open(self.logs / f"w{offset:05d}.log", "w"), text=True)
         k = len(self.workers)
         self.workers.append((offset, p))
@@ -308,14 +363,16 @@ class Ramp:
         if len(failed) > target * 0.02:
             raise Abort(f"{len(failed)} clients could not open, e.g. {failed[0]}")
         joined = time.time()
-        self.ask([0], {"do": "write"})
+        writing = [k for k in every if self.workers[k][0] < a.writers]
+        self.ask(writing, {"do": "write"})
         at = None
         if cut:
             self.wait(a.cut_after)
             at = self.cut()
             say("cut: every NATS connection of this machine")
         self.wait(max(0, a.period - (time.monotonic() - start)))
-        sent = self.ask([0], {"do": "pause"})[0]["sent"]
+        sent = sorted(t for x in self.ask(writing, {"do": "pause"}) for t in x["sent"])
+        line["writes_s"] = round(len(sent) / (time.time() - joined), 1)
         self.wait(5)   # the last writes arrive, their verdicts too
         if at:
             after = [w for w in sent if w > at + 1]
@@ -342,11 +399,20 @@ class Ramp:
                     return round((b + 1) * BUCKET, 2)
         line["writes"] = len(sent)
         line["latency_s"] = {"median": pct(.5), "p95": pct(.95), "p99": pct(.99), "arrivals": total, "not_arrived": lost}
-        live = self.ask([0], {"do": "live"})[0]
+        wrote = self.ask(writing, {"do": "verdicts", "settle": a.settle})
+        outcomes, took = Counter(), sorted(t for x in wrote for t in x["took"])
+        for x in wrote:
+            outcomes.update(x["outcomes"])
+        line["outcomes"], line["no_verdict"], line["write_errors"] = dict(outcomes), sum(x["open"] for x in wrote), sum(x["write_errors"] for x in wrote)
+        if took:
+            line["verdict_s"] = {n: round(took[min(len(took) - 1, int(len(took) * p))], 2) for n, p in (("median", .5), ("p95", .95), ("p99", .99), ("slowest", 1))}
+        live = self.ask([0], {"do": "live", "settle": a.settle, "rows": {k: v for x in wrote for k, v in x["rows"].items()},
+                              "gone": [k for x in wrote for k in x["gone"]]})[0]
+        line["wrong"], line["wrong_sample"] = live["wrong"], live["sample"]
         t = time.monotonic()
         checks = self.ask(every, {"do": "check", "md5": live["md5"], "settle": a.settle})
         behind = [i for c in checks for i in c["behind"]]
-        line.update(rows=live["rows"], md5=live["md5"], outcomes=live["outcomes"], settle_s=round(time.monotonic() - t, 1),
+        line.update(rows=live["rows"], md5=live["md5"], settle_s=round(time.monotonic() - t, 1),
                     disagree=behind[:20], disagree_count=len(behind), client_errors=sum(c["errors"] for c in checks))
         if behind:   # how the first one differs
             want, got = self.ask([0], {"do": "rows", "client": 0})[0]["rows"], self.ask([behind[0] // PER_PROCESS], {"do": "rows", "client": behind[0]})[0]["rows"]
@@ -354,8 +420,10 @@ class Ramp:
                               "differ": {k: [want[k], got[k]] for k in sorted(set(want) & set(got)) if want[k] != got[k]}}
         with open(a.out, "a") as f:
             f.write(json.dumps(line) + "\n")
-        say(f"{'✗' if behind else '✓'} period {n}: {target - len(failed) - len(behind)}/{target - len(failed)} replicas equal in {line['settle_s']} s, "
-            f"{len(sent)} writes, verdicts {live['outcomes']}, latency median {pct(.5)} s, p95 {pct(.95)} s")
+        say(f"{'✗' if behind or live['wrong'] or line['no_verdict'] else '✓'} period {n}: {target - len(failed) - len(behind)}/{target - len(failed)} replicas equal in {line['settle_s']} s, "
+            f"{len(sent)} writes ({line['writes_s']}/s), verdicts {line['outcomes']} in {line.get('verdict_s')}, latency median {pct(.5)} s, p95 {pct(.95)} s")
+        if live["wrong"] or line["no_verdict"]:
+            raise Abort(f"{line['no_verdict']} write(s) without a verdict; {live['wrong']} row(s) not as their writer left them, e.g. {live['sample'][:3]}")
         if behind:
             raise Abort(f"{len(behind)} replica(s) differ from the writer, e.g. client {behind[0]}: their files are kept in {a.dbs}")
 
@@ -363,6 +431,8 @@ class Ramp:
         have = len(list(pathlib.Path(self.args.ids).glob("*.identity")))
         if have < self.steps[-1] or self.steps != sorted(self.steps) or self.steps[0] < 2:
             sys.exit(f"--steps {self.args.steps}: rising numbers from 2, at most the {have} identities in {self.args.ids}")
+        if not 1 <= self.args.writers < self.steps[0] or self.args.rate <= 0:
+            sys.exit(f"--writers {self.args.writers}, --rate {self.args.rate}: from 1 writer to one fewer than the first step ({self.steps[0]}: the others time the arrivals), a rate over 0")
         for s in (signal.SIGTERM, signal.SIGINT):
             signal.signal(s, lambda *_: setattr(self, "stopped", "stopped by a signal"))
         if self.args.trim:
@@ -457,7 +527,8 @@ def main():
     r, w, g = sub.add_parser("run"), sub.add_parser("worker"), sub.add_parser("guard")
     for p in (r, w):
         p.add_argument("ids"); p.add_argument("--bridge", required=True); p.add_argument("--tenant", default="ramp")
-        p.add_argument("--rate", type=float, default=1.0, help="writes a second (client 0)")
+        p.add_argument("--rate", type=float, default=1.0, help="writes a second, all writers together")
+        p.add_argument("--writers", type=int, default=1, help="clients that write, from client 0 on")
         p.add_argument("--dbs", default=str(HERE / "ramp-run"))
     r.add_argument("--steps", default="500,1000,1500,2000")
     r.add_argument("--period", type=float, default=900, help="seconds of a step, and of a hold period")

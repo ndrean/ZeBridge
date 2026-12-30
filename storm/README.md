@@ -66,7 +66,7 @@ At the end: `systemctl stop zb-soak` on the load machine (it also stops it at an
 
 ## Ramp
 
-[ramp.py](ramp.py) puts pressure on the hub in use, in steps and under watch: 500, 1,000, 1,500, then 2,000 clients in tenant `ramp`, 15 minutes each, then seven more periods at 2,000 (2 h 45 in all). Client 0 writes one row a second. Every 15 minutes the writes pause and every replica must hold exactly the writer's rows. Two minutes into the first period at 2,000, all the connections are cut at once, and each client is timed back.
+[ramp.py](ramp.py) puts pressure on the hub in use, in steps and under watch: 500, 1,000, 1,500, then 2,000 clients in tenant `ramp`, 15 minutes each, then seven more periods at 2,000 (2 h 45 in all). Client 0 writes one row a second. Every 15 minutes the writes pause: client 0 must hold what was written, and every replica exactly what client 0 holds. Two minutes into the first period at 2,000, all the connections are cut at once, and each client is timed back.
 
 The clients run on a rented machine, never on the hub. One client takes about 9 MB there, so 2,000 need a machine with 30 GB of memory and 4,000 one with 60 GB. The script empties the replicas' write-ahead logs every 30 seconds: left to itself, libzb lets each one grow to 160 MB, and thousands of them fill the disk. [ramp.sh](ramp.sh) runs from the Mac and only reads the hub's numbers. It stops the clients when the hub has less than 4 GB of memory left, when NATS reports a slow consumer, when one stream has more than 15,000 consumers, or when NATS or the bridge restarts. A connection that drops is opened again. If the Mac sleeps or loses its network for longer than 90 seconds (`--guard-age`), the clients stop by themselves. They also stop when the rented machine has less than 2 GB of disk left.
 
@@ -88,6 +88,8 @@ storm/ramp.sh run --steps 20,60 --period 60 --hold 2 --cut-after 10
 storm/ramp.sh run
 ```
 
+`--rate 200 --writers 500` makes the first 500 clients write, 200 rows a second between them, each on rows of its own: this is what loads the bridge and PostgreSQL. `verdict_s` in the results is the time from a write to its verdict; a write that never gets one, or a row that is not as its writer left it, ends the run. There must be fewer writers than clients in the first step: the arrivals are timed at the clients that do not write.
+
 `storm/ramp.sh stop` ends it at any moment. The results are in `storm/results/ramp-<date>/`: `ramp.jsonl` (one line per period), `ramp.log`, `hub.csv` (the hub's memory, load, connections and consumers, every 10 s), and `machine.csv`: the load machine's own figures over the same 10 s, to tell which side gave way. In it, `cpu_wait_pct` and `disk_wait_pct` are the share of the time in which some process waited for a CPU or for the disk, and `cpu_pct` is out of all the cores. The load average alone does not tell the two apart: the first ramp reached 104 on 16 cores while it used about 3 of them.
 
 At the end, delete the rented machine: the identities are on it. Then, in the database, close the 2,000 accesses (`/renew` refuses them at once, and the JWTs they hold end within the day) and delete the rows:
@@ -97,4 +99,4 @@ DELETE FROM zebridge_user_tenants WHERE tenant_id = 'ramp' AND principal LIKE 'r
 DELETE FROM storm_items WHERE tenant_id = 'ramp';
 ```
 
-`scripts/scenarios/ramp_smoke.py` runs it on a private stack with 110 clients in about two minutes, and proves that a damaged replica, a silent guard and a hub past its limits each end the run.
+`scripts/scenarios/ramp_smoke.py` runs it on a private stack with 110 clients in about four minutes, 55 of them writing in one part, and proves that a damaged replica, a write PostgreSQL lost, a silent guard and a hub past its limits each end the run.
