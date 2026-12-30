@@ -1,3 +1,9 @@
+## 0.3.11
+
+- A change that arrives at the very moment an idle device checks its position is applied. Before, it could be skipped until the next snapshot (seen once, on 1 device of 3,000).
+- When NATS has no room for one more reader of a snapshot, libzb waits before it asks again, a little longer each time.
+- SQLite 3.55.0.
+
 ## 0.3.10
 
 - On an iPhone or a Mac, a server that closes the connection while libzb is connecting is one failed attempt, and libzb tries again. Before, that case was undefined behaviour.
