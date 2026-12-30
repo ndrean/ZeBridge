@@ -1024,134 +1024,139 @@ pub const Server = struct {
     /// built responses in a 4096-byte buffer and cut mid-line above that, with /metrics
     /// already past 2 KB. The body streams now.)
     fn handleMetrics(self: *Server, req: *std.http.Server.Request) !void {
-        // Read once: two getrusage calls would report two different instants.
-        const cpu_ns = utils.cpuTimeNanos();
         if (self.metrics) |m| {
-            const snap = try m.snapshot(self.allocator);
-            defer self.allocator.free(snap.last_ack_lsn_str);
-
-            // Heap, not stack: the fleet and slot sections below are one line per client
-            // per stream and per slot, and a stack page could not hold a fleet.
-            const buf = try self.allocator.alloc(u8, 1 << 20);
-            defer self.allocator.free(buf);
-            const body = try std.fmt.bufPrint(buf,
-                \\# HELP bridge_uptime_seconds Time since bridge started
-                \\# TYPE bridge_uptime_seconds gauge
-                \\bridge_uptime_seconds {d}
-                \\
-                \\# HELP bridge_wal_messages_received_total Total WAL messages received from PostgreSQL
-                \\# TYPE bridge_wal_messages_received_total counter
-                \\bridge_wal_messages_received_total {d}
-                \\
-                \\# HELP bridge_cdc_events_published_total Total CDC events published to NATS
-                \\# TYPE bridge_cdc_events_published_total counter
-                \\bridge_cdc_events_published_total {d}
-                \\
-                \\# HELP bridge_schema_events_published_total SCHEMA/KV events published to NATS (DDL schemas, suspensions, drop tombstones) - kept out of the CDC counter so that one stays equal to row events
-                \\# TYPE bridge_schema_events_published_total counter
-                \\bridge_schema_events_published_total {d}
-                \\
-                \\# HELP bridge_gc_total_reaped_total Total soft-deleted rows reaped by the sweeper
-                \\# TYPE bridge_gc_total_reaped_total counter
-                \\bridge_gc_total_reaped_total {d}
-                \\
-                \\# HELP bridge_gc_last_sweep_timestamp_seconds Unix timestamp of the last sweep
-                \\# TYPE bridge_gc_last_sweep_timestamp_seconds gauge
-                \\bridge_gc_last_sweep_timestamp_seconds {d}
-                \\
-                \\# HELP bridge_last_ack_lsn Last acknowledged LSN position
-                \\# TYPE bridge_last_ack_lsn gauge
-                \\bridge_last_ack_lsn {d}
-                \\
-                \\# HELP bridge_connected Connection status (1=connected, 0=disconnected)
-                \\# TYPE bridge_connected gauge
-                \\bridge_connected {d}
-                \\
-                \\# HELP bridge_pg_reconnects_total Total number of PostgreSQL reconnections
-                \\# TYPE bridge_pg_reconnects_total counter
-                \\bridge_pg_reconnects_total {d}
-                \\
-                \\# HELP bridge_nats_reconnects_total Total number of NATS reconnections
-                \\# TYPE bridge_nats_reconnects_total counter
-                \\bridge_nats_reconnects_total {d}
-                \\
-                \\# HELP bridge_slot_active Replication slot active status (1=active, 0=inactive)
-                \\# TYPE bridge_slot_active gauge
-                \\bridge_slot_active {d}
-                \\
-                \\# HELP bridge_wal_lag_bytes Bytes of WAL PostgreSQL retains for the slot (from restart_lsn, moves at checkpoints)
-                \\# TYPE bridge_wal_lag_bytes gauge
-                \\bridge_wal_lag_bytes {d}
-                \\
-                \\# HELP bridge_wal_confirmed_lag_bytes Bytes of WAL the bridge has not yet confirmed (from confirmed_flush_lsn) - the real backlog
-                \\# TYPE bridge_wal_confirmed_lag_bytes gauge
-                \\bridge_wal_confirmed_lag_bytes {d}
-                \\
-                \\# HELP bridge_queue_usage_percent Event queue usage percentage (0-100)
-                \\# TYPE bridge_queue_usage_percent gauge
-                \\bridge_queue_usage_percent {d}
-                \\
-                \\# HELP bridge_nats_publish_ack_seconds_total Summed wall time between issuing a JetStream publish and its PubAck (divide by bridge_nats_publishes_total for the mean)
-                \\# TYPE bridge_nats_publish_ack_seconds_total counter
-                \\bridge_nats_publish_ack_seconds_total {d}.{d:0>6}
-                \\
-                \\# HELP bridge_nats_publishes_total JetStream publishes timed by the flush thread
-                \\# TYPE bridge_nats_publishes_total counter
-                \\bridge_nats_publishes_total {d}
-                \\
-                \\# HELP bridge_cpu_seconds_total CPU time consumed by the bridge process (user + system)
-                \\# TYPE bridge_cpu_seconds_total counter
-                \\bridge_cpu_seconds_total {d}.{d:0>3}
-                \\
-                \\# HELP bridge_max_rss_bytes Peak resident set size of the bridge process
-                \\# TYPE bridge_max_rss_bytes gauge
-                \\bridge_max_rss_bytes {d}
-                \\
-                \\# HELP process_resident_memory_bytes Resident set size of the bridge process now (falls as well as rises, unlike the peak)
-                \\# TYPE process_resident_memory_bytes gauge
-                \\process_resident_memory_bytes {d}
-                \\
-            , .{
-                snap.uptime_seconds,
-                snap.wal_messages_received,
-                snap.cdc_events_published,
-                snap.schema_events_published,
-                snap.gc_total_reaped,
-                snap.gc_last_sweep_time,
-                snap.last_ack_lsn,
-                if (snap.is_connected) @as(u8, 1) else @as(u8, 0),
-                snap.reconnect_count,
-                snap.nats_reconnect_count,
-                if (snap.slot_active) @as(u8, 1) else @as(u8, 0),
-                snap.wal_lag_bytes,
-                snap.wal_confirmed_lag_bytes,
-                snap.queue_usage_percent,
-                snap.nats_publish_ack_ns / std.time.ns_per_s,
-                (snap.nats_publish_ack_ns % std.time.ns_per_s) / std.time.ns_per_us,
-                snap.nats_publishes,
-                cpu_ns / std.time.ns_per_s,
-                (cpu_ns % std.time.ns_per_s) / std.time.ns_per_ms,
-                utils.maxRssBytes(),
-                utils.residentBytes(),
-            });
-
-            // Appended rather than folded into the format string: the registry owns its
-            // own exposition text so the metric names stay next to the thing counting.
-            var w = std.Io.Writer.fixed(buf[body.len..]);
-            if (self.refused) |r| try r.writePrometheus(&w);
-            if (self.drops) |d| try d.writePrometheus(&w);
-            if (self.rls) |r| try r.writePrometheus(&w);
-            if (self.slots) |s| try s.writePrometheus(&w);
-            if (self.fleet) |f| try f.writePrometheus(&w);
-            if (self.limiter) |l| try writeIngressPrometheus(&w, l);
-            if (self.health) |h| try h.writePrometheus(&w);
-            try verdict_stats.writePrometheus(&w);
-            try @import("ingress_stats.zig").writePrometheus(&w);
-
-            try respond(req, .ok, "text/plain", buf[0 .. body.len + w.buffered().len]);
+            // Grows as it is written: the fleet section is a line per client and one per stream
+            // it follows. A fixed 1 MiB was full at 4,000 clients (2026-12-30): no answer, no
+            // log line, and every bridge figure gone from the dashboards.
+            var aw: std.Io.Writer.Allocating = .init(self.allocator);
+            defer aw.deinit();
+            self.writeMetrics(m, &aw.writer) catch |err| {
+                log.warn("/metrics could not be written: {s}", .{@errorName(err)});
+                return respond(req, .internal_server_error, "text/plain", "metrics unavailable\n");
+            };
+            try respond(req, .ok, "text/plain", aw.written());
         } else {
             try respond(req, .ok, "text/plain", "# No metrics available\n");
         }
+    }
+
+    fn writeMetrics(self: *Server, m: *metrics_mod.Metrics, w: *std.Io.Writer) !void {
+        // Read once: two getrusage calls would report two different instants.
+        const cpu_ns = utils.cpuTimeNanos();
+        const snap = try m.snapshot(self.allocator);
+        defer self.allocator.free(snap.last_ack_lsn_str);
+        try w.print(
+            \\# HELP bridge_uptime_seconds Time since bridge started
+            \\# TYPE bridge_uptime_seconds gauge
+            \\bridge_uptime_seconds {d}
+            \\
+            \\# HELP bridge_wal_messages_received_total Total WAL messages received from PostgreSQL
+            \\# TYPE bridge_wal_messages_received_total counter
+            \\bridge_wal_messages_received_total {d}
+            \\
+            \\# HELP bridge_cdc_events_published_total Total CDC events published to NATS
+            \\# TYPE bridge_cdc_events_published_total counter
+            \\bridge_cdc_events_published_total {d}
+            \\
+            \\# HELP bridge_schema_events_published_total SCHEMA/KV events published to NATS (DDL schemas, suspensions, drop tombstones) - kept out of the CDC counter so that one stays equal to row events
+            \\# TYPE bridge_schema_events_published_total counter
+            \\bridge_schema_events_published_total {d}
+            \\
+            \\# HELP bridge_gc_total_reaped_total Total soft-deleted rows reaped by the sweeper
+            \\# TYPE bridge_gc_total_reaped_total counter
+            \\bridge_gc_total_reaped_total {d}
+            \\
+            \\# HELP bridge_gc_last_sweep_timestamp_seconds Unix timestamp of the last sweep
+            \\# TYPE bridge_gc_last_sweep_timestamp_seconds gauge
+            \\bridge_gc_last_sweep_timestamp_seconds {d}
+            \\
+            \\# HELP bridge_last_ack_lsn Last acknowledged LSN position
+            \\# TYPE bridge_last_ack_lsn gauge
+            \\bridge_last_ack_lsn {d}
+            \\
+            \\# HELP bridge_connected Connection status (1=connected, 0=disconnected)
+            \\# TYPE bridge_connected gauge
+            \\bridge_connected {d}
+            \\
+            \\# HELP bridge_pg_reconnects_total Total number of PostgreSQL reconnections
+            \\# TYPE bridge_pg_reconnects_total counter
+            \\bridge_pg_reconnects_total {d}
+            \\
+            \\# HELP bridge_nats_reconnects_total Total number of NATS reconnections
+            \\# TYPE bridge_nats_reconnects_total counter
+            \\bridge_nats_reconnects_total {d}
+            \\
+            \\# HELP bridge_slot_active Replication slot active status (1=active, 0=inactive)
+            \\# TYPE bridge_slot_active gauge
+            \\bridge_slot_active {d}
+            \\
+            \\# HELP bridge_wal_lag_bytes Bytes of WAL PostgreSQL retains for the slot (from restart_lsn, moves at checkpoints)
+            \\# TYPE bridge_wal_lag_bytes gauge
+            \\bridge_wal_lag_bytes {d}
+            \\
+            \\# HELP bridge_wal_confirmed_lag_bytes Bytes of WAL the bridge has not yet confirmed (from confirmed_flush_lsn) - the real backlog
+            \\# TYPE bridge_wal_confirmed_lag_bytes gauge
+            \\bridge_wal_confirmed_lag_bytes {d}
+            \\
+            \\# HELP bridge_queue_usage_percent Event queue usage percentage (0-100)
+            \\# TYPE bridge_queue_usage_percent gauge
+            \\bridge_queue_usage_percent {d}
+            \\
+            \\# HELP bridge_nats_publish_ack_seconds_total Summed wall time between issuing a JetStream publish and its PubAck (divide by bridge_nats_publishes_total for the mean)
+            \\# TYPE bridge_nats_publish_ack_seconds_total counter
+            \\bridge_nats_publish_ack_seconds_total {d}.{d:0>6}
+            \\
+            \\# HELP bridge_nats_publishes_total JetStream publishes timed by the flush thread
+            \\# TYPE bridge_nats_publishes_total counter
+            \\bridge_nats_publishes_total {d}
+            \\
+            \\# HELP bridge_cpu_seconds_total CPU time consumed by the bridge process (user + system)
+            \\# TYPE bridge_cpu_seconds_total counter
+            \\bridge_cpu_seconds_total {d}.{d:0>3}
+            \\
+            \\# HELP bridge_max_rss_bytes Peak resident set size of the bridge process
+            \\# TYPE bridge_max_rss_bytes gauge
+            \\bridge_max_rss_bytes {d}
+            \\
+            \\# HELP process_resident_memory_bytes Resident set size of the bridge process now (falls as well as rises, unlike the peak)
+            \\# TYPE process_resident_memory_bytes gauge
+            \\process_resident_memory_bytes {d}
+            \\
+        , .{
+            snap.uptime_seconds,
+            snap.wal_messages_received,
+            snap.cdc_events_published,
+            snap.schema_events_published,
+            snap.gc_total_reaped,
+            snap.gc_last_sweep_time,
+            snap.last_ack_lsn,
+            if (snap.is_connected) @as(u8, 1) else @as(u8, 0),
+            snap.reconnect_count,
+            snap.nats_reconnect_count,
+            if (snap.slot_active) @as(u8, 1) else @as(u8, 0),
+            snap.wal_lag_bytes,
+            snap.wal_confirmed_lag_bytes,
+            snap.queue_usage_percent,
+            snap.nats_publish_ack_ns / std.time.ns_per_s,
+            (snap.nats_publish_ack_ns % std.time.ns_per_s) / std.time.ns_per_us,
+            snap.nats_publishes,
+            cpu_ns / std.time.ns_per_s,
+            (cpu_ns % std.time.ns_per_s) / std.time.ns_per_ms,
+            utils.maxRssBytes(),
+            utils.residentBytes(),
+        });
+
+        // Appended rather than folded into the format string: the registry owns its
+        // own exposition text so the metric names stay next to the thing counting.
+        if (self.refused) |r| try r.writePrometheus(w);
+        if (self.drops) |d| try d.writePrometheus(w);
+        if (self.rls) |r| try r.writePrometheus(w);
+        if (self.slots) |s| try s.writePrometheus(w);
+        if (self.fleet) |f| try f.writePrometheus(w);
+        if (self.limiter) |l| try writeIngressPrometheus(w, l);
+        if (self.health) |h| try h.writePrometheus(w);
+        try verdict_stats.writePrometheus(w);
+        try @import("ingress_stats.zig").writePrometheus(w);
     }
 
     // `POST /shutdown` was removed.
@@ -1429,4 +1434,43 @@ test "an accept that fails does not end the server" {
     try ls.start(8, 3);
     defer ls.finish();
     try std.testing.expect(try ls.healthy());
+}
+
+test "/metrics answers in full for 5,000 clients" {
+    // Regression: the page was written in a fixed 1 MiB, full at 4,000 clients, and the
+    // connection closed with no answer.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const clients = try arena.allocator().alloc(fleet_monitor.Client, 5000);
+    for (clients, 0..) |*cl, i| cl.* = .{
+        .tenant = "ramp",
+        .principal = try std.fmt.allocPrint(arena.allocator(), "ramp-{d:0>4}", .{i}),
+        .age_seconds = 5,
+        .streams = &.{
+            .{ .stream = "CDC_ramp", .applied = 1, .head = 1, .lag = 0 },
+            .{ .stream = "CDC_PUBLIC", .applied = 1, .head = 1, .lag = 0 },
+        },
+    };
+    var fleet = fleet_monitor.Registry.init(std.testing.allocator);
+    fleet.clients = clients;
+    var m = metrics_mod.Metrics.init();
+
+    var ls: LimitedServer = undefined;
+    try ls.start(8, 0);
+    defer ls.finish();
+    ls.srv.metrics = &m;
+    ls.srv.fleet = &fleet;
+
+    const stream = try ls.connect();
+    defer stream.close(std.testing.io);
+    var out: [256]u8 = undefined;
+    var w = stream.writer(std.testing.io, &out);
+    try w.interface.writeAll("GET /metrics HTTP/1.1\r\nHost: x\r\n\r\n");
+    try w.interface.flush();
+    var in: [4096]u8 = undefined;
+    var r = stream.reader(std.testing.io, &in);
+    const answer = try r.interface.allocRemaining(arena.allocator(), .limited(8 << 20));
+    try std.testing.expect(std.mem.startsWith(u8, answer, "HTTP/1.1 200"));
+    try std.testing.expect(std.mem.indexOf(u8, answer, "bridge_slot_active 0\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, answer, "principal=\"ramp-4999\",stream=\"CDC_PUBLIC\"} 0\n") != null);
 }
