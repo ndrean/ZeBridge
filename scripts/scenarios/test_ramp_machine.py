@@ -1,4 +1,5 @@
-"""storm/ramp.py's figures of the load machine: which part is CPU, which is the disk. A made-up /proc, no stack."""
+"""storm/ramp.py's figures: of the load machine (which part is CPU, which is the disk; a made-up /proc), and the
+delay of a write. No stack."""
 import pathlib, sys, tempfile, unittest
 
 import zb
@@ -16,6 +17,23 @@ def proc(root, stat, cpu=None, io=None):
         for name, total in (("cpu", cpu), ("io", io)):
             (root / "pressure" / name).write_text(f"some avg10=0.00 avg60=0.00 avg300=0.00 total={total}\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=7\n")
     return ramp.counters(root)
+
+
+class DelayTests(unittest.TestCase):
+    # ten writes a second, each 0.14 s on the way: the change seen first after a write is the previous one
+    sent = [i / 10 for i in range(100)]
+
+    def test_writes_closer_than_their_delay(self):
+        got = ramp.delays(self.sent, self.sent[20:], [(w + .14, 1) for w in self.sent])
+        self.assertEqual((len(got), {round(d, 2) for d in got}), (80, {.14}))
+
+    def test_several_changes_at_once(self):
+        got = ramp.delays(self.sent, self.sent, [(self.sent[i + 4] + .14, 5) for i in range(0, 100, 5)])
+        self.assertEqual({round(d, 2) for d in got}, {.14, .24, .34, .44, .54})
+
+    def test_a_client_that_joined_in_the_middle(self):
+        got = ramp.delays(self.sent, self.sent, [(w + .14, 1) for w in self.sent[50:]])
+        self.assertEqual((got.count(None), {round(d, 2) for d in got if d is not None}), (50, {.14}))
 
 
 class MachineTests(unittest.TestCase):

@@ -34,6 +34,19 @@ def say(text):
 
 
 # ── one process's clients: commands on stdin, one JSON answer each on stdout ─────────────────────
+def delays(sent, steady, seen):
+    """Seconds from each write of `steady` to its arrival, None for one that never came. `sent`: every write of
+    the period; `seen`: (time, changes received) of one client, all of them in by now. Paired from the last one
+    back: a client that joined in the middle missed the first. The first change seen after a write is not its
+    own once writes follow each other faster than they arrive (10 a second read 0.03 s for 0.14)."""
+    came, wanted = [t for t, n in seen for _ in range(n)], set(steady)
+    out = []
+    for back, w in enumerate(reversed(sent), 1):
+        if w in wanted:
+            out.append(came[-back] - w if back <= len(came) and came[-back] >= w else None)
+    return out
+
+
 def worker(args):
     from soak import TABLE, Soak   # these need the zebridge package; the guard does not
     from zebridge import ZeBridge
@@ -50,7 +63,7 @@ def worker(args):
 
             def on_change(r):
                 if r.get("applied"):
-                    self.seen[i].append(time.time())
+                    self.seen[i].append((time.time(), r["applied"]))
                 for o in (r.get("outcomes") or []) if writer else []:
                     self.outcomes[o.get("outcome")] += 1
 
@@ -107,20 +120,18 @@ def worker(args):
                 for i in up:
                     if args.offset + i == 0:
                         continue
-                    for w in m["sent"]:
-                        k = bisect.bisect_left(self.seen[i], w)
-                        if k == len(self.seen[i]):
+                    for d in delays(m["sent"], m["steady"], self.seen[i]):
+                        if d is None:
                             lost += 1
                         else:
-                            b = int((self.seen[i][k] - w) / BUCKET)
-                            hist[b] = hist.get(b, 0) + 1
+                            hist[int(d / BUCKET)] = hist.get(int(d / BUCKET), 0) + 1
                 return {"hist": hist, "lost": lost}
             if m["do"] == "back":    # seconds from the cut to the first change received of those written after it
                 out = []
                 for i in up:
-                    k = bisect.bisect_left(self.seen[i], m["first"])
+                    k = bisect.bisect_left(self.seen[i], (m["first"],))
                     if args.offset + i:
-                        out.append(self.seen[i][k] - m["cut"] if k < len(self.seen[i]) else None)
+                        out.append(self.seen[i][k][0] - m["cut"] if k < len(self.seen[i]) else None)
                 return {"back": out}
             if m["do"] == "check":
                 behind, end = up, time.monotonic() + m["settle"]
@@ -317,7 +328,7 @@ class Ramp:
         # writes made while clients opened or came back measure that, not the steady state
         steady = [w for w in sent if w > joined + 2 and not (at and at - 2 < w < at + 60)]
         hist, lost = {}, 0
-        for x in self.ask(every, {"do": "latency", "sent": steady}):
+        for x in self.ask(every, {"do": "latency", "sent": sent, "steady": steady}):
             lost += x["lost"]
             for b, c in x["hist"].items():
                 hist[int(b)] = hist.get(int(b), 0) + c
