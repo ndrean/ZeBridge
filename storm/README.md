@@ -88,7 +88,7 @@ storm/ramp.sh run --steps 20,60 --period 60 --hold 2 --cut-after 10
 storm/ramp.sh run
 ```
 
-`storm/ramp.sh stop` ends it at any moment. The results are in `storm/results/ramp-<date>/`: `ramp.jsonl` (one line per period), `ramp.log`, and `hub.csv` (the hub's memory, load, connections and consumers, every 10 s).
+`storm/ramp.sh stop` ends it at any moment. The results are in `storm/results/ramp-<date>/`: `ramp.jsonl` (one line per period), `ramp.log`, `hub.csv` (the hub's memory, load, connections and consumers, every 10 s), and `machine.csv`: the load machine's own figures over the same 10 s, to tell which side gave way. In it, `cpu_wait_pct` and `disk_wait_pct` are the share of the time in which some process waited for a CPU or for the disk, and `cpu_pct` is out of all the cores. The load average alone does not tell the two apart: the first ramp reached 104 on 16 cores while it used about 3 of them.
 
 At the end, delete the rented machine: the identities are on it. Then, in the database, close the 2,000 accesses (`/renew` refuses them at once, and the JWTs they hold end within the day) and delete the rows:
 
