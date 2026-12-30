@@ -37,6 +37,9 @@
     name: [libpq5, libzstd1, ca-certificates, curl, unzip, python3, ufw, acl]   # acl: become_user zebridge
     update_cache: true
 
+- name: SSH by key only
+  ansible.builtin.import_tasks: ssh.yml
+
 - name: The service users
   ansible.builtin.user:
     name: "{{ item }}"
