@@ -16,7 +16,8 @@ requests, so this checks what a kept connection could get wrong, on a private st
   E. a writer role still limited to 20 (an older init SQL): the bridge serves 18 at once and
      says so
   F. the bridge's own question about each new mapping (has this principal a revoked key?),
-     asked in the replication loop: 100 mappings on one connection, not 100; that connection
+     asked in the replication loop: 100 mappings on one connection, not 100, and as many
+     removed at once (was a purge asked for?) on the same one; that connection
      killed, the next mapping is published and a revoked principal's ban is still not lifted
 
 Usage:  python scripts/scenarios/enroll_pool.py
@@ -31,6 +32,7 @@ import recreate_recovery as rr
 from recreate_recovery import Stack, note
 
 PERMITS = 32          # Config.Http.max_concurrent_enrolls
+PURGE = "it asks them to delete their local data"   # the ban's log line
 IDLE_SECONDS = 60     # Config.Http.enroll_pg_idle_seconds
 
 
@@ -150,6 +152,13 @@ def run(stack):
     done, took = mapped("fleet-", 100)
     time.sleep(2); opened = sessions() - before
     check(done and opened < 40, f"100 mappings through the replication loop in {took:.1f} s; {opened} sessions opened in the database, everyone's included")
+    before, t = sessions(), time.monotonic()
+    stack.sql("INSERT INTO zebridge_purges (principal) VALUES ('fleet-50'); DELETE FROM zebridge_user_tenants WHERE principal LIKE 'fleet-%' AND principal <> 'fleet-1'")
+    banned = lambda: [l for l in logged().splitlines() if "'fleet-" in l and "revoked — the ban is on" in l]
+    while len(banned()) < 99 and time.monotonic() - t < 60: time.sleep(.1)
+    took = time.monotonic() - t; time.sleep(2); opened = sessions() - before
+    check(len(banned()) == 99 and opened < 40, f"99 mappings removed at once in {took:.1f} s; {opened} sessions opened in the database, everyone's included")
+    check([l.split("'")[1] for l in banned() if PURGE in l] == ["fleet-50"], "and only the principal whose purge was asked for is told to purge")
     stack.sql(f"SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE datname = '{stack.name}' AND query LIKE '%revoked_at IS NOT NULL)::text' AND pid <> pg_backend_pid()")
     stack.sql("DELETE FROM zebridge_user_tenants WHERE principal IN ('dev2', 'fleet-1')")
     # The database refuses to map a revoked name again: the bridge's own check is for a row that got past it.

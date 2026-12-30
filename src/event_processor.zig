@@ -189,7 +189,7 @@ pub const EventProcessor = struct {
     writer_role: ?[]const u8,
     /// Rows dropped before publication, by table and reason (`/metrics`, `/status`, `--diagnose`).
     drops: *Drops.Registry,
-    /// The connection `hasRevokedKey` asks on, kept from one new mapping to the next and
+    /// The connection `askAbout` asks on, kept from one mapping change to the next and
     /// closed once unused (`closeIdleLookup`). The replication loop's alone.
     lookup_conn: ?*c.PGconn = null,
     lookup_used_s: i64 = 0,
@@ -1174,16 +1174,7 @@ pub const EventProcessor = struct {
     /// False when the question cannot be asked: a missed purge leaves data on a device
     /// that is already cut off, a wrong one would delete data nobody asked to delete.
     fn purgeRequested(self: *EventProcessor, arena: std.mem.Allocator, principal: []const u8) bool {
-        var standard_pg_config = self.pg_config.*;
-        standard_pg_config.replication = false;
-        const conn = pg_conn.connect(arena, standard_pg_config) catch return false;
-        defer c.PQfinish(conn);
-        const p_z = arena.dupeSentinel(u8, principal, 0) catch return false;
-        const params = [_]?[*:0]const u8{p_z.ptr};
-        const res = c.PQexecParams(conn, "SELECT EXISTS (SELECT 1 FROM public.zebridge_purges WHERE principal = $1)::text", 1, null, &params, null, null, 0);
-        defer c.PQclear(res);
-        if (c.PQresultStatus(res) != c.PGRES_TUPLES_OK or c.PQntuples(res) != 1) return false;
-        return std.mem.eql(u8, std.mem.span(c.PQgetvalue(res, 0, 0)), "true");
+        return self.askAbout(arena, principal, "SELECT EXISTS (SELECT 1 FROM public.zebridge_purges WHERE principal = $1)::text") orelse false;
     }
 
     /// §10jj: the ban's undo. A principal that gets a mapping back (its first membership
@@ -1222,29 +1213,36 @@ pub const EventProcessor = struct {
     /// to an invite. True when the question cannot be asked: keeping a ban that should
     /// have gone costs a wait until it ages out; lifting one that should stay reopens a
     /// revoked device.
-    ///
-    /// On a kept connection: this runs in the replication loop, once per enrollment, and
-    /// everyone's rows wait behind it. With a dial each time, a remote PostgreSQL got about six
-    /// mappings a second out of it while 4,000 clients enrolled at eleven (2026-12-29). Only
-    /// the connection is kept, never an answer; one that died in between is replaced once.
     fn hasRevokedKey(self: *EventProcessor, arena: std.mem.Allocator, principal: []const u8) bool {
-        const p_z = arena.dupeSentinel(u8, principal, 0) catch return true;
+        return self.askAbout(arena, principal, "SELECT EXISTS (SELECT 1 FROM public.zebridge_principal_keys WHERE principal = $1 AND revoked_at IS NOT NULL)::text") orelse true;
+    }
+
+    /// A yes/no question about a principal ($1), null when PostgreSQL gave no answer.
+    ///
+    /// On a kept connection: this runs in the replication loop, once per mapping added or
+    /// removed, and everyone's rows wait behind it. With a dial each time, a remote PostgreSQL
+    /// got about six mappings a second out of it while 4,000 clients enrolled at eleven
+    /// (2026-12-29), and 4,000 mappings removed at once held replication for ten minutes
+    /// (2026-12-30). Only the connection is kept, never an answer; one that died in between
+    /// is replaced once.
+    fn askAbout(self: *EventProcessor, arena: std.mem.Allocator, principal: []const u8, sql: [:0]const u8) ?bool {
+        const p_z = arena.dupeSentinel(u8, principal, 0) catch return null;
         const params = [_]?[*:0]const u8{p_z.ptr};
         while (true) {
             const kept = self.lookup_conn != null;
             if (!kept) {
                 var standard_pg_config = self.pg_config.*;
                 standard_pg_config.replication = false;
-                self.lookup_conn = pg_conn.connect(arena, standard_pg_config) catch return true;
+                self.lookup_conn = pg_conn.connect(arena, standard_pg_config) catch return null;
             }
-            const res = c.PQexecParams(self.lookup_conn, "SELECT EXISTS (SELECT 1 FROM public.zebridge_principal_keys WHERE principal = $1 AND revoked_at IS NOT NULL)::text", 1, null, &params, null, null, 0);
+            const res = c.PQexecParams(self.lookup_conn, sql.ptr, 1, null, &params, null, null, 0);
             defer c.PQclear(res);
             if (c.PQresultStatus(res) == c.PGRES_TUPLES_OK and c.PQntuples(res) == 1) {
                 self.lookup_used_s = utils.nowUnix();
                 return std.mem.eql(u8, std.mem.span(c.PQgetvalue(res, 0, 0)), "true");
             }
             self.closeLookup();
-            if (!kept) return true;
+            if (!kept) return null;
         }
     }
 
