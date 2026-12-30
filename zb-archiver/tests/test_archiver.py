@@ -21,7 +21,7 @@ from contextlib import redirect_stdout
 from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "src"))
-from zb_archiver import ArchiverConfig, ExitCode, archiver, cli  # noqa: E402
+from zb_archiver import ArchiverConfig, ExitCode, archiver, cli, layout  # noqa: E402
 
 
 class CoverageTests(unittest.IsolatedAsyncioTestCase):
@@ -94,6 +94,25 @@ class CoverageTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(code, ExitCode.READINGS_LOST)
         self.assertEqual(saved, [])
         parquet.assert_not_called()
+
+
+class CompactableTests(unittest.TestCase):
+    def test_the_native_rule(self):
+        """The same cases as src/archive_core.zig, "a day is compacted once another file is behind it"."""
+        big = layout.COMPACT_BYTES // 2
+        for files, want in (
+            ([], None),
+            ([("01", 1), ("01", 1)], None),   # the day being written
+            ([("01", 1), ("01", 1), ("02", 1)], (0, 2)),
+            ([("01", 1), ("02", 1), ("02", 1), ("03", 1)], (1, 3)),
+            ([("01", 1), ("02", 1), ("01", 1), ("02", 1)], None),
+            ([("01", big), ("01", big), ("01", 1)], (0, 2)),
+            ([("01", big + 1), ("01", big), ("02", 1)], None),
+            ([("01", 2 * big + 1), ("01", 1), ("01", 1), ("02", 1)], (1, 3)),
+        ):
+            with self.subTest(files=files):
+                entries = [{"key": f"acme/readings/2026-01-{d}/{i}.parquet", "bytes": b} for i, (d, b) in enumerate(files)]
+                self.assertEqual(layout.compactable(entries), want)
 
 
 class EntryTests(unittest.TestCase):

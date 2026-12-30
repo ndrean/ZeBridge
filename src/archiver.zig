@@ -12,7 +12,8 @@
 //!   4. only then writes the manifest, on the revision it read: a second archiver fails here.
 //!
 //! Killed between 2 and 4, the file is an orphan nobody reads, and the next archiver covers
-//! the same readings again. It refuses to start when the stream no longer holds
+//! the same readings again. After a flush, the files of a day that is over become one
+//! (`compact`), so the manifest stays small. It refuses to start when the stream no longer holds
 //! `covers_up_to + 1`, or keeps readings for less than two flushes plus the S3 outage.
 //!
 //! Used by `bridge_archiver` (the command) and `libzbarchive` (the C ABI, archiver_capi.zig).
@@ -354,6 +355,15 @@ pub const Archiver = struct {
                     pos = sum.last_seq;
                     if (core.lastOfCycle(sum, cfg.batch)) break;
                 }
+                // One day per cycle: an archive with many days behind it never holds the readings up for long.
+                if (manifest.compactable()) |run_| if (!a.stopped()) {
+                    if (a.compact(arena, &duck, &s3, &manifest, run_, work)) {
+                        const code = try a.commit(js, mkey, &manifest, &read.rev);
+                        if (code != .stopped) return code;
+                    } else |err| if (err != error.Stopped) {
+                        a.say(.warn, "⚠️ {s}: its {d} files stay as they are ({s}); tried again at the next flush", .{ core.dayOf(manifest.file(run_[0])), run_[1] - run_[0], if (err == error.DuckDBFailed) duck.why else @errorName(err) });
+                    }
+                };
                 waiting_since = null;
                 continue;
             }
@@ -387,6 +397,36 @@ pub const Archiver = struct {
         if (a.cfg.crash_after_upload) std.process.exit(@intFromEnum(ExitCode.crashed));
         try manifest.addFile(arena, key, nrows, body.len, sum.first_row_seq, sum.last_seq, sum.min_ms, sum.max_ms);
         return .stopped;
+    }
+
+    /// The files `[from, to)` of the manifest as one: fetched, merged, uploaded, checked, and only then in the
+    /// manifest (not yet written). The old objects stay in S3: a reader may still hold the manifest that names them.
+    /// shortcut: nothing deletes them, so the bucket holds each reading twice; when that costs, delete by the days' keys.
+    fn compact(a: *Archiver, arena: std.mem.Allocator, duck: *Duck.Db, s3: *S3.Client, manifest: *core.Manifest, run_: [2]usize, work: []const u8) !void {
+        const cwd = std.Io.Dir.cwd();
+        const dir = try std.fmt.allocPrint(a.gpa, "{s}/parts", .{work});
+        defer a.gpa.free(dir);
+        const out = try std.fmt.allocPrint(a.gpa, "{s}/merged.parquet", .{work});
+        defer a.gpa.free(out);
+        try cwd.createDirPath(a.io, dir);
+        defer cwd.deleteTree(a.io, dir) catch {};
+        for (run_[0]..run_[1]) |i| {
+            if (a.stopped()) return error.Stopped;
+            var path_buf: [1024]u8 = undefined;
+            const n = try s3.getFile(core.fileKeyOf(manifest.file(i)), try std.fmt.bufPrint(&path_buf, "{s}/{d}.parquet", .{ dir, i }));
+            if (n != core.fileInt(manifest.file(i), "bytes").?) return error.WrongSize;
+        }
+        const m = try duck.mergeParquet(a.gpa, dir, out);
+        const body = try cwd.readFileAlloc(a.io, out, a.gpa, .unlimited);
+        defer a.gpa.free(body);
+        var key_buf: [512]u8 = undefined;
+        const first = core.fileInt(manifest.file(run_[0]), "first_seq") orelse return error.BadManifest;
+        const last = core.fileInt(manifest.file(run_[1] - 1), "last_seq") orelse return error.BadManifest;
+        const key = try core.mergedKey(&key_buf, a.cfg.tenant, core.dayOf(manifest.file(run_[0])), first, last);
+        try s3.put(key, body);
+        if (try s3.headSize(key) != body.len) return error.WrongSize;
+        a.say(.info, "compacted {d} file(s) into {s} ({d} reading(s), {d} bytes)", .{ run_[1] - run_[0], key, m.rows, body.len });
+        try manifest.replaceFiles(arena, run_, key, m.rows, body.len, m.min_ms, m.max_ms);
     }
 
     /// Files first, manifest second, on the revision read: one writer per tenant.

@@ -227,7 +227,7 @@ async def programs(tmp, js, arch, resp):
     await common.reset_tenant(js, "acme")
     for i in range(200):
         await js.publish(f"sensors.acme.s{i % 4}.temperature", json.dumps({"value": i, "ts_ms": 1_700_000_000_000 + i}).encode())
-    env = dict(os.environ, NATS_URL=URL, PYTHONPATH=str(zb.ROOT / "zb-python" / "src"))
+    env = dict(os.environ, ZB_MANIFEST_S="1", NATS_URL=URL, PYTHONPATH=str(zb.ROOT / "zb-python" / "src"))
     env.pop("NATS_CREDS", None)
     fetch = pathlib.Path(os.environ.get("ZB_READINGS_FETCH", zb.ROOT / "zig-out/bin/bridge_readings_fetch"))
     if not fetch.is_file():

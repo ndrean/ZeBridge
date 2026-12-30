@@ -27,6 +27,10 @@ nats-server and a local S3 (examples/16-archive, zb-archiver).
      are the native archiver's (skipped without node or the .wasm);
   M  times are UTC on a host that is not: with TZ=Europe/Paris, both archivers store each
      reading's sensor and stream time as the instant sent, and so does the responder's hot tail;
+  N  the files of a day that is over become one, once a newer day has a file: whichever archiver
+     starts and whichever goes on, the manifest is the same, every reading is still there once (one
+     resent across two files too), and a day whose file is missing in S3 stops nothing: a warning,
+     the new readings archived, the day's entries as they were;
   K  the hosts of examples/16-archive/hosts — C, Go (cgo), Rust — each archive a tenant through
      libzbarchive (each is built here when its toolchain is on the PATH, skipped otherwise).
 
@@ -412,6 +416,62 @@ async def main(tmp):
               all(code == 0 and got == want for code, got in times.values()))
         hot = await asyncio.to_thread(responder_hot_times, t)
         check(f"M the responder's hot tail with TZ=Europe/Paris: {hot}", hot == [[T0, 1], [253402300799999, 2]])
+
+        # N ── compaction: two days of 4 files each, a third being written
+        t = "days"
+        await common.ensure_for_tests(js, t)
+        await common.reset_tenant(js, t)
+        day = 86_400_000
+
+        async def send(n, start_ms):
+            for i in range(n):
+                await nc.publish(f"sensors.{t}.s{i % 3}.temp", json.dumps({"value": i, "ts_ms": start_ms + i}).encode())
+            await nc.flush()
+        await send(19, T0)
+        await nc.publish(f"sensors.{t}.s0.temp", json.dumps({"value": -1, "ts_ms": T0}).encode())   # the first again, three files later
+        await send(20, T0 + day)
+        await send(5, T0 + 2 * day)
+        await settle(js, t, 45)
+        got, parts = {}, None
+        for order in ((python_archiver, native_archiver), (native_archiver, python_archiver)):
+            await reset_archive(js, t)
+            step = []
+            for k, run_one in enumerate(order):
+                if k:   # one more reading: a day is merged after a flush, one a time
+                    await send(1, T0 + 2 * day + 100 + len(got))
+                    await settle(js, t, 46 + len(got))
+                code, out, err = run_one(t, "--batch", "5")
+                m, rows = await archive_rows(nc, t)
+                step.append((code, "compacted 4 file(s)" in out, shape(m), rows))
+                if code or leaked(err):
+                    print(out[-1200:], err[-1200:])
+            got[order[0].__name__] = step
+        a, b = got["python_archiver"], got["native_archiver"]
+        files = [f[0].split("/")[-1][:-8] for f in a[1][2][1]]
+        check(f"N python then native: each run merges one day, all 45 covered then 46: {files}",
+              [s[0] for s in a] == [0, 0] and all(s[1] for s in a) and len(a[0][2][1]) == 6
+              and files[:2] == ["000000000001-000000000020", "000000000021-000000000040"] and len(files) == 4)
+        rows = a[1][3]
+        check(f"N every reading once, the resent one's latest value: {len(rows)} rows",
+              len(rows) == 45 and len({r[:3] for r in rows}) == 45 and [r[3] for r in rows if r[0] == "s0" and r[2] == T0] == [-1.0])
+        check("N native first gives the same readings and the same merged files", sorted(r for r in b[1][3] if r[4] <= 46) == sorted(rows)
+              and b[0][2][1][0] == a[0][2][1][0] and b[1][2][1][:2] == a[1][2][1][:2] and all(s[0] == 0 and s[1] for s in b))
+        for run_one in (python_archiver, native_archiver):
+            await common.reset_tenant(js, t)
+            await send(10, T0)
+            await send(1, T0 + day)
+            await settle(js, t, (await js.stream_info(common.stream_for(t))).state.last_seq)
+            head = (await js.stream_info(common.stream_for(t))).state.last_seq
+            m = common.zb_archiver.layout.empty_manifest()
+            missing = {"key": f"{t}/readings/2023-11-13/gone-{{}}.parquet", "rows": 1, "bytes": 1, "first_seq": 1, "last_seq": 1}
+            first = (await js.stream_info(common.stream_for(t))).state.first_seq
+            m["files"], m["covers_up_to"] = [dict(missing, key=missing["key"].format(i)) for i in (1, 2)], first - 1
+            _, rev = await common.read_manifest(nc, t)
+            await common.write_manifest(js, t, m, rev)
+            code, out, err = run_one(t, "--batch", "5")
+            now, _ = await common.read_manifest(nc, t)
+            check(f"N {run_one.__name__}, a day's file missing in S3: exit {code}, covers {now['covers_up_to']} of {head}, the day untouched",
+                  code == 0 and now["covers_up_to"] == head and now["files"][:2] == m["files"] and "2 files stay as they are" in out)
 
         # L ── the WebAssembly core
         wasm_parity()

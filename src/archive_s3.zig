@@ -1,4 +1,4 @@
-//! The S3 calls the archiver makes, and nothing else: PUT one object, HEAD it for its size.
+//! The S3 calls the archiver makes, and nothing else: PUT one object, HEAD it for its size, GET it into a file.
 //! Signed with AWS Signature Version 4 over std.http, so the archiver carries no SDK and
 //! DuckDB needs no `httpfs` extension (an extension DuckDB would otherwise download at run
 //! time). Any S3 API: Cloudflare R2 (region `auto`), AWS, SeaweedFS, MinIO. Path-style
@@ -198,6 +198,43 @@ pub const Client = struct {
             c.last_status = code;
             return error.S3Refused;
         }
+    }
+
+    /// The object's bytes written to `path`; returns how many.
+    pub fn getFile(c: *Client, key: []const u8, path: []const u8) !u64 {
+        const t = try c.target(key);
+        defer t.deinit(c.gpa);
+        var ph_buf: [64]u8 = undefined;
+        const ph = sha256Hex(&ph_buf, "");
+        const stamp = c.now();
+        var auth_buf: [512]u8 = undefined;
+        const auth = try c.signedHeaders(&auth_buf, "GET", t, ph, &stamp);
+        const extra = [_]std.http.Header{
+            .{ .name = "x-amz-content-sha256", .value = ph },
+            .{ .name = "x-amz-date", .value = &stamp.amz_date },
+        };
+        var req = try c.http.request(.GET, try std.Uri.parse(t.url), .{
+            .headers = .{ .host = .{ .override = t.host }, .authorization = .{ .override = auth }, .accept_encoding = .omit, .user_agent = .{ .override = "zebridge-archiver" } },
+            .extra_headers = &extra,
+            .keep_alive = false,
+        });
+        defer req.deinit();
+        try req.sendBodiless();
+        var redirect: [1024]u8 = undefined;
+        var resp = try req.receiveHead(&redirect);
+        const code = @intFromEnum(resp.head.status);
+        if (code < 200 or code > 299) {
+            c.last_status = code;
+            return error.S3Refused;
+        }
+        var f = try std.Io.Dir.cwd().createFile(c.io, path, .{});
+        defer f.close(c.io);
+        var wbuf: [16 << 10]u8 = undefined;
+        var fw = f.writer(c.io, &wbuf);
+        var rbuf: [16 << 10]u8 = undefined;
+        const n = try resp.reader(&rbuf).streamRemaining(&fw.interface);
+        try fw.interface.flush();
+        return n;
     }
 
     /// The object's size, null when it is not there (404).

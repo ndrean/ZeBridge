@@ -8,7 +8,7 @@
 It holds nothing durable. At start it reads the manifest, fetches the Parquet files it names
 (once: they never change; with --days, only the period's, by their max_ms) and follows the
 stream from `covers_up_to + 1` into the hot tail.
-When the archiver moves the manifest (read by exact key each second), the new files join
+When the archiver moves the manifest (read by exact key every 10 s), the new files join
 the view and the hot rows they cover leave it: a reading is counted once, from Parquet or
 from the tail, never both.
 
@@ -34,6 +34,9 @@ from nats.js.api import ConsumerConfig, DeliverPolicy
 
 import common
 from zebridge import ZeBridge
+
+
+MANIFEST_S = float(os.environ.get("ZB_MANIFEST_S", "10"))   # shorter in the scenarios
 
 
 class Readings:
@@ -106,10 +109,12 @@ async def follow(r: Readings, tenant: str, creds: str, ready: threading.Event):
 
     async def manifests():
         # Polled, not watched: a watch is a consumer on the bucket, which could follow
-        # every tenant's keys; a direct get of one exact key is all the grant allows.
+        # every tenant's keys; a direct get of one exact key is all the grant allows. Every 10 s:
+        # it only frees the hot rows a new file covers, and each read brings the whole manifest
+        # (once a second cost the hub 17 GB in half a day, 2026-12-30).
         seen = rev
         while True:
-            await asyncio.sleep(1)
+            await asyncio.sleep(MANIFEST_S)
             try:
                 m, now = await common.read_manifest(nc, tenant)
             except Exception as e:
