@@ -1,3 +1,7 @@
+## 0.3.12
+
+- The version of the ZeBridge 0.3.12 release. No change in this package or in libzb.
+
 ## 0.3.11
 
 - A change that arrives at the very moment an idle device checks its position is applied. Before, it could be skipped until the next snapshot (seen once, on 1 device of 3,000).
