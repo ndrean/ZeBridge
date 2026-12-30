@@ -214,6 +214,11 @@
         state: restarted
       when: zb_resolver is changed
 
+    - name: SSH by key only
+      ansible.builtin.include_role:
+        name: base
+        tasks_from: ssh
+
     - name: Memory nats-server returned stays returned
       ansible.builtin.include_role:
         name: nats

@@ -1,0 +1,40 @@
+# SSH by key only. The image's cloud-init writes `PasswordAuthentication yes` in 50-cloud-init.conf, which
+# sshd_config includes before its own `no`, and sshd keeps the first value it reads: a file named before it
+# decides. The hub took 5,658 failed passwords in a day (2026-12-30). A machine where the account of this
+# playbook has no key yet, or signs in by password, is left as it is: nobody is locked out.
+- name: Has the account that signs in a key here?
+  ansible.builtin.command: sh -c 'test -s "$(getent passwd "${SUDO_USER:-root}" | cut -d":" -f6)/.ssh/authorized_keys"'
+  register: base_ssh_key
+  changed_when: false
+  failed_when: base_ssh_key.rc not in [0, 1]
+  check_mode: false
+
+- name: SSH by key only
+  when: base_ssh_key.rc == 0 and ansible_password is not defined and ansible_ssh_pass is not defined
+  block:
+    - name: No passwords
+      ansible.builtin.copy:
+        dest: /etc/ssh/sshd_config.d/10-keys-only.conf
+        mode: "0644"
+        content: |
+          # Keys only. Read before 50-cloud-init.conf, which says yes: sshd keeps the first value.
+          PasswordAuthentication no
+      register: base_ssh_conf
+
+    - name: Sshd accepts it, and starts to use it (open sessions stay)
+      ansible.builtin.command: sh -c 'sshd -t && systemctl reload ssh'
+      when: base_ssh_conf is changed and not ansible_check_mode
+  rescue:
+    - name: Taken back
+      ansible.builtin.file:
+        path: /etc/ssh/sshd_config.d/10-keys-only.conf
+        state: absent
+
+    - name: And said
+      ansible.builtin.fail:
+        msg: "sshd refused its configuration: passwords are still accepted. Run `sshd -t` on the machine."
+
+- name: Passwords are still accepted by SSH
+  ansible.builtin.debug:
+    msg: "⚠️ SSH still accepts passwords: install a key for this account (ssh-copy-id), then play this again"
+  when: base_ssh_key.rc != 0 or ansible_password is defined or ansible_ssh_pass is defined
