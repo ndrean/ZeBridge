@@ -351,22 +351,28 @@ pub const Publisher = struct {
         msg_id: ?[]const u8,
         data: []const u8,
     ) !void {
-        self.publishOnce(subject, msg_id, data) catch |err| {
+        return self.publishRetrying(subject, msg_id, data, publish_retries);
+    }
+
+    /// `publish`, asking again `retries` times, 250 ms apart, when NATS says that no stream
+    /// takes the subject: what a stream between two leaders answers.
+    pub fn publishRetrying(self: *Publisher, subject: []const u8, msg_id: ?[]const u8, data: []const u8, retries: u32) !void {
+        self.publishOnce(subject, msg_id, data, retries) catch |err| {
             // NATS answered: no stream takes this subject. The connection is fine, and
             // a reconnect would only repeat the same answer.
             if (err == error.NoStreamResponse) return err;
             if (err != error.NotConnected) log.warn("NATS publish failed: {s} - attempting reconnection", .{@errorName(err)});
             self.is_connected.store(false, .seq_cst);
             if (!self.reconnect()) return if (err == error.NotConnected) error.NotConnected else error.ReconnectionFailed;
-            return self.publishOnce(subject, msg_id, data);
+            return self.publishOnce(subject, msg_id, data, retries);
         };
     }
 
     /// One attempt. Releases the connection before returning: `reconnect` needs it.
-    fn publishOnce(self: *Publisher, subject: []const u8, msg_id: ?[]const u8, data: []const u8) !void {
+    fn publishOnce(self: *Publisher, subject: []const u8, msg_id: ?[]const u8, data: []const u8, retries: u32) !void {
         const borrowed = self.borrow() orelse return error.NotConnected;
         defer borrowed.release();
-        var res = try borrowed.js.publish(subject, data, .{ .msg_id = msg_id });
+        var res = try borrowed.js.publish(subject, data, .{ .msg_id = msg_id, .retry_attempts = retries });
         defer res.deinit();
         log.debug("[INSTR] PubAck {s} msg_id={s} -> stream={s} seq={d} dup={}", .{ subject, msg_id orelse "-", res.value.stream, res.value.seq, res.value.duplicate });
     }
@@ -424,6 +430,9 @@ pub fn serverMaxPayload(js: *nats.JetStream) ?u64 {
     const mp = js.nc.server_info.max_payload;
     return if (mp > 0) @intCast(mp) else null;
 }
+
+/// The library's own number of retries when NATS answers that no stream takes the subject.
+pub const publish_retries = (nats.PublishOptions{}).retry_attempts;
 
 /// A bounded in-flight JetStream publish window on one connection — see
 /// `Publisher.beginWindow`. The recovery contract: any missing ack, error ack, or
