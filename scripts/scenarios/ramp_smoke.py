@@ -4,6 +4,8 @@
   A  60 then 110 clients, held, cut off once (this nats-server is killed and started again: `ss -K` is
      Linux only): every client opens, comes back and holds the writer's rows, PostgreSQL's
   B  a replica that lost rows under its client ends the run, and is named
+  B2 55 writers in two processes: the rate asked for, a verdict for every write, PostgreSQL holds them all
+  B3 a row the bridge applied and PostgreSQL then lost ends the run, and is named
   C  a silent guard ends the run, and every connection with it
   D  the guard stops the run when a number of the hub passes its limit, and not before; it asks again when the
      connection to the hub drops
@@ -103,6 +105,25 @@ async def main():
             db.close()
             rc, got = await ended(p, 90), lines("b")
             check(rc == 1 and [l["disagree"] for l in got] == [[70]], f"B  the damaged replica ends the run, named (exit {rc}, {[l['disagree'] for l in got]})")
+
+            # B2
+            p = ramp("b2", "--steps", "110", "--period", "30", "--hold", "1", "--no-cut", "--writers", "55", "--rate", "40")
+            rc, got = await ended(p, 150), lines("b2")
+            print((tmp / "b2.log").read_text())
+            check(rc == 0 and [(l["disagree_count"], l["wrong"], l["no_verdict"], l["write_errors"]) for l in got] == [(0, 0, 0, 0)] * 2,
+                  f"B2 55 writers, every replica equal, no write without its verdict (exit {rc})")
+            check(bool(got) and set(got[-1]["outcomes"]) == {"applied"} and got[-1]["writes_s"] > 36 and got[-1]["latency_s"]["not_arrived"] == 0,
+                  f"B2 40 writes a second asked, {[l['writes_s'] for l in got]} made; verdicts in {[l.get('verdict_s') for l in got]}")
+            check(bool(got) and got[-1]["md5"] == s.sql(PG_MD5), "B2 client 0's md5 is PostgreSQL's")
+
+            # B3: the database's own hand, on a live row of a writer
+            p = ramp("b3", "--steps", "60", "--period", "20", "--hold", "2", "--no-cut", "--settle", "5", "--writers", "30", "--rate", "5")
+            await said("b3", "opened", 60)
+            await asyncio.sleep(6)
+            s.sql("UPDATE storm_items SET note = 'not the writer''s', updated_at = now() + interval '1 hour' WHERE id IN "
+                  "(SELECT id FROM storm_items WHERE id LIKE 'r-%' AND deleted_at IS NULL ORDER BY updated_at DESC LIMIT 1)")
+            rc, got = await ended(p, 90), lines("b3")
+            check(rc == 1 and bool(got) and got[-1]["wrong"] == 1, f"B3 one row not as its writer left it ends the run (exit {rc}, {got and (got[-1]['wrong'], got[-1]['wrong_sample'])})")
 
             # C
             beat = tmp / "guard"
