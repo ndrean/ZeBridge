@@ -121,6 +121,9 @@ on the way out, but they will disrupt anything live meanwhile.
 
 ## Scripts
 
+`run.py --list` is the complete list, with a line on each scenario. The tables below give more detail on some of them.
+Before a release, also run `recreate_recovery.py` by hand: it is too long for the battery.
+
 ### offline
 
 | script              | asserts                                                                                                                                                                                                                                                            |

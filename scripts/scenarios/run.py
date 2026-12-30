@@ -19,7 +19,8 @@ Groups, because the scenarios differ in what they need and what they break:
             reproduced (expected); 0 the fix landed (move it to owns); 2 the harness
             could not set up; 3 another failure. Not part of `all`.
   manual    benchmarks and soaks that report rather than assert (speed, burst,
-            leaksoak, objstore_race, bench_poll): listed, never run by the battery.
+            leaksoak, objstore_race, bench_poll), and long checks to run by hand before a
+            release (recreate_recovery): listed, never run by the battery.
 
 Every scenario's exit code is its verdict (`zb.run`); this only sequences them, keeps
 the per-scenario log, and fails if any failed. Env: `.env.bridge` sourced,
@@ -48,6 +49,7 @@ GROUPS = {
         "tenant_writes": ("none",   "RLS + tenant stamping on the write path"),
         "guards":        ("none",   "version/delete write guards"),
         "generations":   ("none",   "zebridge_generations contract"),
+        "unit_tests":    ("none",   "the harness's own unit tests (test_*.py): the known-defect exit codes, one client process per replica, the owns guard, the ingress trace, archive.py's wiring"),
         "envcheck":      ("none",   ".env.bridge vs .env.admin"),
         "pubname":       ("none",   "the publication is named, never defaulted"),
         "abi":           ("none",   "libzb's exported functions and connect options against libzb/abi.json: a change must bump the version hosts check"),
@@ -146,6 +148,9 @@ GROUPS = {
         "nats_power_loss": ("none", "NATS loses the writes it acknowledged since its last fsync (store restored to a copy): the bridge's confirm hold keeps the slot behind, the replay restores them, and every client (libzb and zb-client-ts) equals PostgreSQL: online, offline, fresh, just seeded, idle past another table's messages, seeding from a surviving manifest; private stack"),
         "tail_restart": ("none", "libzb and zb-client-ts keep their tail consumers in NATS's memory (mem_storage), and a NATS restart, which forgets them, costs no row; private stack"),
         "enroll_pool": ("none", "/enroll and /renew on pooled writer connections: one connection for sequential renewals, at most 32 for a burst and none after a minute; a killed connection is not an error; revoked, purged, unmapped and unknown keys refused at the next request; a lock held too long is a 503 that leaves the invite unspent, not a 403; one code redeemed once by a burst; fewer permits under an old writer limit of 20; disposable PostgreSQL database and NATS"),
+        "consumer_limit": ("none", "a snapshot stream at NATS's consumer limit: libzb and zb-client-ts ask a handful of times, leave a handful of consumers, and seed once there is room; private stack"),
+        "leaf_fence": ("none", "a fence taken from a seeding leaf's chain, by libzb and zb-client-ts; a leaf whose objects are missing or whose manifest is stale sends the client to the hub's chain; private hub and leaf"),
+        "delta_revalidate": ("none", "a reconnecting client checks the manifest it applies, not only the one it chose: a base published in between is refused and the CDC replayed (libzb, zb-client-ts); a bare nats-server"),
         "idle_check": ("none", "a message NATS stores between an idle client's two questions (what waits for me? where does the stream end?) is applied, not taken for a redelivery, by libzb and zb-client-ts; a stream carrying only other tables' messages still moves the position; private stack and fault libzb"),
         "seed_boundaries": ("none", "an open transaction crosses a snapshot cut; after a plain full commits, both clients replay the next update and delete and match PostgreSQL on the original anchor; private stack and fault libzb"),
         "tenant_notice": ("bridge", "the membership notice: a tenant added in PostgreSQL reaches the principal on mutation_ack.<principal>.tenants once its key holds it; a bridge stopped between the key and the notice (fault build, ZB_TEST_TENANT_NOTICE_EXIT) replays the roster row at its restart and the notice reaches the same, never-dropped connection; compose dev stack (ZB_NATS_CONTAINER)"),
@@ -212,6 +217,9 @@ GROUPS = {
     "known_red": {
     },
     "manual": {
+        "recreate_recovery": ("none", "before a release: the recovery model, one private stack per check (--check N, 1 to 20; several need the fault builds of libzb and the bridge); many minutes"),
+        "soak_smoke": ("none", "before a storm/soak.py run: the soak on a private stack in minutes; a replica that lost rows is caught"),
+        "ramp_smoke": ("none", "before a storm/ramp.py run: 110 clients on a private stack, a cut, a replica that lost rows, a guard that stops the run"),
         "ingress_baseline": ("none", "paused-consumer backlog baseline, 1/10/100/500 connected publishers and 1/8 ingress lanes; three rounds, optional diagnostic binary and mixed traffic; requires --log-dir, see --help"),
         "firehose_topology": ("none", "the firehose with N TLS consumers attached, topology 2 (TLS on nats-server, bridge tls://) vs topology 1 (plain nats-server, HAProxy terminates the clients' TLS): chain margin, cuts, CPU per process (§10gb); ~10 min"),
         "firehose_tls":  ("none",   "the §10eu firehose isolated, plain vs TLS: does the producer keep its chain on a pruning CDC stream (margin sampled every second, early cuts, fallen cuts, build and upload times)? §10ga; ~10 min, stop other bridges first; --runs transport:index:defer:async picks each run (§10gd–§10gf), --preload static rows, --verify seeds the final chain in Python and compares with PostgreSQL; reports RSS, slot lag, WAL written (§10gg)"),
