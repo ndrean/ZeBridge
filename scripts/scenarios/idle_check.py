@@ -68,6 +68,9 @@ async def main():
                 (tmp / f"{w}.creds").write_text(mint_client(keys["SK_CLIENT_SEED"], account, w, "soak"))
                 s.sql(f"INSERT INTO zebridge_user_tenants VALUES ('{w}', 'soak')")
             await mapped(s, NAMES)
+            # The rows written before the mapping are in the chain alone, and a client held at its first idle check
+            # does not look for one again: it must find it when it opens.
+            await s.wait_log("bridge", "for 'soak'/'storm_items'")
             for w, args in (("libzb", [sys.executable, "-c", LIBZB]),
                             ("ts", ["node", "--experimental-strip-types", str(zb.ROOT / "scripts/scenarios/fence_client.mts")])):
                 s.spawn(w, [*args, s.url, str(tmp / f"{w}.creds"), str(tmp / f"{w}.db"), w, "storm_items"],
