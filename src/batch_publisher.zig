@@ -9,6 +9,7 @@ const c = c_imports.c;
 const utils = @import("utils.zig");
 const nats = @import("nats");
 const nats_publisher = @import("nats_publisher.zig");
+const publish_retries = nats_publisher.publish_retries;
 const msgpack = @import("msgpack");
 const pgoutput = @import("pgoutput.zig");
 const SPSCQueue = @import("spsc_queue.zig").SPSCQueue;
@@ -1039,13 +1040,13 @@ pub const BatchPublisher = struct {
     /// divided by `bridge_nats_publishes_total` is the mean ack wait — the number that
     /// decides whether pipelining the flush thread is worth building at all. Debug-logged
     /// per call for a live look; aggregated on /metrics either way.
-    fn timedPublish(self: *BatchPublisher, subject: []const u8, msg_id: ?[]const u8, data: []const u8) !void {
+    fn timedPublish(self: *BatchPublisher, subject: []const u8, msg_id: ?[]const u8, data: []const u8, retries: u32) !void {
         const t0 = utils.nanoTimestamp();
         // Name the subject when the publish itself fails: `NoStreamResponse` says only
         // "nobody answered", and without the subject an operator cannot tell whether a
         // stream is missing, a bucket was wiped, or one subject in a mixed batch is
         // unrouted (diagnosed the hard way 2026-09-17).
-        self.publisher.publish(subject, msg_id, data) catch |err| {
+        self.publisher.publishRetrying(subject, msg_id, data, retries) catch |err| {
             // A tenant subject with no stream: publishSubjectGroup decides (skip, or say
             // it), so a tenant nobody is mapped to yet does not log once per event.
             const tenant_503 = err == error.NoStreamResponse and
@@ -1107,7 +1108,7 @@ pub const BatchPublisher = struct {
 
                     const msg_id = event.getMsgId();
 
-                    try self.timedPublish(event.getSubject(), msg_id, raw_json);
+                    try self.timedPublish(event.getSubject(), msg_id, raw_json, publish_retries);
                     self.noteMembers(event.getSubject(), raw_json);
                     try self.noticeMembership(event.getSubject(), msg_id);
                     // §1.7's undercount, resolved sideways: SCHEMA events get their own
@@ -1308,7 +1309,10 @@ pub const BatchPublisher = struct {
     /// exposition comment).
     fn publishSubjectGroup(self: *BatchPublisher, indices: []usize) !void {
         const eg = try self.encodeGroup(indices);
-        self.timedPublish(eg.subject, eg.msg_id, eg.payload) catch |err| {
+        // Nobody is mapped to the tenant: no stream is the expected answer, asked once. The
+        // library's retries held every tenant's events 0.5 s for each such group.
+        const retries = if (self.unmappedTenant(eg.subject)) 0 else publish_retries;
+        self.timedPublish(eg.subject, eg.msg_id, eg.payload, retries) catch |err| {
             if (err == error.NoStreamResponse) {
                 if (self.skipIfStreamless(eg.subject, eg.count)) return;
                 log.err("❌ publish to '{s}' failed: no stream takes this subject", .{eg.subject});
@@ -1368,7 +1372,7 @@ pub const BatchPublisher = struct {
         const notice = std.fmt.bufPrint(&subject_buf, "{s}.{s}.tenants", .{ routing.notice_prefix, principal }) catch return;
         var id_buf: [320]u8 = undefined;
         const id: ?[]const u8 = if (kv_msg_id) |k| (std.fmt.bufPrint(&id_buf, "tenants-{s}", .{k}) catch null) else null;
-        try self.timedPublish(notice, id, "{\"status\":\"tenants\"}");
+        try self.timedPublish(notice, id, "{\"status\":\"tenants\"}", publish_retries);
         log.info("📣 '{s}': membership changed — notice on {s}", .{ principal, notice });
     }
 
@@ -1396,6 +1400,13 @@ pub const BatchPublisher = struct {
         const key = try ma.dupe(u8, principal);
         const gop = try self.members.getOrPut(self.allocator, key);
         gop.value_ptr.* = parsed;
+    }
+
+    /// Whether `subject` belongs to a tenant that nobody is mapped to.
+    fn unmappedTenant(self: *BatchPublisher, subject: []const u8) bool {
+        const routing = self.tenant_routing orelse return false;
+        const tenant = routing.tenantOf(subject) orelse return false;
+        return !self.tenantHasMembers(tenant);
     }
 
     /// Whether some principal is mapped to `tenant`, as of the rows published so far.
