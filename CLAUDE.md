@@ -138,6 +138,8 @@ ordinary build carries a hook.
 - Comments here explain _why_ and cite `NOTES.md` sections; match the density and idiom of the surrounding file. Each
   behaviour fix gets a regression test that **fails without the fix** (prove it: restore the old code, or mutate the fix).
 - A claim about recovery is only done when a scenario passes live, not only the unit tests.
+- Keep the "Problem log" at the end of `NOTES.md` up to date, each day or whenever something starts: what we did, found and fixed, and
+  the evidence, one line each. Big runs, changed settings and what is left to do have their own tables there.
 - Documentation follows one-fact-one-file: put a fact in the document that owns it and link from elsewhere.
 - Use `git ls-remote origin <branch>` to confirm a push; a clone that fetches only `main` shows no upstream for other
   branches — add `remote.origin.fetch` for the branch and `git branch -u origin/<branch>`.
