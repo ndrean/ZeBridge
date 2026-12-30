@@ -189,6 +189,10 @@ pub const EventProcessor = struct {
     writer_role: ?[]const u8,
     /// Rows dropped before publication, by table and reason (`/metrics`, `/status`, `--diagnose`).
     drops: *Drops.Registry,
+    /// The connection `hasRevokedKey` asks on, kept from one new mapping to the next and
+    /// closed once unused (`closeIdleLookup`). The replication loop's alone.
+    lookup_conn: ?*c.PGconn = null,
+    lookup_used_s: i64 = 0,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -227,6 +231,7 @@ pub const EventProcessor = struct {
 
     /// The roster's strings; everything else the processor points at is owned by `main`.
     pub fn deinit(self: *EventProcessor) void {
+        self.closeLookup();
         var it = self.roster.iterator();
         while (it.next()) |e| {
             for (e.value_ptr.items) |t| self.allocator.free(t);
@@ -1217,17 +1222,41 @@ pub const EventProcessor = struct {
     /// to an invite. True when the question cannot be asked: keeping a ban that should
     /// have gone costs a wait until it ages out; lifting one that should stay reopens a
     /// revoked device.
+    ///
+    /// On a kept connection: this runs in the replication loop, once per enrollment, and
+    /// everyone's rows wait behind it. With a dial each time, a remote PostgreSQL got about six
+    /// mappings a second out of it while 4,000 clients enrolled at eleven (2026-12-29). Only
+    /// the connection is kept, never an answer; one that died in between is replaced once.
     fn hasRevokedKey(self: *EventProcessor, arena: std.mem.Allocator, principal: []const u8) bool {
-        var standard_pg_config = self.pg_config.*;
-        standard_pg_config.replication = false;
-        const conn = pg_conn.connect(arena, standard_pg_config) catch return true;
-        defer c.PQfinish(conn);
         const p_z = arena.dupeSentinel(u8, principal, 0) catch return true;
         const params = [_]?[*:0]const u8{p_z.ptr};
-        const res = c.PQexecParams(conn, "SELECT EXISTS (SELECT 1 FROM public.zebridge_principal_keys WHERE principal = $1 AND revoked_at IS NOT NULL)::text", 1, null, &params, null, null, 0);
-        defer c.PQclear(res);
-        if (c.PQresultStatus(res) != c.PGRES_TUPLES_OK or c.PQntuples(res) != 1) return true;
-        return std.mem.eql(u8, std.mem.span(c.PQgetvalue(res, 0, 0)), "true");
+        while (true) {
+            const kept = self.lookup_conn != null;
+            if (!kept) {
+                var standard_pg_config = self.pg_config.*;
+                standard_pg_config.replication = false;
+                self.lookup_conn = pg_conn.connect(arena, standard_pg_config) catch return true;
+            }
+            const res = c.PQexecParams(self.lookup_conn, "SELECT EXISTS (SELECT 1 FROM public.zebridge_principal_keys WHERE principal = $1 AND revoked_at IS NOT NULL)::text", 1, null, &params, null, null, 0);
+            defer c.PQclear(res);
+            if (c.PQresultStatus(res) == c.PGRES_TUPLES_OK and c.PQntuples(res) == 1) {
+                self.lookup_used_s = utils.nowUnix();
+                return std.mem.eql(u8, std.mem.span(c.PQgetvalue(res, 0, 0)), "true");
+            }
+            self.closeLookup();
+            if (!kept) return true;
+        }
+    }
+
+    fn closeLookup(self: *EventProcessor) void {
+        if (self.lookup_conn) |conn| c.PQfinish(conn);
+        self.lookup_conn = null;
+    }
+
+    /// From the replication loop, now and then: a connection left idle for long may be dead
+    /// without saying so, and the next enrollment would wait on it.
+    pub fn closeIdleLookup(self: *EventProcessor) void {
+        if (utils.nowUnix() - self.lookup_used_s >= Config.Http.enroll_pg_idle_seconds) self.closeLookup();
     }
 
     /// §10jj, the boot side of `liftRevoked`: a principal re-mapped while this bridge was

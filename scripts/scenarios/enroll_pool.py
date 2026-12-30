@@ -15,6 +15,9 @@ requests, so this checks what a kept connection could get wrong, on a private st
      whatever the number of simultaneous attempts
   E. a writer role still limited to 20 (an older init SQL): the bridge serves 18 at once and
      says so
+  F. the bridge's own question about each new mapping (has this principal a revoked key?),
+     asked in the replication loop: 100 mappings on one connection, not 100; that connection
+     killed, the next mapping is published and a revoked principal's ban is still not lifted
 
 Usage:  python scripts/scenarios/enroll_pool.py
 Needs a PostgreSQL superuser at 127.0.0.1:${ZB_TEST_PG_PORT:-5432}, with max_connections of
@@ -133,6 +136,32 @@ def run(stack):
     got = at_once(PERMITS, lambda _: get(stack, "/enroll", code="enroll-pool-000001", user_pubkey=key[1])[0])
     check(sorted(got) == [200] + [403] * (PERMITS - 1), f"then {PERMITS} attempts at once redeem it once: {({c: got.count(c) for c in set(got)})}")
     check(renew(stack, key)[0] == 200, "the enrolled key renews")
+
+    note("F. one connection for the mappings")
+    sessions = lambda: int(stack.sql(f"SELECT pg_stat_get_db_sessions(oid) FROM pg_database WHERE datname = '{stack.name}'"))
+    logged = lambda: open(stack.log(label), errors="replace").read()
+
+    def mapped(prefix, n):
+        t = time.monotonic()
+        while logged().count(f"published to KV: '{prefix}") < n and time.monotonic() - t < 60: time.sleep(.1)
+        return logged().count(f"published to KV: '{prefix}") >= n, time.monotonic() - t
+    time.sleep(2); before = sessions()
+    stack.sql("INSERT INTO zebridge_user_tenants (principal, tenant_id) SELECT 'fleet-' || i, 'acme' FROM generate_series(1, 100) i")
+    done, took = mapped("fleet-", 100)
+    time.sleep(2); opened = sessions() - before
+    check(done and opened < 40, f"100 mappings through the replication loop in {took:.1f} s; {opened} sessions opened in the database, everyone's included")
+    stack.sql(f"SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE datname = '{stack.name}' AND query LIKE '%revoked_at IS NOT NULL)::text' AND pid <> pg_backend_pid()")
+    stack.sql("DELETE FROM zebridge_user_tenants WHERE principal IN ('dev2', 'fleet-1')")
+    # The database refuses to map a revoked name again: the bridge's own check is for a row that got past it.
+    stack.sql("ALTER TABLE zebridge_user_tenants DISABLE TRIGGER zebridge_refuse_revoked_mapping_t;"
+              "INSERT INTO zebridge_user_tenants (principal, tenant_id) VALUES ('after-kill', 'acme'), ('dev2', 'acme'), ('fleet-1', 'acme');"
+              "ALTER TABLE zebridge_user_tenants ENABLE TRIGGER zebridge_refuse_revoked_mapping_t")
+    check(mapped("after-kill", 1)[0], "its connection killed: the next mapping is published")
+    t = time.monotonic()
+    while "'dev2' mapped again, but it has a revoked key" not in logged() and time.monotonic() - t < 20: time.sleep(.2)
+    check("'dev2' mapped again, but it has a revoked key" in logged(), "and a principal with a revoked key keeps its ban")
+    while "'fleet-1' mapped again — the ban" not in logged() and time.monotonic() - t < 20: time.sleep(.2)
+    check("'fleet-1' mapped again — the ban" in logged() and logged().count("but it has a revoked key") == 1, "nobody else does: fleet-1, unmapped and mapped again, has its ban lifted")
 
     note(f"A, the end: {IDLE_SECONDS} s unused")
     time.sleep(IDLE_SECONDS * 1.25 + 5)
