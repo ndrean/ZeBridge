@@ -251,7 +251,7 @@ async def archive_loop(cfg, nc, js, stream, manifest, rev, start, fetch, stop: a
                             return code
                     else:
                         manifest["covers_up_to"] = summary["last_seq"]
-                    code, rev = await commit(js, cfg, manifest, rev)
+                    code, rev = await commit(nc, js, cfg, manifest, rev)
                     if code:
                         return code
                     pos = summary["last_seq"]
@@ -266,7 +266,7 @@ async def archive_loop(cfg, nc, js, stream, manifest, rev, start, fetch, stop: a
                         say(f"⚠️ {layout.day_of(manifest['files'][part[0]])}: its {part[1] - part[0]} files stay as they are "
                             f"({type(e).__name__}: {e}); tried again at the next flush", flush=True)
                     else:
-                        code, rev = await commit(js, cfg, manifest, rev)
+                        code, rev = await commit(nc, js, cfg, manifest, rev)
                         if code:
                             return code
                 waiting_since = None
@@ -275,7 +275,7 @@ async def archive_loop(cfg, nc, js, stream, manifest, rev, start, fetch, stop: a
     return ExitCode.STOPPED
 
 
-async def commit(js, cfg, manifest, rev):
+async def commit(nc, js, cfg, manifest, rev):
     """Files first, manifest second, on the revision read: one writer per tenant."""
     import nats.js.errors
     try:
@@ -284,4 +284,9 @@ async def commit(js, cfg, manifest, rev):
         cfg.say(f"🔴 the manifest moved under this archiver (another one runs?): {e}", flush=True)
         return ExitCode.MANIFEST_MOVED, rev
     cfg.say(f"manifest: covers up to {manifest['covers_up_to']}, {len(manifest['files'])} file(s)", flush=True)
+    # One message, so nats-server's limit is the manifest's: past it no write succeeds, and readings expire unarchived.
+    size = len(json.dumps(manifest).encode())
+    if size > nc.max_payload / 2:
+        cfg.say(f"⚠️ the manifest is {size} bytes, over half of what nats-server accepts in one message ({nc.max_payload}): "
+                "raise max_payload before it is reached, or the archive stops", flush=True)
     return ExitCode.STOPPED, rev

@@ -31,6 +31,8 @@ nats-server and a local S3 (examples/16-archive, zb-archiver).
      starts and whichever goes on, the manifest is the same, every reading is still there once (one
      resent across two files too), and a day whose file is missing in S3 stops nothing: a warning,
      the new readings archived, the day's entries as they were;
+  O  a manifest over half of nats-server's max_payload: both archivers say so and go on, and
+     neither says it of a small one;
   K  the hosts of examples/16-archive/hosts — C, Go (cgo), Rust — each archive a tenant through
      libzbarchive (each is built here when its toolchain is on the PATH, skipped otherwise).
 
@@ -472,6 +474,21 @@ async def main(tmp):
             now, _ = await common.read_manifest(nc, t)
             check(f"N {run_one.__name__}, a day's file missing in S3: exit {code}, covers {now['covers_up_to']} of {head}, the day untouched",
                   code == 0 and now["covers_up_to"] == head and now["files"][:2] == m["files"] and "2 files stay as they are" in out)
+
+        # O ── a manifest near what one message may hold (a key the archivers do not know makes it big)
+        t = "bulky"
+        await common.ensure_for_tests(js, t)
+        await common.reset_tenant(js, t)
+        for i, run_one in enumerate((native_archiver, python_archiver), 1):
+            said = []
+            for note in (400_000, 600_000):
+                await nc.publish(f"sensors.{t}.s1.temp", json.dumps({"value": i, "ts_ms": T0 + note + i}).encode())
+                await nc.flush()
+                m, rev = await common.read_manifest(nc, t)
+                await common.write_manifest(js, t, {**(m or common.zb_archiver.layout.empty_manifest()), "note": "x" * note}, rev)
+                code, out, err = run_one(t)
+                said.append((code, "over half of what nats-server accepts" in out))
+            check(f"O {run_one.__name__}: silent under half of max_payload, a warning over it, archiving either way: {said}", said == [(0, False), (0, True)])
 
         # L ── the WebAssembly core
         wasm_parity()

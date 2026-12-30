@@ -445,6 +445,10 @@ pub const Archiver = struct {
         defer ack.deinit();
         rev.* = ack.value.seq;
         a.say(.info, "manifest: covers up to {d}, {d} file(s)", .{ manifest.coversUpTo(), manifest.fileCount() });
+        // One message, so nats-server's limit is the manifest's: past it no write succeeds, and readings expire unarchived.
+        const max = std.math.cast(u64, js.nc.server_info.max_payload) orelse 0;
+        if (max > 0 and text.len > max / 2)
+            a.say(.warn, "⚠️ the manifest is {d} bytes, over half of what nats-server accepts in one message ({d}): raise max_payload before it is reached, or the archive stops", .{ text.len, max });
         return .stopped;
     }
 };

@@ -35,7 +35,7 @@ class CoverageTests(unittest.IsolatedAsyncioTestCase):
             starts.append(start)
             return next(chunks, dict(messages=0, rows=0, first_seq=0, last_seq=0)), None
 
-        async def commit(_js, _cfg, current, rev):
+        async def commit(_nc, _js, _cfg, current, rev):
             if not commit_code:
                 saved.append(copy.deepcopy(current))
             return commit_code, (rev or 0) + 1
