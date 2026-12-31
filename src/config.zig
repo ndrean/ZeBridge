@@ -192,7 +192,7 @@ pub const Nats = struct {
     /// `CONFIRM_HOLD_MS`: how old a NATS-acknowledged position must be before the bridge confirms it to
     /// PostgreSQL (confirm_gate.zig). Above the nats-server's `sync_interval` (5 s in the generated conf),
     /// so a confirmed position is on NATS's disk and a power loss there is replayed from the slot.
-    pub const default_confirm_hold_ms: u64 = 6000;
+    pub const default_confirm_hold_ms: u64 = 15_000;
     pub const max_confirm_hold_ms: u64 = 600_000;
 
     /// Wait time between reconnection attempts (milliseconds).

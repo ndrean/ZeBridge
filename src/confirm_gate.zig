@@ -8,6 +8,9 @@
 //! (nats_power_loss.py). Confirmed only once older than the sync interval, a position is on NATS's disk,
 //! and the slot replays whatever NATS lost, in order.
 //!
+//! The hold counts only while NATS answers: `release` is given the last moment NATS is known to have been up
+//! on an unbroken connection, not the time. After an outage the time alone would confirm what NATS lost.
+//!
 //! Hold 0 confirms at once (the behaviour before this gate). The cost of a hold is that much more WAL
 //! retained, and that much more replayed after a restart; the replay is stored again, whole (`EventProcessor.newSession`).
 
@@ -44,6 +47,11 @@ pub const ConfirmGate = struct {
         self.len += 1;
     }
 
+    /// Nothing offered so far counts any more: a new replication session starts from the slot.
+    pub fn reset(self: *ConfirmGate) void {
+        self.* = .{ .hold_ms = self.hold_ms };
+    }
+
     /// The newest offered position at least `hold_ms` old; it never goes down.
     pub fn release(self: *ConfirmGate, now_ms: i64) u64 {
         while (self.len > 0 and now_ms - self.samples[self.head].at_ms >= self.hold_ms) {
@@ -71,6 +79,17 @@ test "confirm gate: a position is released only once it is hold_ms old" {
     try testing.expectEqual(@as(u64, 200), g.release(9000));
     g.offer(150, 9000); // behind what was offered: ignored, released never goes down
     try testing.expectEqual(@as(u64, 200), g.release(20000));
+}
+
+test "confirm gate: after a reset nothing offered before is released, and a lower position is" {
+    var g = ConfirmGate.init(1000);
+    g.offer(500, 0);
+    try testing.expectEqual(@as(u64, 500), g.release(1000));
+    g.offer(600, 1000);
+    g.reset(); // PostgreSQL may have moved to a server that is behind
+    try testing.expectEqual(@as(u64, 0), g.release(9000));
+    g.offer(400, 9000);
+    try testing.expectEqual(@as(u64, 400), g.release(10000));
 }
 
 test "confirm gate: hold 0 releases at once" {

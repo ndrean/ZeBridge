@@ -75,7 +75,7 @@
   notify: Restart nats
 
 # A conf from before the bridge wrote it keeps nats-server's 2 minutes between flushes: a
-# power loss then loses more than the bridge's CONFIRM_HOLD_MS (6 s) can have replayed.
+# power loss then loses more than the bridge's CONFIRM_HOLD_MS (15 s) can have replayed.
 - name: Flush to disk every 5 s
   ansible.builtin.replace:
     path: /etc/zebridge/nats-server.conf

@@ -147,7 +147,7 @@ const usage =
     \\                        deployment that has also raised NATS's own max_payload.
     \\                        Per instance, like BASE_BUF itself — no rebuild needed.
     \\  RING_BUFFER_COUNT     Ring buffer slots (1024-1048576)
-    \\  CONFIRM_HOLD_MS       Confirm a position to PostgreSQL once NATS acknowledged it this long ago (default 6000; above nats-server's sync_interval)
+    \\  CONFIRM_HOLD_MS       Confirm a position to PostgreSQL once NATS acknowledged it this long ago (default 15000; well above nats-server's sync_interval)
     \\  MAX_COLUMNS           Columns one CDC event can carry (8-1600). Unset (default):
     \\                        auto-detected at boot from the widest monitored table,
     \\                        rounded up for migration headroom. Set only to override.

@@ -246,6 +246,7 @@ services:
       retries: 20
     volumes:
       - pg-data:/var/lib/postgresql
+    stop_grace_period: 40s   # a clean stop waits for the bridge to confirm, CONFIRM_HOLD_MS (15 s) after the last change
     restart: unless-stopped
 
   # The roles, functions and publication, from the bridge's own `--init-sql`, at every
