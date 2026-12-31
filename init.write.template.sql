@@ -1082,11 +1082,9 @@ $$ LANGUAGE plpgsql;
 --   • 'zb_sweeper' is spelled here, matching the tombstone guard's carve-out above. An
 --     operator running a renamed SWEEPER_PRINCIPAL must adjust both — the audit takes
 --     the name as a parameter and will say so.
---   • Side effect, harmless: `zebridge_user_tenants` rides the publication, so the
---     bridge projects a `$KV.tenants.zb_sweeper` key like any other principal's. The
---     bucket holds ONE bare tenant string per principal, so for a many-tenant principal
---     like the sweeper it just shows whichever mapping was written last — meaningless,
---     and inert: the sweeper is not a NATS client and nothing resolves that key.
+--   • `zebridge_user_tenants` rides the publication, and the bridge publishes each
+--     principal's tenants in `$KV.tenants.<principal>`. Not this one's: the sweeper is
+--     not a NATS client, and a list of every tenant outgrows one event.
 --
 -- What this does NOT cover: a tenant that exists only as data (rows inserted by an admin
 -- with a tenant_id nobody is mapped to). No mapping insert ever happens, so no trigger

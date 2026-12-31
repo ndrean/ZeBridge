@@ -144,6 +144,9 @@ pub const EventProcessor = struct {
     /// §10js: set when a mapping names a tenant the topology does not list; read and
     /// cleared by the replication loop (`takeNewTenant`), which reloads the catalogue.
     new_tenant_seen: bool = false,
+    /// The tenants whose streams were found or made in NATS: what a new mapping need not ask NATS about.
+    /// Filled at boot, then one tenant at a time; emptied when NATS was away. Replication thread only.
+    streams_ready: std.StringHashMapUnmanaged(void) = .empty,
     batch_publisher: *batch_publisher.BatchPublisher,
     /// The shared NATS publisher, for the DROP-prune below. Optional and assigned
     /// after construction (bridge.zig), because the publisher outlives this struct
@@ -241,6 +244,41 @@ pub const EventProcessor = struct {
             self.allocator.free(e.key_ptr.*);
         }
         self.roster.deinit(self.allocator);
+        self.forgetStreams();
+        self.streams_ready.deinit(self.allocator);
+    }
+
+    /// The sweeper's principal, mapped to EVERY tenant by a trigger (`zebridge_sweeper_autogrant`). It works in
+    /// PostgreSQL and is no NATS client: nothing reads its tenant set, and that set, one event long, outgrew the
+    /// event buffer at a few hundred tenants, which stopped the bridge at every start. It is no member either: a
+    /// tenant with nobody else has nobody to read it.
+    pub const sweeper_principal = "zb_sweeper";
+
+    pub fn noteStreams(self: *EventProcessor, tenant: []const u8) !void {
+        const gop = try self.streams_ready.getOrPut(self.allocator, tenant);
+        if (gop.found_existing) return;
+        gop.key_ptr.* = self.allocator.dupe(u8, tenant) catch |err| {
+            self.streams_ready.removeByPtr(gop.key_ptr);
+            return err;
+        };
+    }
+
+    fn forgetStream(self: *EventProcessor, tenant: []const u8) void {
+        if (self.streams_ready.fetchRemove(tenant)) |kv| self.allocator.free(kv.key);
+    }
+
+    /// NATS was away and may have lost streams: every tenant is asked about again at the next new mapping.
+    pub fn forgetStreams(self: *EventProcessor) void {
+        var it = self.streams_ready.keyIterator();
+        while (it.next()) |k| self.allocator.free(k.*);
+        self.streams_ready.clearRetainingCapacity();
+    }
+
+    /// The topology's tenants not known to have their streams.
+    pub fn tenantsWithoutStreams(self: *EventProcessor, arena: std.mem.Allocator) ![]const []const u8 {
+        var list: std.ArrayList([]const u8) = .empty;
+        for (self.topology.tenants) |t| if (!self.streams_ready.contains(t)) try list.append(arena, t);
+        return list.toOwnedSlice(arena);
     }
 
     /// Run preflight's version-column report for one table, on its own connection.
@@ -2260,16 +2298,11 @@ pub const EventProcessor = struct {
         wal_end: u64,
     ) !?u32 {
         const row = try rosterRow(arena, rel, tuple_data, self.types) orelse return null;
-        // §10js: a tenant the topology does not list yet is born with this row — its
-        // CDC_<tenant> stream does not exist. The caller turns this into a catalogue
+        // §10js: a tenant not known to have its streams is born with this row — its
+        // CDC_<tenant> stream may not exist. The caller turns this into a catalogue
         // reload, which re-reads the tenants from the data and reconciles the streams.
         if (!std.mem.eql(u8, row.tenant, self.topology.open_tenant)) {
-            var known = false;
-            for (self.topology.tenants) |t| if (std.mem.eql(u8, t, row.tenant)) {
-                known = true;
-                break;
-            };
-            if (!known) {
+            if (!self.streams_ready.contains(row.tenant)) {
                 self.new_tenant_seen = true;
                 log.info("🆕 tenant '{s}' is new (first mapping: '{s}') — reconciling its stream", .{ row.tenant, row.principal });
             } else if (self.tenantMembers(row.tenant) == 0) {
@@ -2278,10 +2311,12 @@ pub const EventProcessor = struct {
                 // create-when-missing makes it again, a stream still there is unchanged.
                 // Without this its first member again found no stream, and its rows
                 // stopped the bridge until a restart recreated it.
+                self.forgetStream(row.tenant);
                 self.new_tenant_seen = true;
                 log.info("🆕 tenant '{s}' has a member again ('{s}') after none — reconciling its stream", .{ row.tenant, row.principal });
             }
         }
+        if (std.mem.eql(u8, row.principal, sweeper_principal)) return null;
         const first = self.rosterLen(row.principal) == 0;
         try self.rosterAdd(row.principal, row.tenant);
         // §10jj: none → one is a re-grant when the principal was revoked; lift its ban.
@@ -2304,6 +2339,7 @@ pub const EventProcessor = struct {
         revoke_when_empty: bool,
     ) !?u32 {
         const row = try rosterRow(arena, rel, tuple_data, self.types) orelse return null;
+        if (std.mem.eql(u8, row.principal, sweeper_principal)) return null; // no key to purge, no ban to publish
         self.rosterRemove(row.principal, row.tenant);
         if (self.rosterLen(row.principal) > 0) {
             const slot_idx = try self.packRosterSet(arena, row.principal, rel.relation_id, wal_end);
@@ -2402,7 +2438,18 @@ pub const EventProcessor = struct {
         const msg_id = try std.fmt.allocPrint(arena, "tenant-{s}-{d}", .{ principal, wal_end });
         var cols: std.ArrayList(pgoutput.Column) = .empty;
         try cols.append(arena, .{ .name = "tenants", .value = .{ .text = value } });
-        return try self.acquireAndFillSlot(kv_subject, principal, "TENANT", msg_id, relation_id, cols, wal_end);
+        return self.acquireAndFillSlot(kv_subject, principal, "TENANT", msg_id, relation_id, cols, wal_end) catch |err| {
+            if (err != error.RowTooLarge) return err;
+            return self.oversizedRoster(arena, principal, tenants.len, value.len, relation_id, wal_end);
+        };
+    }
+
+    /// A tenant set too long for one event. The bridge goes on: the row is in the slot, so stopping here stops
+    /// every restart too. The note it sends instead does not parse, which the publisher answers by counting every
+    /// tenant as mapped (`setMembers`): no row is skipped as a tenant's that nobody reads.
+    fn oversizedRoster(self: *EventProcessor, arena: std.mem.Allocator, principal: []const u8, n: usize, bytes: usize, relation_id: u32, wal_end: u64) !u32 {
+        log.err("🔴 '{s}' is mapped to {d} tenants: the list ({d} bytes) does not fit one event and is NOT published — its devices keep the last one they read. Raise BASE_BUF, or map it to fewer tenants", .{ principal, n, bytes });
+        return self.packRosterNote(arena, principal, "too long", relation_id, wal_end);
     }
 
     fn tenantBootPause(comptime gate: [:0]const u8, principal: ?[]const u8) void {
@@ -2447,7 +2494,7 @@ pub const EventProcessor = struct {
             return;
         }
 
-        const result = c.PQexec(conn, "SELECT principal, tenant_id FROM public.zebridge_user_tenants ORDER BY principal");
+        const result = c.PQexec(conn, "SELECT principal, tenant_id FROM public.zebridge_user_tenants WHERE principal <> '" ++ sweeper_principal ++ "' ORDER BY principal");
         defer c.PQclear(result);
         if (c.PQresultStatus(result) != c.PGRES_TUPLES_OK) {
             log.warn("⚠️ Failed to query zebridge_user_tenants for boot backfill: {s}", .{c.PQerrorMessage(conn)});
@@ -2505,7 +2552,11 @@ pub const EventProcessor = struct {
             if (e.value_ptr.items.len == 0) continue;
             if (same.contains(e.key_ptr.*)) {
                 const value = try Topology.tenantsValue(arena, e.value_ptr.items);
-                try self.releaseSlotToQueue(try self.packRosterNote(arena, e.key_ptr.*, value, 0, boot_lsn));
+                const slot_idx = self.packRosterNote(arena, e.key_ptr.*, value, 0, boot_lsn) catch |err| switch (err) {
+                    error.RowTooLarge => try self.oversizedRoster(arena, e.key_ptr.*, e.value_ptr.items.len, value.len, 0, boot_lsn),
+                    else => return err,
+                };
+                try self.releaseSlotToQueue(slot_idx);
                 unchanged += 1;
                 continue;
             }
@@ -2549,7 +2600,8 @@ pub const EventProcessor = struct {
                             log.warn("cannot verify tenant membership for '{s}': {s}", .{ key, c.PQerrorMessage(conn) });
                             continue;
                         }
-                        if (c.PQntuples(current) != 0) continue;
+                        // The sweeper's, from a bridge that still published it.
+                        if (c.PQntuples(current) != 0 and !std.mem.eql(u8, key, sweeper_principal)) continue;
                         tenantBootPause("ZB_TEST_TENANT_BEFORE_PURGE", key);
                         purgeKeyAt(arena, js, &kv, key, entry.revision) catch |err| {
                             if (err != error.StreamWrongLastSequence) log.warn("cannot reconcile tenant key '{s}': {s}", .{ key, @errorName(err) });
@@ -3357,6 +3409,30 @@ test "baseBufFor: the smallest buffer that holds the descriptor behind its colum
     try std.testing.expectEqual(@as(u6, 12), EventProcessor.baseBufFor(2048 - "schema".len + 1));
     // charge_points' 4,221-byte DDL descriptor on Supabase: 8 KB.
     try std.testing.expectEqual(@as(u6, 13), EventProcessor.baseBufFor(4221));
+}
+
+test "streams_ready: only the tenants not known yet are asked about, all of them once NATS was away" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var topo = Topology.Topology.for_tests;
+    topo.tenants = &.{ "acme", "beta", "globex" };
+    var ep: EventProcessor = undefined;
+    ep.allocator = std.testing.allocator;
+    ep.topology = &topo;
+    ep.streams_ready = .empty;
+    defer ep.streams_ready.deinit(std.testing.allocator);
+
+    try std.testing.expectEqual(@as(usize, 3), (try ep.tenantsWithoutStreams(a)).len);
+    for ([_][]const u8{ "acme", "beta", "acme" }) |t| try ep.noteStreams(t);
+    const left = try ep.tenantsWithoutStreams(a);
+    try std.testing.expectEqual(@as(usize, 1), left.len);
+    try std.testing.expectEqualStrings("globex", left[0]);
+    ep.forgetStream("beta");
+    ep.forgetStream("nobody");
+    try std.testing.expectEqual(@as(usize, 2), (try ep.tenantsWithoutStreams(a)).len);
+    ep.forgetStreams();
+    try std.testing.expectEqual(@as(usize, 3), (try ep.tenantsWithoutStreams(a)).len);
 }
 
 test "write contract publishes only the configured, present tiebreak column" {
