@@ -59,6 +59,9 @@ const openConfigured = (dbName: string): Database.Database => {
     // NORMAL in WAL mode stays consistent through a crash and may lose the last
     // transactions, which a replica re-fetches from the stream.
     db.pragma('synchronous = NORMAL');
+    // Apple's fsync leaves data in the drive's cache; this asks for the real flush, at
+    // checkpoints and in a `synced` transaction. No effect elsewhere.
+    db.pragma('fullfsync = 1');
     db.pragma('wal_autocheckpoint = 10000');
     // better-sqlite3 already defaults this ON, which is exactly why it is spelled
     // out: an invariant that holds by a dependency's default is one upgrade away
@@ -144,11 +147,14 @@ export const nodeStorage: StorageFactory = (dbName) => {
     readOnly,
     // better-sqlite3's own .transaction() is synchronous-only; the core's apply
     // paths are async. One connection, sequential use → manual BEGIN/COMMIT.
-    transaction: (fn) => {
+    transaction: (fn, synced) => {
       const run = queue.then(async () => {
-        await exec('BEGIN IMMEDIATE');
-        try { await fn(exec); await exec('COMMIT'); }
-        catch (e) { await exec('ROLLBACK'); throw e; }
+        if (synced) db.pragma('synchronous = FULL');
+        try {
+          await exec('BEGIN IMMEDIATE');
+          try { await fn(exec); await exec('COMMIT'); }
+          catch (e) { await exec('ROLLBACK'); throw e; }
+        } finally { if (synced) db.pragma('synchronous = NORMAL'); }
       });
       queue = run.catch(() => {});   // a failed transaction must not wedge the lane
       return run;

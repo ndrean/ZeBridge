@@ -167,8 +167,8 @@ test('a reconnect retries the existing cohort without opening another window', a
 });
 
 test('a CDC echo before its verdict does not swallow onVerdict: either order reports the write once', async () => {
-  // shared_record: alice's accepted doc write was CONFIRMED by its echo, which dropped the
-  // outbox row; the verdict then found nothing ("not from this session") and onVerdict never fired.
+  // The echo must not drop the outbox row: it can arrive while the COMMIT still waits for the
+  // synchronous standby, and after a failover this copy may be the only one.
   const version = '2026-11-01T00:00:00.000000Z';
   const settle = () => new Promise((r) => setTimeout(r, 20));
   for (const order of ['verdict, then echo', 'echo, then verdict']) {
@@ -183,7 +183,7 @@ test('a CDC echo before its verdict does not swallow onVerdict: either order rep
       c.pendingWrites.set('id0', { table: 'item', id: '0', at: Date.now(), version });
       const verdict = () => c.handleVerdict('mutation_ack.alice.id0', new TextEncoder().encode('{"status":"accepted"}'));
       const echo = async () => { c.confirmEcho('item', state, { data: { id: '0', updated_at: version } }); await settle(); };
-      if (order.startsWith('verdict')) { await verdict(); await echo(); } else { await echo(); await verdict(); }
+      if (order.startsWith('verdict')) { await verdict(); await echo(); } else { await echo(); assert.equal(f.db.prepare('SELECT count(*) AS n FROM _zebridge_outbox').get()!.n, 1, 'the echo keeps the outbox row'); await verdict(); }
       await settle();
       assert.equal(seen.length, 1, `${order}: ${seen.length} onVerdict call(s)`);
       assert.equal(seen[0].outcome, 'applied', order);
@@ -194,8 +194,6 @@ test('a CDC echo before its verdict does not swallow onVerdict: either order rep
 });
 
 test('an echo racing its verdict, then a duplicate verdict: onVerdict fires once', async () => {
-  // Both paths read the outbox before either deleted it: the verdict reported the write, the
-  // echo kept a description, and a duplicate verdict consumed it and reported again.
   const version = '2026-11-01T00:00:00.000000Z';
   const f = fixture(1), c = f.make();
   const seen: any[] = [];
@@ -493,8 +491,8 @@ test('outbox: the first write queued on a fresh PGlite replica does not wait on 
 });
 
 
-test('undo: an accepted middle write survives surrounding refusals and restart (verdict or echo)', async () => {
-  for (const restart of [false, true]) for (const reverse of [false, true]) for (const echo of [false, true]) {
+test('undo: an accepted middle write survives surrounding refusals and restart (its verdict)', async () => {
+  for (const restart of [false, true]) for (const reverse of [false, true]) {
     const dir = mkdtempSync(join(tmpdir(), 'zb-middle-'));
     const path = join(dir, 'r.sqlite3');
     let f = undoFixture(path);
@@ -504,17 +502,12 @@ test('undo: an accepted middle write survives surrounding refusals and restart (
     await f.write('b', 'p', 'UPDATE', 'x', 'title', 'B');
     await f.write('c', 'p', 'UPDATE', 'x', 'title', 'C');
     f.c.wakeOutbox = () => {};
-    if (echo) {
-      f.c.outboxWrite = async () => ({table: 'p', version: 'v', key: {id: 'x'}, columns: ['title']});
-      await f.c.settleByEcho('b', {table: 'p', version: 'v'});
-    } else {
-      // Through the verdict dispatch, as an `accepted` verdict arrives.
-      Object.assign(f.c, {config: {principal: 'alice'}, ackPrefix: () => 'mutation_ack', pendingWrites: new Map(), emitVerdict: () => {}});
-      await f.c.handleVerdict('mutation_ack.alice.b', new TextEncoder().encode('{"status":"accepted"}'));
-    }
+    // Through the verdict dispatch, as an `accepted` verdict arrives.
+    Object.assign(f.c, {config: {principal: 'alice'}, ackPrefix: () => 'mutation_ack', pendingWrites: new Map(), emitVerdict: () => {}});
+    await f.c.handleVerdict('mutation_ack.alice.b', new TextEncoder().encode('{"status":"accepted"}'));
     if (restart) { f.db.close(); f = undoFixture(path); }
     for (const mid of reverse ? ['c', 'a'] : ['a', 'c']) await f.c.revertOptimisticWrite(mid, 'restore');
-    assert.equal(f.title('x'), 'B', `restart=${restart}, reverse=${reverse}, echo=${echo}`);
+    assert.equal(f.title('x'), 'B', `restart=${restart}, reverse=${reverse}`);
     assert.equal(await f.c.undoing(), 0);
     assert.equal(f.db.prepare('SELECT count(*) AS n FROM _zebridge_undo').get()!.n, 0, 'settled history is reclaimed');
     await new Promise((r) => setTimeout(r, 10)); f.db.close(); rmSync(dir, {recursive: true, force: true});
@@ -759,20 +752,17 @@ test('undo: PGlite compares an array column in the engine\'s form', async () => 
 
 
 test('undo: accepted middle UPDATE survives an absent baseline and restart in both refusal orders', async () => {
-  for (const restart of [false,true]) for (const reverse of [false,true]) for (const echo of [false,true]) {
+  for (const restart of [false,true]) for (const reverse of [false,true]) {
     const dir=mkdtempSync(join(tmpdir(),'zb-absent-middle-')), path=join(dir,'r.sqlite3');
     let f=undoFixture(path); f.c.wakeOutbox=()=>{};
     try {
       await f.write('a','p','INSERT','x','title','A');
       await f.write('b','p','UPDATE','x','title','B');
       await f.write('c','p','UPDATE','x','title','C');
-      if (echo) {
-        f.c.outboxWrite=async()=>({table:'p',version:'v',key:{id:'x'},columns:['title']});
-        await f.c.settleByEcho('b',{table:'p',version:'v'});
-      } else await f.c.outboxDrop('b',true);
+      await f.c.outboxDrop('b',true);
       if(restart) { await new Promise(r=>setTimeout(r,10)); f.db.close(); f=undoFixture(path); }
       for(const mid of reverse?['c','a']:['a','c']) await f.c.revertOptimisticWrite(mid,'restore');
-      assert.equal(f.title('x'),'B',`absent base restart=${restart}, reverse=${reverse}, echo=${echo}`);
+      assert.equal(f.title('x'),'B',`absent base restart=${restart}, reverse=${reverse}`);
       assert.equal(await f.c.undoing(),0);
       assert.equal(f.db.prepare('SELECT count(*) n FROM _zebridge_outbox').get()!.n,0);
       assert.equal(f.db.prepare('SELECT count(*) n FROM _zebridge_undo').get()!.n,0);
@@ -1392,12 +1382,10 @@ test('ordering modes: every misuse refuses before anything is written, and names
   await refuses('self-dependency', () => f.write('p', 'INSERT', 'x', '2026-11-09T10:00:00.000001Z', { after: P }), /^after: a write cannot depend on itself/);
   assert.equal((f.db.prepare('SELECT attempts FROM _zebridge_outbox WHERE msg_id = ?').get(P) as any).attempts, 0, "P's own entry is untouched");
   assert.ok(f.c.pendingWrites.has(P), "P's session tracking survives the refusal");
-  // P's echo still settles it, as for any write in flight.
+  // P's echo still finds it, and leaves it for its verdict.
   f.c.confirmEcho('p', f.c.syncedTables.get('p'), { operation: 'INSERT', data: { id: 'x', title: '2026-11-09T10:00:00.000001Z' } });
-  assert.ok(!f.c.pendingWrites.has(P), 'its echo found it');
-  const gone = () => !f.db.prepare('SELECT 1 FROM _zebridge_outbox WHERE msg_id = ?').get(P);
-  for (let i = 0; i < 100 && !gone(); i++) await new Promise((r) => setTimeout(r, 10));
-  assert.ok(gone(), 'and settled it: the outbox entry is gone');
+  assert.ok(f.c.pendingWrites.get(P).echoed, 'its echo found it');
+  assert.ok(f.db.prepare('SELECT 1 FROM _zebridge_outbox WHERE msg_id = ?').get(P), 'the outbox keeps it until its verdict');
   f.db.close();
 });
 

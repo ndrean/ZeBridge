@@ -21,7 +21,9 @@ export interface Storage {
   /// (one worker, one queue), which is exactly why it went unstated until a
   /// second adapter appeared. If your driver does not serialize, wrap it (see
   /// node.ts).
-  transaction(fn: (tx: Exec) => Promise<void>): Promise<void>;
+  /// `synced`: on disk when it resolves, where the engine lets us ask (Node). For the user's own
+  /// writes, which exist nowhere else until the bridge answers.
+  transaction(fn: (tx: Exec) => Promise<void>, synced?: boolean): Promise<void>;
   deleteDatabaseFile(): Promise<void>;
   /// Close a persistent engine without deleting its replica (for reopening in another host).
   close?(): Promise<void>;

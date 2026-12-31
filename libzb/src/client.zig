@@ -6446,7 +6446,7 @@ pub const SyncClient = struct {
         try args.put(a, "op", .{ .string = op });
         try args.put(a, "version", .{ .string = version });
         // The ordering tail is the outbox itself: its newest ordered entry. An entry leaves
-        // only on a terminal verdict or its echo (the bridge evaluated it, and it evaluated
+        // only on a terminal verdict (the bridge evaluated it, and it evaluated
         // every write that entry named) or as `indeterminate` (reconciled, so a new write must
         // not depend on it). Read and inserted in this one call, single-threaded, so the link
         // is fixed when the write is made and survives restart with the entry.
@@ -6510,12 +6510,12 @@ pub const SyncClient = struct {
         const returned_id = try result_a.dupe(u8, msg_id);
         errdefer result_a.free(returned_id);
         var edit = LocalMutation{ .client = self, .arena = a, .table = table, .op = op, .key = key, .values = values, .version = version, .env = env, .state = st, .ordered = ordered, .predecessor = predecessor };
-        self.st.transaction(&edit, LocalMutation.store) catch |err| {
+        self.st.transactionSynced(&edit, LocalMutation.store) catch |err| {
             if (err != error.OptimisticApplyFailed) return err;
             // Some backends abort a transaction on a local constraint failure. Preserve
             // the existing wire-only submission, with a fresh transaction and stamp check.
             edit.optimistic = false;
-            try self.st.transaction(&edit, LocalMutation.store);
+            try self.st.transactionSynced(&edit, LocalMutation.store);
         };
         self.ledger_active = true;
         self.ledger_keys.include(self.a, table, row_id);
@@ -11484,6 +11484,26 @@ test "failed outbox insert rolls back stamp adoption and optimistic UPDATE acros
     try std.testing.expectEqualStrings("orig", try incTestTitle(&reopened, a));
     try std.testing.expectEqual(@as(usize, 0), (try incTestOutbox(&reopened, a)).len);
     try std.testing.expectEqual(@as(usize, 0), (try reopened.st.query(a, "SELECT * FROM _zbz_stamp", &.{})).len);
+}
+
+test "the user's own write is synced to disk, rows from the stream are not" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var conn = @import("nats").Connection.init(a, std.testing.io, .{});
+    defer conn.deinit();
+    var t: transport.Transport = undefined;
+    var cl = try orderTestClient(a, ":memory:", &conn, &t);
+    defer cl.st.close();
+    // The setting in force while the outbox row is written, seen from inside its transaction.
+    try cl.st.execSimple("CREATE TABLE seen (synchronous INTEGER)");
+    try cl.st.execSimple("CREATE TRIGGER look AFTER INSERT ON _zebridge_outbox BEGIN INSERT INTO seen SELECT synchronous FROM pragma_synchronous; END");
+    _ = try incTestWrite(&cl, a, "mine");
+    const seen = try cl.st.query(a, "SELECT synchronous FROM seen", &.{});
+    try std.testing.expectEqual(@as(usize, 1), seen.len);
+    try std.testing.expectEqual(@as(i64, 2), seen[0][0].integer); // FULL
+    const after = try cl.st.query(a, "SELECT synchronous FROM pragma_synchronous", &.{});
+    try std.testing.expectEqual(@as(i64, 1), after[0][0].integer); // NORMAL
 }
 
 test "reconnect hold: consumers re-open after a random part of the spread, never on the first connection" {

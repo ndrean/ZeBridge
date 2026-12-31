@@ -269,6 +269,7 @@ def main() -> int:
         for db in (lib_db, ts_db):
             shift_offset(db, +7200)
         before = (jwt_of(lib_db), jwt_of(ts_db))
+        time.sleep(1.1)   # a JWT's dates are whole seconds: one minted in the same second is the same JWT
         h = lib_open(lib_db, None)
         check("B. libzb", h != 0 and jwt_of(lib_db) != before[0] and abs(identity(lib_db)["clock_offset"]) <= 5,
               f"renewed and connected, offset back to {identity(lib_db).get('clock_offset')} s "

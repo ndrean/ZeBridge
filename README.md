@@ -404,6 +404,38 @@ Writable tables need deliberate choices about keys, versions, tenants and delete
 
 See [database schema requirements](SECURITY.md#13-postgresql-what-the-schema-must-satisfy), [migrations](MIGRATIONS.md), and [configuration and sizing](OPERATIONS.md#configuration).
 
+## The durability contract
+
+A write is never without an owner. Responsibility for it passes from the device to PostgreSQL, never to NATS, which only carries it.
+
+- **I₁, on the device.** Every mutation committed locally, and without a final verdict yet, can be recovered from the device's outbox.
+- **I₂, in PostgreSQL.** Every mutation with a final verdict has a durable receipt in PostgreSQL. If it was accepted, its effects and its receipt were committed together. Both are protected by the replication policy PostgreSQL is configured with, and so is a refusal: its outcome must survive a failover too.
+
+NATS can therefore lose a message, deliver it twice or be away for a while without breaking the contract, as long as both ends come back and the write is retried within the retention of the receipts (180 days).
+
+| Direction           | Recovered from       | Released when                                                                                          |
+| ------------------- | -------------------- | ------------------------------------------------------------------------------------------------------ |
+| PostgreSQL → device | PostgreSQL's WAL     | NATS acknowledged it, and a hold has passed ([power loss](OPERATIONS.md#a-power-loss-on-the-nats-machine)) |
+| Device → PostgreSQL | the device's outbox  | the final verdict arrives                                                                              |
+
+Three limits to the wording. A write refused for its table or its message ID (forbidden; invalid, expired or reused) is not executed and gets no receipt. `indeterminate` is final for the outbox and not for the outcome: the device then reads the result from the hub. And the outbox lives in the app's storage: deleting the app deletes it.
+
+What is defined, what is implemented and what has been tested under failure are three different things:
+
+| Requirement                                                   | Implemented                                      | Tested under failure                                                                          |
+| ------------------------------------------------------------- | ------------------------------------------------ | --------------------------------------------------------------------------------------------- |
+| The local change and its outbox entry commit together         | yes                                              | yes: unit tests (a refused insert, then a reopen)                                             |
+| The outbox keeps a write until its verdict                    | yes                                              | yes: `mutation_loss.py`, `outage_matrix.py`                                                   |
+| The outbox survives a power cut of the device                 | libzb, and Node: each local write is synced      | **no**: the setting is tested, not a real power cut                                           |
+| The same in a browser (OPFS, PGlite)                          | **not established**                              | **no**                                                                                        |
+| The write and its receipt commit together                     | yes                                              | yes: `receipt_faults.py`                                                                      |
+| A retry does not run twice                                    | yes                                              | yes: `mutation_loss.py`, `receipt_faults.py`                                                  |
+| NATS loses a write or a verdict it had stored                 | yes                                              | yes: `mutation_loss.py`                                                                       |
+| No verdict before the synchronous standby has the write       | yes, once PostgreSQL has one                     | yes: `sync_standby.py` (the wait cancelled, PostgreSQL crashed)                               |
+| An accepted write survives a failover to that standby         | PostgreSQL's part; **no deployment here sets it up** | **no**: no takeover has been played                                                       |
+
+The scenarios are in [`scripts/scenarios`](scripts/scenarios/README.md).
+
 ## Scaling and availability
 
 The supported architecture is offline-capable clients, optional regional seeding leaves, and **a single active hub** (PostgreSQL, NATS, the bridge, mutation admission and the sweeper) under supervised restart. It is not automatic high availability, and running duplicate containers would not make it one safely. Offline operation buys time; it does not remove the retention and storage limits below.

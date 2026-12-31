@@ -84,6 +84,8 @@ lists only what differs.
 
 - `decode_fatal.py` — a pgoutput message the bridge cannot decode stops it and the slot keeps the change; the same slot without the fault replays it (bridge fault build, hook `ZB_TEST_DECODE_FAIL`).
 
+- `mutation_loss.py` / `sync_standby.py` — the durability contract of client writes (README): NATS loses a write or its verdict and the device sends it again; no verdict before the synchronous standby has the write (needs Docker).
+
 - `scripts/scenarios/run.py {offline|live|owns|all}` sequences the groups; `--list` shows them.
 
 **Fault-hook builds.** Crash and timing points are compiled in only with `-Dtest-faults=true` (libzb) and exist as env

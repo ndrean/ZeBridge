@@ -228,6 +228,9 @@ pub const Storage = struct {
         // (the position rides the same transaction as the rows); ten thousand pages
         // between checkpoints bounds the WAL at ~40 MB.
         self.execSimple("PRAGMA synchronous = NORMAL;") catch {};
+        // Apple's fsync leaves data in the drive's cache; this asks for the real flush. It costs
+        // only where there is a sync: checkpoints, and `transactionSynced`. No effect elsewhere.
+        self.execSimple("PRAGMA fullfsync = 1;") catch {};
         self.execSimple("PRAGMA wal_autocheckpoint = 10000;") catch {};
         try self.execSimple("PRAGMA foreign_keys = ON;");
         return self;
@@ -888,6 +891,23 @@ pub const Storage = struct {
     pub fn transaction(self: *Storage, ctx: anytype, func: anytype) !void {
         self.mutex.lock();
         defer self.mutex.unlock();
+        return self.transactionLocked(ctx, func);
+    }
+
+    /// `transaction`, on disk when it returns: for the user's own writes, which exist nowhere
+    /// else until the bridge answers. Rows from the stream use `transaction`: a power cut may
+    /// undo their last ones, and the stream sends them again. PostgreSQL and DuckDB sync every
+    /// commit already.
+    pub fn transactionSynced(self: *Storage, ctx: anytype, func: anytype) !void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (self.engine != .sqlite) return self.transactionLocked(ctx, func);
+        try self.execSimple("PRAGMA synchronous = FULL;");
+        defer self.execSimple("PRAGMA synchronous = NORMAL;") catch {};
+        return self.transactionLocked(ctx, func);
+    }
+
+    fn transactionLocked(self: *Storage, ctx: anytype, func: anytype) !void {
         try self.execSimple("BEGIN IMMEDIATE;");
         if (func(ctx, self)) |_| {
             // A COMMIT refused by a deferred FOREIGN KEY check (§10dg) leaves the
