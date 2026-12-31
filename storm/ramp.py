@@ -456,19 +456,53 @@ class Ramp:
 
 # ── the watch, from the Mac ──────────────────────────────────────────────────────────────────────
 SAMPLER = r'''
-import json, subprocess, time, urllib.request
-def get(p): return json.load(urllib.request.urlopen("http://127.0.0.1:8222/" + p, timeout=5))
-def unit(u, k): return subprocess.run(["systemctl", "show", u, "-p", k, "--value"], capture_output=True, text=True).stdout.strip()
-def rss(u):
-    try: return int(next(l for l in open(f"/proc/{unit(u, 'MainPID')}/status") if l.startswith("VmRSS")).split()[1]) // 1024
+import json, os, subprocess, time, urllib.request
+# A hub's services run under systemd (deploy/ansible, the packages) or in the Compose stack's containers (deploy/compose),
+# whose ports answer at the containers' own addresses. Both have one cgroup each.
+def sh(*a): return subprocess.run(a, capture_output=True, text=True).stdout
+def systemd():
+    r = {}
+    for name, unit in (("nats", "nats"), ("bridge", "zebridge")):
+        d = dict(l.split("=", 1) for l in sh("systemctl", "show", unit, "-p", "MainPID", "-p", "InvocationID").splitlines())
+        r[name] = (int(d["MainPID"]), d["InvocationID"], "127.0.0.1")
+    return r
+def compose():
+    r = {}
+    for c in json.loads(sh("sudo", "-n", "docker", "inspect", *sh("sudo", "-n", "docker", "ps", "-aq", "-f", "label=com.docker.compose.project=zebridge").split()) or "[]"):
+        name = c["Config"]["Labels"]["com.docker.compose.service"]
+        if name in ("nats", "bridge", "admission", "postgres"):
+            r[name] = (c["State"]["Pid"], c["State"]["StartedAt"], next(iter(c["NetworkSettings"]["Networks"].values()))["IPAddress"])
+    return dict(sorted(r.items()))
+def get(ip, p): return urllib.request.urlopen(f"http://{ip}{p}", timeout=5).read()
+def rss(pid):
+    try: return int(next(l for l in open(f"/proc/{pid}/status") if l.startswith("VmRSS")).split()[1]) // 1024
     except Exception: return 0
+def cgroup(pid): return "/sys/fs/cgroup" + open(f"/proc/{pid}/cgroup").read().strip().split("::")[1]
+def service(pid):   # the largest process's memory, and the CPU seconds of all of them
+    try:
+        g = cgroup(pid)
+        return max(map(rss, open(g + "/cgroup.procs").read().split())), int(open(g + "/cpu.stat").readline().split()[1]) / 1e6
+    except Exception: return 0, 0.0
+find = systemd if sh("systemctl", "show", "nats", "-p", "LoadState", "--value").strip() == "loaded" else compose
+last = {}
 while True:
-    v, j = get("varz"), get("jsz?streams=1")
+    s = find()
+    try: v, j = (json.loads(get(s["nats"][2] + ":8222", p)) for p in ("/varz", "/jsz?streams=1"))
+    except Exception as e: raise SystemExit(f"nats-server does not answer: {e}")   # the watch asks again
     mem = dict(l.split(":") for l in open("/proc/meminfo"))
-    print(json.dumps({"at": int(time.time()), "free_mb": int(mem["MemAvailable"].split()[0]) // 1024, "load": float(open("/proc/loadavg").read().split()[0]),
-        "nats_mb": rss("nats"), "bridge_mb": rss("zebridge"), "connections": v["connections"], "slow": v["slow_consumers"], "out_bytes": v["out_bytes"],
-        "consumers": max([s["state"]["consumer_count"] for a in j.get("account_details", []) for s in a["stream_detail"]], default=0),
-        "nats": unit("nats", "InvocationID"), "bridge": unit("zebridge", "InvocationID")}), flush=True)
+    o = {"at": int(time.time()), "free_mb": int(mem["MemAvailable"].split()[0]) // 1024, "load": float(open("/proc/loadavg").read().split()[0]),
+         "nats_mb": 0, "bridge_mb": 0, "connections": v["connections"], "slow": v["slow_consumers"], "out_bytes": v["out_bytes"],
+         "consumers": max([s["state"]["consumer_count"] for a in j.get("account_details", []) for s in a["stream_detail"]], default=0),
+         "nats": s["nats"][1], "bridge": s["bridge"][1]}
+    try: o["lag_bytes"] = next(int(float(l.split()[1])) for l in get(s["bridge"][2] + ":27434", "/metrics").decode().splitlines() if l.startswith("bridge_wal_confirmed_lag_bytes "))
+    except Exception: o["lag_bytes"] = -1   # the bridge does not answer
+    now = time.monotonic()
+    for name, (pid, run, _) in s.items():
+        o[name + "_mb"], cpu = service(pid)
+        was = last.get(name)   # percent of one core since the reading before; a service that restarted counts from the next one
+        o[name + "_cpu"] = round((cpu - was[1]) / (now - was[0]) * 100) if was and was[2] == run else 0
+        last[name] = (now, cpu, run)
+    print(json.dumps(o), flush=True)
     time.sleep(10)
 '''
 
@@ -508,7 +542,8 @@ def guard(args):
         bad = [w for w, b in ((f"{s['free_mb']} MB of memory left, under {args.min_free_mb}", s["free_mb"] < args.min_free_mb),
                               ("NATS reports slow consumers", s["slow"] > first["slow"]),
                               (f"{s['consumers']} consumers on one stream, over {args.max_consumers}", s["consumers"] > args.max_consumers),
-                              ("nats-server restarted", s["nats"] != first["nats"]), ("the bridge restarted", s["bridge"] != first["bridge"])) if b]
+                              ("nats-server restarted", s["nats"] != first["nats"] and not args.allow_restart),
+                              ("the bridge restarted", s["bridge"] != first["bridge"] and not args.allow_restart)) if b]
         if bad:
             say("✗ the hub: " + "; ".join(bad) + " — stopping the clients")
             gen(args.stop_cmd)
@@ -545,6 +580,7 @@ def main():
     g.add_argument("--hub", default=""); g.add_argument("--gen", default=""); g.add_argument("--out", default="hub.csv")
     g.add_argument("--min-free-mb", type=int, default=4096); g.add_argument("--max-consumers", type=int, default=15000, help="the fullest stream's; nats-server refuses more at 20000")
     g.add_argument("--touch-cmd", default="touch ramp/guard"); g.add_argument("--stop-cmd", default="sudo systemctl stop ramp")
+    g.add_argument("--allow-restart", action="store_true", help="for a run in which they are killed on purpose")
     g.add_argument("--retries", type=int, default=1000, help="times the connection to the hub is opened again"); g.add_argument("--retry-wait", type=float, default=5)
     g.add_argument("--sampler", default="", help="a local command instead of the hub (ramp_smoke.py)")
     a = ap.parse_args()
