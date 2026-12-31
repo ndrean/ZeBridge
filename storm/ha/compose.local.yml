@@ -1,0 +1,48 @@
+# The three machines as containers of one Docker, to try the settings:
+#   docker compose -p zb-ha -f storm/ha/compose.local.yml up -d --build; ... exec n1 patronictl list; ... down -v
+# No password is a secret here.
+x-etcd: &etcd
+  image: quay.io/coreos/etcd:v3.7.5
+  entrypoint: ["/usr/local/bin/etcd", "--data-dir=/tmp/etcd", "--initial-cluster=n1=http://10.77.0.11:2380,n2=http://10.77.0.12:2380,n3=http://10.77.0.13:2380"]
+x-patroni: &patroni
+  build: .
+  image: zb-ha-patroni
+  init: true
+x-env: &env
+  ETCD: 10.77.0.11:2379,10.77.0.12:2379,10.77.0.13:2379
+  SLOT: zb_slot
+  SUBNET: 10.77.0.0/24
+  PG_ADMIN_PASSWORD: local
+  PG_REPL_PASSWORD: local
+services:
+  etcd1:
+    <<: *etcd
+    command: ["--name=n1", "--listen-peer-urls=http://0.0.0.0:2380", "--initial-advertise-peer-urls=http://10.77.0.11:2380", "--listen-client-urls=http://0.0.0.0:2379", "--advertise-client-urls=http://10.77.0.11:2379"]
+    networks: {default: {ipv4_address: 10.77.0.11}}
+  etcd2:
+    <<: *etcd
+    command: ["--name=n2", "--listen-peer-urls=http://0.0.0.0:2380", "--initial-advertise-peer-urls=http://10.77.0.12:2380", "--listen-client-urls=http://0.0.0.0:2379", "--advertise-client-urls=http://10.77.0.12:2379"]
+    networks: {default: {ipv4_address: 10.77.0.12}}
+  etcd3:
+    <<: *etcd
+    command: ["--name=n3", "--listen-peer-urls=http://0.0.0.0:2380", "--initial-advertise-peer-urls=http://10.77.0.13:2380", "--listen-client-urls=http://0.0.0.0:2379", "--advertise-client-urls=http://10.77.0.13:2379"]
+    networks: {default: {ipv4_address: 10.77.0.13}}
+  n1:
+    <<: *patroni
+    environment: {<<: *env, NAME: n1, ME: 10.77.0.1}
+    networks: {default: {ipv4_address: 10.77.0.1}}
+  n2:
+    <<: *patroni
+    environment: {<<: *env, NAME: n2, ME: 10.77.0.2, NOFAILOVER: "true"}
+    networks: {default: {ipv4_address: 10.77.0.2}}
+  n3:
+    <<: *patroni
+    environment: {<<: *env, NAME: n3, ME: 10.77.0.3}
+    networks: {default: {ipv4_address: 10.77.0.3}}
+  pg:
+    image: haproxy:3.4.6-alpine
+    volumes: ["./haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro"]
+    networks: {default: {ipv4_address: 10.77.0.20}}
+networks:
+  default:
+    ipam: {config: [{subnet: 10.77.0.0/24, gateway: 10.77.0.254}]}

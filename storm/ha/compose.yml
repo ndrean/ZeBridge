@@ -1,0 +1,37 @@
+# On each of the three machines: etcd, and PostgreSQL under Patroni. Everything listens on
+# the machine's address in the private WireGuard network, nothing on the public one. ha.sh writes the .env.
+services:
+  etcd:
+    image: quay.io/coreos/etcd:v3.7.5
+    network_mode: host
+    command:
+      - etcd
+      - --name=${NAME}
+      - --data-dir=/etcd-data
+      - --listen-peer-urls=http://${ME}:2380
+      - --initial-advertise-peer-urls=http://${ME}:2380
+      - --listen-client-urls=http://${ME}:2379
+      - --advertise-client-urls=http://${ME}:2379
+      - --listen-metrics-urls=http://${ME}:2381
+      - --initial-cluster=n1=http://10.77.0.1:2380,n2=http://10.77.0.2:2380,n3=http://10.77.0.3:2380
+    volumes: ["etcd:/etcd-data"]
+    restart: unless-stopped
+  patroni:
+    build: .
+    image: zb-ha-patroni
+    network_mode: host
+    init: true
+    shm_size: 1gb
+    environment:
+      NAME: ${NAME}
+      ME: ${ME}
+      ETCD: 10.77.0.1:2379,10.77.0.2:2379,10.77.0.3:2379
+      NOFAILOVER: ${NOFAILOVER:-false}
+      SLOT: zb_slot
+      SUBNET: 10.77.0.0/24
+      PG_ADMIN_PASSWORD: ${PG_ADMIN_PASSWORD:-}
+      PG_REPL_PASSWORD: ${PG_REPL_PASSWORD:-}
+    volumes: ["pg:/var/lib/postgresql"]
+    stop_grace_period: 60s
+    restart: unless-stopped
+volumes: {etcd: , pg: }
