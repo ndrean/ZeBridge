@@ -879,7 +879,7 @@ fn runDev(
         \\  store_dir: "{s}/nats-data"
         \\  # Flush to disk every 5 s (nats-server's default is 2 min; it acknowledges before the flush).
         \\  # The bridge confirms a WAL position to PostgreSQL only once NATS acknowledged it
-        \\  # CONFIRM_HOLD_MS (6 s) ago, so after a power loss the slot replays what NATS lost.
+        \\  # CONFIRM_HOLD_MS (15 s) ago, so after a power loss the slot replays what NATS lost.
         \\  # Keep it below that hold.
         \\  sync_interval: "5s"
         \\  # Consumers per stream. Every device holds one on each stream it reads (the shared
@@ -1184,7 +1184,7 @@ fn runOperator(
         \\  store_dir: "{s}/nats-data"
         \\  # Flush to disk every 5 s (nats-server's default is 2 min; it acknowledges before the flush).
         \\  # The bridge confirms a WAL position to PostgreSQL only once NATS acknowledged it
-        \\  # CONFIRM_HOLD_MS (6 s) ago, so after a power loss the slot replays what NATS lost.
+        \\  # CONFIRM_HOLD_MS (15 s) ago, so after a power loss the slot replays what NATS lost.
         \\  # Keep it below that hold.
         \\  sync_interval: "5s"
         \\  # Consumers per stream. Every device holds one on each stream it reads (the shared

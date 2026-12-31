@@ -38,6 +38,56 @@ fn onTransportReconnected(_: *nats.Connection) void {
     if (g_metrics) |m| m.recordNatsReconnect();
 }
 
+/// Times NATS may have lost what it acknowledged: the connection dropped (counted when it drops and when it
+/// is back, so before any new acknowledgement), or a stream's sequence number went back (`Acked`). The main
+/// loop then has the slot replay (bridge.zig). Global for the same reason as `g_metrics`.
+var g_losses: std.atomic.Value(u32) = .init(0);
+
+fn onTransportDisconnected(_: *nats.Connection) void {
+    _ = g_losses.fetchAdd(1, .seq_cst);
+}
+
+pub fn losses() u32 {
+    return g_losses.load(.seq_cst);
+}
+
+/// The last sequence number each stream acknowledged to one thread. A new message under a number already
+/// given means the stream lost its end: the only sign of it in a cluster, where the server that failed need
+/// not be the one the bridge is connected to.
+pub const Acked = struct {
+    allocator: std.mem.Allocator,
+    last: std.AutoHashMapUnmanaged(u64, u64) = .empty,
+
+    pub fn deinit(self: *Acked) void {
+        self.last.deinit(self.allocator);
+    }
+
+    fn note(self: *Acked, stream: []const u8, seq: u64, duplicate: bool) void {
+        if (duplicate) return; // the number of the first copy
+        const e = self.last.getOrPut(self.allocator, std.hash.Wyhash.hash(0, stream)) catch return;
+        if (e.found_existing and seq <= e.value_ptr.*) {
+            log.warn("🔴 stream {s} gave the number {d} to a new message after {d}: it lost what it had acknowledged", .{ stream, seq, e.value_ptr.* });
+            _ = g_losses.fetchAdd(1, .seq_cst);
+        }
+        e.value_ptr.* = seq;
+    }
+};
+
+test "acked: a sequence number given twice counts as a loss, a duplicate or another stream does not" {
+    var a: Acked = .{ .allocator = std.testing.allocator };
+    defer a.deinit();
+    const before = losses();
+    a.note("CDC_a", 10, false);
+    a.note("CDC_b", 3, false);
+    a.note("CDC_a", 4, true);
+    a.note("CDC_a", 11, false);
+    try std.testing.expectEqual(before, losses());
+    a.note("CDC_a", 11, false);
+    try std.testing.expectEqual(before + 1, losses());
+    a.note("CDC_a", 12, false);
+    try std.testing.expectEqual(before + 1, losses());
+}
+
 /// NATS Publisher Configuration
 pub const PublisherConfig = struct {
     /// Where NATS is. Resolved once by `Conf.Nats.Endpoint.resolve` and handed to every
@@ -85,6 +135,8 @@ pub const Publisher = struct {
     /// the flush thread, and `main` hung in its join after a SIGTERM with NATS down.
     stop: ?*const std.atomic.Value(bool) = null,
     io: std.Io = undefined,
+    /// When the newest request that NATS answered was sent (`utils.getMilliTimestamp`): it was up then.
+    alive_ms: std.atomic.Value(i64) = .init(0),
     /// Guards `conn` and `js`, which three threads use: the flush thread, the HTTP threads
     /// (enrollment) and the main thread (housekeeping, catalogue reloads). Each use holds
     /// it shared (`borrow`), a publish window for its whole life; `teardown` holds it
@@ -129,13 +181,35 @@ pub const Publisher = struct {
         };
     }
 
+    pub fn aliveMs(self: *Publisher) i64 {
+        return self.alive_ms.load(.seq_cst);
+    }
+
+    /// Ask NATS for a sign of life when no acknowledgement gave one lately.
+    pub fn probe(self: *Publisher) void {
+        const sent = utils.getMilliTimestamp();
+        if (sent - self.aliveMs() < 1000) return;
+        const borrowed = self.borrow() orelse return;
+        defer borrowed.release();
+        if (!borrowed.conn.isConnected()) return; // flush() would wait for it
+        borrowed.conn.flush() catch return;
+        _ = self.alive_ms.fetchMax(sent, .seq_cst);
+    }
+
+    /// The transport itself, now; `isConnected` does not see the library's own reconnects.
+    pub fn transportUp(self: *Publisher) bool {
+        const borrowed = self.borrow() orelse return false;
+        defer borrowed.release();
+        return borrowed.conn.isConnected();
+    }
+
     /// Open an async publish window (NOTES.md §1.13): a per-window wildcard reply
     /// inbox on THIS connection. Everything written through the window lands on its
     /// stream in write order — socket order is storage order — while nobody waits per
     /// message. Caller must `drain()` to learn the outcome; `deinit()` alone abandons
     /// outstanding acks, which is only correct when the caller is about to fail the
     /// flush into the retry path anyway.
-    pub fn beginWindow(self: *Publisher, allocator: std.mem.Allocator) !PublishWindow {
+    pub fn beginWindow(self: *Publisher, allocator: std.mem.Allocator, acked: ?*Acked) !PublishWindow {
         const borrowed = self.borrow() orelse return error.NotConnected;
         errdefer borrowed.release();
         // Unique per window: monotonic time plus a process-wide counter. This only has
@@ -150,7 +224,7 @@ pub const Publisher = struct {
         const wildcard = try std.fmt.allocPrint(allocator, "{s}*", .{prefix});
         defer allocator.free(wildcard);
         const sub = try borrowed.conn.subscribeSync(wildcard);
-        return .{ .publisher = self, .borrowed = borrowed, .sub = sub, .prefix = prefix, .allocator = allocator };
+        return .{ .publisher = self, .borrowed = borrowed, .sub = sub, .prefix = prefix, .allocator = allocator, .acked = acked };
     }
 
     /// The resolved address, for anything that needs to connect the same way.
@@ -180,7 +254,7 @@ pub const Publisher = struct {
             .tls = nats_endpoint.tlsOptions(ep),
             // Counted at the TRANSPORT (§10cn): the library's own reconnects are the
             // ones an operator asks about, and only the hook sees them all.
-            .callbacks = .{ .reconnected_cb = onTransportReconnected },
+            .callbacks = .{ .reconnected_cb = onTransportReconnected, .disconnected_cb = onTransportDisconnected },
             // The library reconnects on its own and buffers publishes while it does. The
             // hand-rolled reconnect below stays as the outer guard for the case it gives
             // up on, but it is no longer the first line of defence.
@@ -197,6 +271,7 @@ pub const Publisher = struct {
         const url = try ep.dialUrl(self.allocator);
         defer self.allocator.free(url);
         try conn.connect(url);
+        _ = g_losses.fetchAdd(1, .seq_cst); // before anyone can publish on it
 
         self.conn_lock.lockUncancelable(self.io);
         self.conn = conn;
@@ -351,29 +426,32 @@ pub const Publisher = struct {
         msg_id: ?[]const u8,
         data: []const u8,
     ) !void {
-        return self.publishRetrying(subject, msg_id, data, publish_retries);
+        return self.publishRetrying(subject, msg_id, data, publish_retries, null);
     }
 
     /// `publish`, asking again `retries` times, 250 ms apart, when NATS says that no stream
     /// takes the subject: what a stream between two leaders answers.
-    pub fn publishRetrying(self: *Publisher, subject: []const u8, msg_id: ?[]const u8, data: []const u8, retries: u32) !void {
-        self.publishOnce(subject, msg_id, data, retries) catch |err| {
+    pub fn publishRetrying(self: *Publisher, subject: []const u8, msg_id: ?[]const u8, data: []const u8, retries: u32, acked: ?*Acked) !void {
+        self.publishOnce(subject, msg_id, data, retries, acked) catch |err| {
             // NATS answered: no stream takes this subject. The connection is fine, and
             // a reconnect would only repeat the same answer.
             if (err == error.NoStreamResponse) return err;
             if (err != error.NotConnected) log.warn("NATS publish failed: {s} - attempting reconnection", .{@errorName(err)});
             self.is_connected.store(false, .seq_cst);
             if (!self.reconnect()) return if (err == error.NotConnected) error.NotConnected else error.ReconnectionFailed;
-            return self.publishOnce(subject, msg_id, data, retries);
+            return self.publishOnce(subject, msg_id, data, retries, acked);
         };
     }
 
     /// One attempt. Releases the connection before returning: `reconnect` needs it.
-    fn publishOnce(self: *Publisher, subject: []const u8, msg_id: ?[]const u8, data: []const u8, retries: u32) !void {
+    fn publishOnce(self: *Publisher, subject: []const u8, msg_id: ?[]const u8, data: []const u8, retries: u32, acked: ?*Acked) !void {
+        const sent = utils.getMilliTimestamp();
         const borrowed = self.borrow() orelse return error.NotConnected;
         defer borrowed.release();
         var res = try borrowed.js.publish(subject, data, .{ .msg_id = msg_id, .retry_attempts = retries });
         defer res.deinit();
+        _ = self.alive_ms.fetchMax(sent, .seq_cst);
+        if (acked) |a| a.note(res.value.stream, res.value.seq, res.value.duplicate);
         log.debug("[INSTR] PubAck {s} msg_id={s} -> stream={s} seq={d} dup={}", .{ subject, msg_id orelse "-", res.value.stream, res.value.seq, res.value.duplicate });
     }
 
@@ -451,6 +529,7 @@ pub const PublishWindow = struct {
     allocator: std.mem.Allocator,
     inflight: std.ArrayList(InFlight) = .empty,
     next_token: u64 = 0,
+    acked: ?*Acked = null,
 
     const InFlight = struct { token: u64, sent_ns: u64 };
 
@@ -508,6 +587,12 @@ pub const PublishWindow = struct {
                 log.err("async publish {d} refused: {s}", .{ token, raw.data });
                 return error.PublishNack;
             }
+            _ = self.publisher.alive_ms.fetchMax(@intCast(entry.sent_ns / std.time.ns_per_ms), .seq_cst);
+            if (self.acked) |a| {
+                const ack = std.json.parseFromSlice(struct { stream: []const u8, seq: u64, duplicate: bool = false }, self.allocator, raw.data, .{ .ignore_unknown_fields = true }) catch continue;
+                defer ack.deinit();
+                a.note(ack.value.stream, ack.value.seq, ack.value.duplicate);
+            }
         }
     }
 
@@ -528,7 +613,7 @@ test "a reconnect from another thread waits for the open publish window (needs Z
     defer p.deinit();
     try p.connect();
 
-    var win = try p.beginWindow(a);
+    var win = try p.beginWindow(a, null);
     var win_open = true;
     defer if (win_open) win.deinit();
     const before = p.conn;
