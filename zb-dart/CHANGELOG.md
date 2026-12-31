@@ -1,3 +1,7 @@
+## 0.3.13
+
+- The version of the ZeBridge 0.3.13 release. No change in this package or in libzb.
+
 ## 0.3.12
 
 - The version of the ZeBridge 0.3.12 release. No change in this package or in libzb.
