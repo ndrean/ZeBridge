@@ -36,7 +36,7 @@ function fixture(path = ':memory:') {
     outboxInitPromise: Promise.resolve(), reconcileLoaded: false, streamWork: Promise.resolve(), queuedPass: null,
     globalSyncState: { seq }, hubOnly: new Set(), healedRoutes: new Set(),
     tailGen: new Map(), tailStops: new Map(), tailFilters: new Map(), fenced: new Map(), replacing: new Map(), jointRestored: true, frontiers: new Map(), frontierGated: 0, streamsSubscribed: false, measure: new Measure(() => {}), applyingByChoice: new Set(), syncedTables: new Map([['item', {}]]), ondemandSet: new Set(),
-    streamCreated: new Map([['CDC_acme', 'same']]), streamBornEmpty: new Set(), restarted: new Set(), failed: new Set(), nc: {},
+    streamCreated: new Map([['CDC_acme', 'same']]), streamBornEmpty: new Set(), restarted: new Set(), streamInfos: new Map(), failed: new Set(), nc: {},
     transport: {
       jetstreamManager: async () => ({ streams: { info: async () => ({ state: { last_seq: 12 } }) } }),
       deliverPolicy: { byStartSequence: 'by_start_sequence', all: 'all' },
@@ -226,7 +226,7 @@ test('rewind fences buffered timers and waits for active flushes and idle checks
         },
       };
       c.transport.jetstreamManager = async () => manager;
-      c.transport.jetstream = () => ({ consumers: { get: async () => ({ consume: async () => iter }) } });
+      c.transport.jetstream = () => ({ consumers: { getConsumerFromInfo: () => ({ consume: async () => iter }) } });
       c.applyBatchPlanned = async () => { applying = true; await new Promise<void>((r) => { release = r; }); };
       await c.subscribeStreams();
       if (idle) { clock += 30_000; t.mock.timers.tick(30_000); }
@@ -276,7 +276,7 @@ test('a hole met while its own pass still runs is repaired once that pass ends',
           return { name: stream, num_pending: 1 };
         } },
       });
-      c.transport.jetstream = () => ({ consumers: { get: async (stream: string) => ({ consume: async () => {
+      c.transport.jetstream = () => ({ consumers: { getConsumerFromInfo: ({ name: stream }: any) => ({ consume: async () => {
         let sent = stream !== 'CDC_acme' || opened > 1;
         return {
           [Symbol.asyncIterator]() { return this; },
@@ -300,6 +300,54 @@ test('a hole met while its own pass still runs is repaired once that pass ends',
   }
 });
 
+/// An idle tail whose check fails. A fleet that took silence for "gone" created its consumers again during a
+/// leader election, while the leader was missing.
+test('an idle check: "consumer not found" re-creates the tail, silence asks again twice first', async (t) => {
+  await loadCore(readFileSync(new URL('../wasm/zb_core.wasm', import.meta.url)));
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  let clock = Date.now();
+  t.mock.method(Date, 'now', () => clock);
+  const settle = async () => { for (let i = 0; i < 20; i++) await new Promise(setImmediate); };
+  const pass = async (ms: number) => { for (let at = 0; at < ms; at += 1_000) { clock += 1_000; t.mock.timers.tick(1_000); await settle(); } };
+  for (const [error, checks] of [[{ code: 10014 }, 1], [{ code: 10008 }, 3], [new Error('timeout'), 3]] as const) {
+    const { db, c } = fixture();
+    try {
+      c.syncedTables.clear(); c.globalSyncState.seq.CDC_acme = 11;
+      db.exec("INSERT INTO _zebridge_stream_seq (stream, last_seq, created) VALUES ('CDC_acme', 11, 'same')");
+      let added = 0, asked = 0, infos = 0;
+      c.transport.jetstreamManager = async () => ({
+        streams: { info: async () => { infos++; return { created: 'same', state: { first_seq: 1, last_seq: 11 } }; } },
+        consumers: { add: async () => ({ name: `c${++added}`, num_pending: 0 }), info: async () => { asked++; throw error; } },
+      });
+      c.transport.jetstream = () => ({ consumers: { getConsumerFromInfo: () => ({ consume: async () => {
+        let end: (r: any) => void = () => {};
+        return { [Symbol.asyncIterator]() { return this; }, next: () => new Promise((r) => { end = r; }), stop() { end({ done: true, value: undefined }); } };
+      } }) } });
+      await c.subscribeStreams();
+      assert.deepEqual([added, infos], [1, 1], 'opening asks once about the stream');
+      await pass(24_000);
+      assert.equal(asked, 0);
+      await pass(6_000);
+      assert.equal(asked, 1);
+      if (checks > 1) assert.equal(added, 1, 'silence is not "gone"');
+      for (let i = 0; i < 40 && added < 2; i++) await pass(1_000);
+      assert.deepEqual([asked, added], [checks, 2]);
+    } finally { await c.stopTail('CDC_acme'); c.nc = null; db.close(); }
+  }
+});
+
+test('a pass that NATS does not answer opens no tail', async () => {
+  const { db, c } = fixture();
+  try {
+    c.syncedTables.clear();
+    let added = 0;
+    c.transport.jetstreamManager = async () => ({ streams: { info: async () => { throw new Error('timeout'); } }, consumers: { add: async () => { added++; return { name: 'x' }; } } });
+    c.transport.jetstream = () => ({ consumers: { getConsumerFromInfo: () => ({}) } });
+    await c.subscribeStreams();
+    assert.equal(added, 0);
+  } finally { c.nc = null; db.close(); }
+});
+
 test('a stream with no followed table gets no tail consumer', async () => {
   await loadCore(readFileSync(new URL('../wasm/zb_core.wasm', import.meta.url)));
   const { db, c } = fixture();
@@ -315,7 +363,7 @@ test('a stream with no followed table gets no tail consumer', async () => {
       streams: { info: async () => ({ created: 'same', state: { first_seq: 1, last_seq: 11 } }) },
       consumers: { add: async () => { added++; return { name: 'x', num_pending: 0 }; } },
     });
-    c.transport.jetstream = () => ({ consumers: { get: async () => ({ consume: async () => ({ [Symbol.asyncIterator]() { return this; }, next: () => new Promise(() => {}), stop() {} }) }) } });
+    c.transport.jetstream = () => ({ consumers: { getConsumerFromInfo: () => ({ consume: async () => ({ [Symbol.asyncIterator]() { return this; }, next: () => new Promise(() => {}), stop() {} }) }) } });
     await c.subscribeStreams();
     assert.equal(added, 0);
     assert.equal(c.tailFilters.has('CDC_acme'), false);
@@ -341,7 +389,7 @@ test('a route parked by a fence gets no tail until the fence commits; a stale pa
         streams: { info: async () => ({ created: 'same', state: { first_seq: 1, last_seq: 11 } }) },
         consumers: { add: async () => { added++; return { name: 'x', num_pending: 0 }; } },
       });
-      c.transport.jetstream = () => ({ consumers: { get: async () => ({ consume: async () => ({ [Symbol.asyncIterator]() { return this; }, next: () => new Promise(() => {}), stop() {} }) }) } });
+      c.transport.jetstream = () => ({ consumers: { getConsumerFromInfo: () => ({ consume: async () => ({ [Symbol.asyncIterator]() { return this; }, next: () => new Promise(() => {}), stop() {} }) }) } });
       await c.subscribeStreams();
       if (owner === 'item') {
         assert.equal(added, 0, 'no consumer on a parked route');
@@ -387,7 +435,7 @@ test('a reseed caused by a shared-stream gap rewinds the table\'s own stream to 
       streams: { info: async (name: string) => ({ created: 'same', state: info[name] }) },
       consumers: { add: async (name: string, cfg: any) => { starts[name] = cfg.opt_start_seq; return { name: 'x', num_pending: 0 }; } },
     });
-    c.transport.jetstream = () => ({ consumers: { get: async () => ({ consume: async () => ({ [Symbol.asyncIterator]() { return this; }, next: () => new Promise(() => {}), stop() {} }) }) } });
+    c.transport.jetstream = () => ({ consumers: { getConsumerFromInfo: () => ({ consume: async () => ({ [Symbol.asyncIterator]() { return this; }, next: () => new Promise(() => {}), stop() {} }) }) } });
     await c.subscribeStreams();
     assert.equal(starts.CDC_acme, 13, 'the own stream replays from the chain\'s cut, not from the stored position');
     assert.equal(starts.CDC_PUBLIC, 16, 'the gapped shared stream resumes at the shared cut');

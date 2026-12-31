@@ -665,6 +665,8 @@ pub const SyncClient = struct {
         /// The stream's end at the previous idle check: as far as this one may move the
         /// position (core.caughtUpPosition). 0: none yet.
         end_seen: u64 = 0,
+        /// Idle checks in a row that NATS did not answer.
+        silent: u8 = 0,
     };
     /// An idle tail asks the server at most this often: is it caught up (the position
     /// moves to the stream's end), gone (reaped: reopen), or DEAF — messages pending on
@@ -672,6 +674,10 @@ pub const SyncClient = struct {
     /// guard zb-client-ts has had since §10cq; libzb fetched from a deaf consumer for
     /// 416 polls under the firehose (§10ja).
     const tail_watch_ms: i64 = 25_000;
+    /// A check NATS did not answer: asked again after this, and up to as much again at random; at the last
+    /// one in a row the consumer counts as gone (zb-client-ts `SILENT_RECHECK_MS`, `SILENT_CHECKS_MAX`).
+    const silent_recheck_ms: u32 = 5_000;
+    const silent_checks_max: u8 = 3;
     const Dark = struct { retry_at_ms: i64, backoff_ms: i64 };
     const dark_backoff_first_ms: i64 = 5_000;
     const dark_backoff_max_ms: i64 = 60_000;
@@ -5093,6 +5099,7 @@ pub const SyncClient = struct {
         t.sub = fresh;
         t.delivered_ms = nowMillis();
         t.watch_ms = 0;
+        t.silent = 0;
     }
 
     /// What the server says about an idle tail's consumer (§10ja).
@@ -5102,19 +5109,36 @@ pub const SyncClient = struct {
         /// Messages pending on the server for this consumer, and it delivered nothing
         /// for a watch interval: deaf.
         deaf: u64,
-        /// The server no longer knows the consumer (reaped, or the stream went).
+        /// The server SAID that it does not know the consumer (reaped, or the stream went).
         gone,
+        /// No answer about the consumer: an election, a server away. It says nothing about the consumer.
+        silent: anyerror,
         /// §10jh: nothing pending, but the stream no longer holds what follows the
         /// position (its first sequence, given): messages were dropped before this
         /// client saw them. The position stays; the gap rule heals it from the chain.
         pruned: u64,
     };
 
+    fn saysGone(err: anyerror) bool {
+        return err == error.ConsumerNotFound or err == error.StreamNotFound;
+    }
+
+    /// Silence is not "gone". During an election nobody answers, and a fleet that took it for that created its
+    /// consumers again while the leader was missing. Not for ever: a consumer kept by one member of a cluster
+    /// stays silent as long as that member is away. Returns the wait before the next check, null to reopen.
+    fn afterSilence(self: *SyncClient, tl: *Tail, now: i64) ?i64 {
+        tl.silent += 1;
+        if (tl.silent >= silent_checks_max) return null;
+        const wait = silent_recheck_ms + self.randomBelow(silent_recheck_ms);
+        tl.watch_ms = now + wait - tail_watch_ms;
+        return wait;
+    }
+
     /// `end`: how far the position may move, see core.caughtUpPosition.
     fn tailHealth(self: *SyncClient, stream: []const u8, consumer: []const u8, pos: u64, idle_ms: i64, end: u64) TailHealth {
         var ci = self.t.js.getConsumerInfo(stream, consumer) catch |e| {
-            tr("{s}: idle check — consumer {s} info failed ({s}): gone", .{ stream, consumer, @errorName(e) });
-            return .gone;
+            tr("{s}: idle check — consumer {s} info failed ({s})", .{ stream, consumer, @errorName(e) });
+            return if (saysGone(e)) .gone else .{ .silent = e };
         };
         defer ci.deinit();
         const c = ci.value;
@@ -5535,8 +5559,17 @@ pub const SyncClient = struct {
                 tl.watch_ms = now;
                 const pos = try self.storedSeq(stream);
                 const health = self.tailHealth(stream, tl.sub.consumer_info.value.name, pos, now - tl.delivered_ms, tl.end_seen);
-                if (self.streamFacts(stream)) |f| tl.end_seen = f.last_seq else |_| {} // the pass's own answer: no request
+                if (health != .silent) if (self.streamFacts(stream)) |f| {
+                    tl.end_seen = f.last_seq; // the pass's own answer: no request
+                } else |_| {};
+                if (health != .silent) tl.silent = 0;
                 switch (health) {
+                    .silent => |err| if (self.afterSilence(tl, nowMillis())) |wait| {
+                        log.info("{s}: NATS did not answer for consumer {s} ({s}) — asking again in {d} ms", .{ stream, tl.sub.consumer_info.value.name, @errorName(err), wait });
+                    } else {
+                        log.warn("{s}: NATS did not answer {d} times for tail consumer {s} (position {d}) — reopening", .{ stream, silent_checks_max, tl.sub.consumer_info.value.name, pos });
+                        self.reopenTail(tl) catch |e| self.markDark(stream, e);
+                    },
                     .fine => |to| if (to > pos) try self.advanceIdle(stream, to),
                     .deaf => |pending| {
                         log.warn("{s}: tail deaf — {d} message(s) pending on the server for {s}, nothing delivered for {d} s (position {d}); reopening", .{ stream, pending, tl.sub.consumer_info.value.name, @divTrunc(now - tl.delivered_ms, 1000), pos });
@@ -11504,6 +11537,26 @@ test "the user's own write is synced to disk, rows from the stream are not" {
     try std.testing.expectEqual(@as(i64, 2), seen[0][0].integer); // FULL
     const after = try cl.st.query(a, "SELECT synchronous FROM pragma_synchronous", &.{});
     try std.testing.expectEqual(@as(i64, 1), after[0][0].integer); // NORMAL
+}
+
+test "an idle check NATS leaves unanswered is asked again, twice, before the consumer counts as gone" {
+    for ([_]anyerror{ error.ConsumerNotFound, error.StreamNotFound }) |e| try std.testing.expect(SyncClient.saysGone(e));
+    for ([_]anyerror{ error.Timeout, error.NoResponders, error.ClusterNotAvail }) |e| try std.testing.expect(!SyncClient.saysGone(e));
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var conn = @import("nats").Connection.init(a, std.testing.io, .{});
+    defer conn.deinit();
+    var t: transport.Transport = undefined;
+    var cl = try orderTestClient(a, ":memory:", &conn, &t);
+    defer cl.st.close();
+    var tl: SyncClient.Tail = .{ .stream = "CDC_acme", .sub = undefined };
+    for (0..2) |_| {
+        const wait = cl.afterSilence(&tl, 100_000).?;
+        try std.testing.expect(wait >= SyncClient.silent_recheck_ms and wait < 2 * SyncClient.silent_recheck_ms);
+        try std.testing.expectEqual(100_000 + wait, tl.watch_ms + SyncClient.tail_watch_ms);
+    }
+    try std.testing.expectEqual(null, cl.afterSilence(&tl, 100_000));
 }
 
 test "reconnect hold: consumers re-open after a random part of the spread, never on the first connection" {
