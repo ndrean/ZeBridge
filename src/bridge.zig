@@ -749,10 +749,9 @@ fn registerRowWidthBudget(
 /// bridge, `DELETE FROM memo ...`, restart → the delete never reached CDC, so every
 /// replica kept the row forever while Postgres no longer had it. Silent divergence,
 /// no error anywhere. Resuming from the slot instead means a restart may REPUBLISH
-/// events already published (at-least-once), which is safe by construction: msg ids
-/// are LSN-derived, so JetStream dedups inside its window and the client's applier
-/// is idempotent (LWW upsert + LSN gate). Duplicates are recoverable; a missing
-/// delete is not.
+/// events already published (at-least-once), which is safe because the replay is kept
+/// whole and in order (`EventProcessor.newSession`) and the client's applier is
+/// idempotent. Duplicates are recoverable; a missing delete is not.
 fn initReplicationStream(
     allocator: std.mem.Allocator,
     pg_config: *pg_conn.PgConf,
@@ -1652,6 +1651,7 @@ pub fn main(init: std.process.Init) !void {
         &drops_reg,
     );
     defer event_proc.deinit();
+    event_proc.newSession(init.io);
     event_proc.cat = &cat; // §10df: the descriptor carries each table's seed_epoch
     event_proc.publication = pub_name_z; // §10ff: column lists are this publication's
 
@@ -2614,6 +2614,7 @@ pub fn main(init: std.process.Init) !void {
                 continue;
             };
             held_streak = 0;
+            event_proc.newSession(init.io);
 
             log.info("✓ Reconnected to WAL stream, resumed from the slot's confirmed position", .{});
             metrics.recordReconnect();

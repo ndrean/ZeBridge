@@ -151,6 +151,8 @@ pub const EventProcessor = struct {
     /// pattern the HTTP server's stream endpoints already use.
     publisher: ?*nats_publisher.Publisher = null,
     metrics: ?*Metrics,
+    /// Part of every row change's message id, new each time the slot starts streaming (`newSession`).
+    session: u32 = 0,
     transition_rules: *const Config.EventClassification.TransitionRules,
     pg_config: *const pg_conn.PgConf,
     refused: *RefusedTables.Registry,
@@ -791,12 +793,12 @@ pub const EventProcessor = struct {
                 0,
             );
 
-        // Generate message ID from WAL LSN for idempotent delivery
+        // The WAL position makes a publish that is retried idempotent; the session keeps a REPLAY whole (newSession)
         var msg_id_buf: [Config.Buffers.msg_id_buffer_size]u8 = undefined;
         const msg_id = try std.fmt.bufPrint(
             &msg_id_buf,
-            "{x}-{s}-{s}",
-            .{ wal_end, rel.name, operation_lower },
+            "{x}-{s}-{s}-{x}",
+            .{ wal_end, rel.name, operation_lower, self.session },
         );
 
         // Pack decoded columns into the ring-buffer slab (zero heap allocation).
@@ -937,6 +939,16 @@ pub const EventProcessor = struct {
     pub fn discardSlot(self: *EventProcessor, slot_idx: u32) void {
         self.batch_publisher.events[slot_idx].reset();
         self.batch_publisher.free_slots.push(slot_idx) catch {};
+    }
+
+    /// The slot starts streaming, at boot or after a lost connection, and sends again what it had not confirmed.
+    /// JetStream must then keep all of it or none. With ids made of the WAL position alone it kept a part: changes
+    /// batched differently the second time had a new id and were stored again, while a change that travelled alone
+    /// had its old id and was dropped as a repeat, so the older value came last and every replica ended on it
+    /// (2026-12-31: PostgreSQL killed under 50 writes a second, 43 rows of 745). Kept whole, a replay ends on the
+    /// newest value. A batch's id is made of these, so it changes too; descriptors and mappings are never batched.
+    pub fn newSession(self: *EventProcessor, io: std.Io) void {
+        io.random(std.mem.asBytes(&self.session));
     }
 
     /// Acquire a free slot and pack event data into the ring-buffer slab.
@@ -2683,6 +2695,29 @@ pub const EventProcessor = struct {
         return true;
     }
 
+    /// Fault build: PostgreSQL goes away between the column query of the table named in the file
+    /// `ZB_TEST_SCHEMA_LOST_FILE` and the queries after it (descriptor_unread.py).
+    fn loseConnectionInjected(conn: ?*c.PGconn, table: []const u8) void {
+        if (comptime !@import("build_options").test_faults) return;
+        const path = std.c.getenv("ZB_TEST_SCHEMA_LOST_FILE") orelse return;
+        var buf: [256]u8 = undefined;
+        const f = std.c.fopen(path, "r") orelse return;
+        defer _ = std.c.fclose(f);
+        const n = std.c.fread(&buf, 1, buf.len, f);
+        if (!std.mem.eql(u8, std.mem.trim(u8, buf[0..n], " \n\r\t"), table)) return;
+        log.warn("ZB_TEST_SCHEMA_LOST_FILE fired for '{s}'", .{table});
+        c.PQclear(c.PQexec(conn, "SELECT pg_terminate_backend(pg_backend_pid())"));
+    }
+
+    /// Whether one of the queries behind a descriptor failed. An error is not an empty answer: a key that
+    /// could not be read was published as no key, and every client emptied the table and discarded its
+    /// queued writes (2026-12-31, PostgreSQL killed between the column query and the key query).
+    fn descriptorQueryFailed(conn: ?*c.PGconn, result: ?*c.PGresult, table: []const u8, what: []const u8) bool {
+        if (c.PQresultStatus(result) == c.PGRES_TUPLES_OK) return false;
+        log.warn("⚠️ Failed to query the {s} of {s}: {s} — its published descriptor stands", .{ what, table, c.PQerrorMessage(conn) });
+        return true;
+    }
+
     pub fn publishBootSchemas(
         self: *EventProcessor,
         allocator: std.mem.Allocator,
@@ -2837,6 +2872,8 @@ pub const EventProcessor = struct {
                 continue;
             }
 
+            loseConnectionInjected(conn, clean_table);
+
             const num_rows: i32 = c.PQntuples(result);
             if (num_rows == 0) {
                 log.warn("⚠️ No schema found for table {s}", .{clean_table});
@@ -2983,10 +3020,14 @@ pub const EventProcessor = struct {
             );
             const pk_result = c.PQexec(conn, pk_query.ptr);
             defer c.PQclear(pk_result);
+            if (descriptorQueryFailed(conn, pk_result, clean_table, "key")) {
+                unread += 1;
+                continue;
+            }
 
             // Emit pk unconditionally — null when there is no single-column primary
             // key. See the DDL path for why omission is not an acceptable encoding.
-            const pk_rows: i32 = if (c.PQresultStatus(pk_result) == c.PGRES_TUPLES_OK) c.PQntuples(pk_result) else 0;
+            const pk_rows: i32 = c.PQntuples(pk_result);
             if (pk_rows == 1) {
                 const pk_name = std.mem.span(c.PQgetvalue(pk_result, 0, 0));
                 try json_str.appendSlice(arena, try std.fmt.allocPrint(arena, ",\"pk\":\"{s}\"", .{pk_name}));
@@ -3035,6 +3076,10 @@ pub const EventProcessor = struct {
             );
             const ix_result = c.PQexec(conn, ix_query.ptr);
             defer c.PQclear(ix_result);
+            if (descriptorQueryFailed(conn, ix_result, clean_table, "indexes")) {
+                unread += 1;
+                continue;
+            }
             // The tenant replica identity is not mirrored (see packDdlToSlot): the pk
             // names as the query above returned them, for the same predicate.
             const boot_tenant_col: ?[]const u8 = if (self.tenant_rules.get(clean_table)) |rule| (if (rule.len > 0) rule[0] else null) else null;
@@ -3044,7 +3089,7 @@ pub const EventProcessor = struct {
                 while (i < pk_rows) : (i += 1) try boot_pk.append(arena, std.mem.span(c.PQgetvalue(pk_result, i, 0)));
             }
             try json_str.appendSlice(arena, ",\"indexes\":[");
-            if (c.PQresultStatus(ix_result) == c.PGRES_TUPLES_OK) {
+            {
                 const ix_rows = c.PQntuples(ix_result);
                 var ix_i: i32 = 0;
                 var ix_emitted: usize = 0;
@@ -3114,8 +3159,12 @@ pub const EventProcessor = struct {
             );
             const fk_result = c.PQexec(conn, fk_query.ptr);
             defer c.PQclear(fk_result);
+            if (descriptorQueryFailed(conn, fk_result, clean_table, "foreign keys")) {
+                unread += 1;
+                continue;
+            }
             try json_str.appendSlice(arena, ",\"foreign_keys\":[");
-            if (c.PQresultStatus(fk_result) == c.PGRES_TUPLES_OK) {
+            {
                 const fk_rows = c.PQntuples(fk_result);
                 var fk_i: i32 = 0;
                 var fk_emitted: usize = 0;
@@ -3167,8 +3216,11 @@ pub const EventProcessor = struct {
             );
             const ri_result = c.PQexec(conn, ri_query.ptr);
             defer c.PQclear(ri_result);
-            const identity: []const u8 = if (c.PQresultStatus(ri_result) == c.PGRES_TUPLES_OK and
-                c.PQntuples(ri_result) > 0)
+            if (descriptorQueryFailed(conn, ri_result, clean_table, "replica identity")) {
+                unread += 1;
+                continue;
+            }
+            const identity: []const u8 = if (c.PQntuples(ri_result) > 0)
                 std.mem.span(c.PQgetvalue(ri_result, 0, 0))
             else
                 "unknown";

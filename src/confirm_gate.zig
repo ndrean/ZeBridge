@@ -6,10 +6,10 @@
 //! slot is past those changes and nothing replays them; worse, the restarted stream hands the lost
 //! sequence numbers to new changes, which a client that had applied the lost ones skips as already seen
 //! (nats_power_loss.py). Confirmed only once older than the sync interval, a position is on NATS's disk,
-//! and the slot replays whatever NATS lost, in order, under the same sequence numbers.
+//! and the slot replays whatever NATS lost, in order.
 //!
 //! Hold 0 confirms at once (the behaviour before this gate). The cost of a hold is that much more WAL
-//! retained, and that much more replayed after a restart; JetStream's dedup window absorbs the replay.
+//! retained, and that much more replayed after a restart; the replay is stored again, whole (`EventProcessor.newSession`).
 
 pub const ConfirmGate = struct {
     hold_ms: i64,
