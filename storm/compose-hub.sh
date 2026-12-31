@@ -8,6 +8,7 @@
 #   storm/compose-hub.sh distance 30                        # PostgreSQL 30 ms away (0: near again)
 #   storm/compose-hub.sh kill nats|postgres|bridge          # SIGKILL, as a crash: Docker starts it again
 #   storm/compose-hub.sh crash                              # the machine, at once: nothing is flushed to disk
+#   echo 'SELECT ...' | storm/compose-hub.sh sql              # as its administrator
 #   storm/compose-hub.sh status
 #
 # SUFFIX   the names are bridge$SUFFIX, ws$SUFFIX and nats$SUFFIX (default -test.zebridge.eu), pointing at HUB
@@ -24,7 +25,7 @@ sql() { on "$dc exec -T postgres psql -U postgres -d zebridge -X -q -v ON_ERROR_
 # the first process of a service's container is Docker's small init; the service is its child
 pid="sudo docker inspect -f {{.State.Pid}} \$(sudo docker ps -q -f label=com.docker.compose.service"
 
-case ${1:?setup, invites, distance, kill, crash or status} in
+case ${1:?setup, invites, distance, kill, crash, sql or status} in
 setup)
   : "${ACME_EMAIL:?for Let\'s Encrypt}"
   on "sh -s '$VERSION' '$SUFFIX' '$ACME_EMAIL'" <<'EOF'
@@ -70,10 +71,11 @@ kill)
   esac
   ;;
 crash) on 'date -u +%T; sudo sh -c "echo 1 > /proc/sys/kernel/sysrq; echo b > /proc/sysrq-trigger"' || true ;;
+sql) sql -At ;;
 status)
   on "$dc ps -a --format 'table {{.Service}}\t{{.Image}}\t{{.Status}}'; free -m | sed -n 1,2p; df -h / | tail -1
     sudo docker compose exec -T bridge sh -c 'set -a; . /etc/zebridge/.env.nats; set +a; bridge --diagnose' 2>&1 | tail -3"
   curl -sS -m 10 -o /dev/null -w "https://bridge$SUFFIX/status: %{http_code}\n" "https://bridge$SUFFIX/status"
   ;;
-*) echo "setup, invites, distance, kill, crash or status" >&2; exit 1 ;;
+*) echo "setup, invites, distance, kill, crash, sql or status" >&2; exit 1 ;;
 esac

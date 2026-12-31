@@ -90,6 +90,10 @@ storm/ramp.sh run
 
 `--rate 200 --writers 500` makes the first 500 clients write, 200 rows a second between them, each on rows of its own: this is what loads the bridge and PostgreSQL. `verdict_s` in the results is the time from a write to its verdict; a write that never gets one, or a row that is not as its writer left it, ends the run. There must be fewer writers than clients in the first step: the arrivals are timed at the clients that do not write.
 
+Several rates, `--rate 50,100,200,400`, look for the limit: once every client is open, each rate gets a period. The first one the hub does not follow (95% of the verdicts in more than 2 seconds, `--max-verdict`) ends the run, and the last line gives the rate that held. When the clients could not even make the writes, it says so: the limit is then the load machine's, not the hub's. Every step is still checked row by row.
+
+With `TRUTH`, a `psql` command, every replica is compared with PostgreSQL itself at each pause, client 0 like the others. `ramp.sh` runs it on the Mac: the load machine never reaches the database. For the hub in use, with `SB_ADMIN_URL` exported: `export TRUTH='psql "$SB_ADMIN_URL" -XAt'`. Without it, the replicas are compared with client 0, and when they differ, ask PostgreSQL which side is right.
+
 `storm/ramp.sh stop` ends it at any moment. The results are in `storm/results/ramp-<date>/`: `ramp.jsonl` (one line per period), `ramp.log`, `hub.csv` (the hub's memory, load, connections and consumers, every 10 s), and `machine.csv`: the load machine's own figures over the same 10 s, to tell which side gave way. In it, `cpu_wait_pct` and `disk_wait_pct` are the share of the time in which some process waited for a CPU or for the disk, and `cpu_pct` is out of all the cores. The load average alone does not tell the two apart: the first ramp reached 104 on 16 cores while it used about 3 of them.
 
 At the end, delete the rented machine: the identities are on it. Then, in the database, close the 2,000 accesses (`/renew` refuses them at once, and the JWTs they hold end within the day) and delete the rows:
@@ -116,6 +120,11 @@ storm/ramp.sh run --steps 20,60 --period 60 --hold 2 --cut-after 10 --rate 50 --
 
 `storm/compose-hub.sh distance 30` puts PostgreSQL 30 ms away (each round trip), until its container restarts or `distance 0`. `storm/compose-hub.sh kill nats` (or `postgres`, `bridge`) is a crash under load, and `crash` restarts the whole machine without flushing its disks; start the run with `GUARD=--allow-restart` first, or the watch ends it. `hub.csv` then has each service's memory and CPU (percent of one core), and `lag_bytes`: what the bridge has not confirmed to PostgreSQL.
 
-The replicas are compared with client 0, not with PostgreSQL: when they differ, ask PostgreSQL which side is right.
+Here the replicas are compared with PostgreSQL without asking. The speed first, then the crashes at about half the limit it found:
 
-`scripts/scenarios/ramp_smoke.py` runs it on a private stack with 110 clients in about four minutes, 55 of them writing in one part, and proves that a damaged replica, a write PostgreSQL lost, a silent guard and a hub past its limits each end the run.
+```sh
+storm/ramp.sh run --steps 1000 --writers 200 --rate 50,100,200,400,800 --period 120 --settle 300 --hold 0
+GUARD=--allow-restart storm/ramp.sh run --steps 1000 --writers 200 --rate 200 --period 300 --settle 300 --hold 2 --no-cut
+```
+
+`scripts/scenarios/ramp_smoke.py` runs it on a private stack with 110 clients in about six minutes, 55 of them writing in one part, and proves that a damaged replica (client 0 included), a write PostgreSQL lost, a silent guard and a hub past its limits each end the run, and that rising rates stop at the limit.
