@@ -18,13 +18,14 @@ requests, so this checks what a kept connection could get wrong, on a private st
   F. the bridge's own questions, asked in the replication loop: 100 new mappings ask PostgreSQL
      nothing (only a principal whose ban NATS retains is asked about: has it a revoked key?), and
      as many removed at once (was a purge asked for?) share one connection; that connection
-     killed, the next mapping is published and a revoked principal's ban is still not lifted
+     killed, the next mapping is published and a revoked principal's ban is still not lifted;
+     NATS silent when it is asked: no ban is lifted, and the log says so
 
 Usage:  python scripts/scenarios/enroll_pool.py
 Needs a PostgreSQL superuser at 127.0.0.1:${ZB_TEST_PG_PORT:-5432}, with max_connections of
 at least 60, nats-server and zig-out/bin/bridge.
 """
-import base64, concurrent.futures, json, os, pathlib, subprocess, sys, tempfile, time, urllib.error, urllib.parse, urllib.request
+import base64, concurrent.futures, json, os, pathlib, signal, subprocess, sys, tempfile, time, urllib.error, urllib.parse, urllib.request
 
 import nkeys
 
@@ -182,6 +183,19 @@ def run(stack):
     check(kept()[before:] == ["dev2"], "and a principal with a revoked key keeps its ban")
     while "'fleet-1' mapped again — the ban" not in logged() and time.monotonic() - t < 20: time.sleep(.2)
     check("'fleet-1' mapped again — the ban" in logged() and set(kept()) == {"dev2"}, "nobody else does: fleet-1, unmapped and mapped again, has its ban lifted")
+
+    # fleet-2 is banned. NATS falls silent for 7 s: past the question's 5 s, back before a delete sent after it would give up.
+    nats_pid = stack.procs["nats"].pid
+    os.kill(nats_pid, signal.SIGSTOP)
+    try:
+        stack.sql("INSERT INTO zebridge_user_tenants (principal, tenant_id) VALUES ('fleet-2', 'acme')")
+        time.sleep(7)
+    finally: os.kill(nats_pid, signal.SIGCONT)
+    t = time.monotonic()
+    while "'fleet-2' mapped, but NATS did not say" not in logged() and time.monotonic() - t < 20: time.sleep(.2)
+    check("'fleet-2' mapped, but NATS did not say" in logged(), "NATS silent: the bridge says it does not know whether fleet-2 is banned")
+    stack.sql("INSERT INTO zebridge_user_tenants (principal, tenant_id) VALUES ('after-silence', 'acme')")
+    check(mapped("after-silence", 1)[0] and "'fleet-2' mapped again" not in logged(), "NATS back: mappings are published again, and fleet-2's ban was left in place")
 
     note(f"A, the end: {IDLE_SECONDS} s unused")
     time.sleep(IDLE_SECONDS * 1.25 + 5)
