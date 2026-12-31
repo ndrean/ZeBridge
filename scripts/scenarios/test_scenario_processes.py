@@ -36,6 +36,9 @@ class WorkerGuardTests(unittest.TestCase):
     def test_only_an_exact_admission_option_is_exempt(self):
         self.assertTrue(self.guard("12\n", "zig-out/bin/bridge --pub mutation-ingress\n"))
 
+    def test_a_shell_that_only_mentions_the_path_is_not_a_bridge(self):
+        self.assertFalse(self.guard("12\n", "/bin/zsh -c zig build && ls zig-out/bin/bridge && date\n"))
+
     def test_failed_process_inspection_refuses(self):
         self.assertTrue(self.guard("12\n", code=1))
 
