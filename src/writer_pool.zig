@@ -57,7 +57,7 @@ pub const Pool = struct {
 
     /// Give a connection back. One that failed, or that is not between transactions, is closed.
     pub fn release(self: *Pool, conn: *c.PGconn) void {
-        if (c.PQstatus(conn) == c.CONNECTION_OK and c.PQtransactionStatus(conn) == c.PQTRANS_IDLE) {
+        if (c.PQstatus(conn) == c.CONNECTION_OK and c.PQtransactionStatus(conn) == c.PQTRANS_IDLE and c.PQpipelineStatus(conn) == c.PQ_PIPELINE_OFF) {
             self.lock.lockUncancelable(self.io);
             defer self.lock.unlock(self.io);
             if (self.len < self.idle.len) {

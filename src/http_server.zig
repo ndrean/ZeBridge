@@ -582,8 +582,19 @@ pub const Server = struct {
             "  ON CONFLICT (user_pubkey) DO UPDATE SET principal = EXCLUDED.principal," ++
             "    tenant_id = EXCLUDED.tenant_id, enrolled_at = now()" ++
             ") SELECT principal, tenant_id FROM redeemed";
-        const res = c.PQexecParams(conn, redeem_sql, 2, null, &params[0], null, null, 0);
+        // §10fn: the JWT carries EVERY tenant the roster lists for the principal, not
+        // only the invite's — a second invite for a known principal is a join, and the
+        // read grants (one per tag) must match the write set (the roster) or the client
+        // writes rows it can never read back. Read after the redeem committed: a
+        // data-modifying CTE's rows are invisible to the statement that wrote them, and of
+        // two invites redeemed at once the later one sees both.
+        const roster_sql =
+            "SELECT tenant_id::text FROM public.zebridge_user_tenants WHERE principal =" ++
+            " (SELECT principal FROM public.zebridge_principal_keys WHERE user_pubkey = $1) ORDER BY tenant_id";
+        const roster_params = [_]?[*:0]const u8{pub_z.ptr};
+        const res, const roster = twoInOne(conn, redeem_sql, &params, roster_sql, &roster_params);
         defer c.PQclear(res);
+        defer c.PQclear(roster);
         // PostgreSQL went away or ran out of time: not a verdict on the code. 503, which the
         // libraries retry, where a 403 is final. Not retried here: if the connection died
         // after the commit, the code is spent, and the retry is told so.
@@ -599,14 +610,9 @@ pub const Server = struct {
         const principal = std.mem.span(c.PQgetvalue(res, 0, 0));
         const tenant = std.mem.span(c.PQgetvalue(res, 0, 1));
 
-        // §10fn: the JWT carries EVERY tenant the roster lists for the principal, not
-        // only the invite's — a second invite for a known principal is a join, and the
-        // read grants (one per tag) must match the write set (the roster) or the client
-        // writes rows it can never read back. Read after the redeem committed: a
-        // data-modifying CTE's rows are invisible to the statement that wrote them.
         var tenants_arena = std.heap.ArenaAllocator.init(self.allocator);
         defer tenants_arena.deinit();
-        const tenants = rosterTenants(tenants_arena.allocator(), conn, principal) catch &.{tenant};
+        const tenants = rosterTenants(tenants_arena.allocator(), roster) catch &.{tenant};
 
         const jwt = jwt_mint.mint(
             self.allocator,
@@ -1212,13 +1218,44 @@ pub const Server = struct {
     // data is worth removing rather than leaving for someone to rediscover.
 };
 
+/// Two statements in one round trip, each its own transaction: the second runs once the first has
+/// committed, and even when it was refused. A result is null when the server did not say how its
+/// statement ended, its commit included. The caller clears both.
+fn twoInOne(conn: *c.PGconn, first: [:0]const u8, first_params: []const ?[*:0]const u8, second: [:0]const u8, second_params: []const ?[*:0]const u8) struct { ?*c.PGresult, ?*c.PGresult } {
+    var out = [2]?*c.PGresult{ null, null };
+    if (c.PQenterPipelineMode(conn) != 1) return .{ null, null };
+    const sent = c.PQsendQueryParams(conn, first.ptr, @intCast(first_params.len), null, first_params.ptr, null, null, 0) == 1 and
+        c.PQpipelineSync(conn) == 1 and
+        c.PQsendQueryParams(conn, second.ptr, @intCast(second_params.len), null, second_params.ptr, null, null, 0) == 1 and
+        c.PQpipelineSync(conn) == 1;
+    var done: usize = 0; // statements whose transaction has ended
+    var nulls: usize = 0;
+    while (sent and done < 2 and nulls < 8 and c.PQstatus(conn) == c.CONNECTION_OK) {
+        const r = c.PQgetResult(conn) orelse {
+            nulls += 1;
+            continue;
+        };
+        if (c.PQresultStatus(r) == c.PGRES_PIPELINE_SYNC) {
+            c.PQclear(r);
+            done += 1;
+        } else {
+            // A second result is the commit's refusal: it is the statement's end.
+            c.PQclear(out[done]);
+            out[done] = r;
+        }
+    }
+    for (out[done..]) |*r| {
+        c.PQclear(r.*);
+        r.* = null;
+    }
+    // Still in pipeline mode: `Pool.release` closes the connection.
+    _ = c.PQexitPipelineMode(conn);
+    return .{ out[0], out[1] };
+}
+
 /// §10fn: the principal's memberships, sorted — what the JWT's tags and a client's
 /// `$KV.tenants.<principal>` list both come from.
-fn rosterTenants(a: std.mem.Allocator, conn: *c.PGconn, principal: []const u8) ![]const []const u8 {
-    const pz = try a.dupeSentinel(u8, principal, 0);
-    const params = [_]?[*:0]const u8{pz.ptr};
-    const res = c.PQexecParams(conn, "SELECT tenant_id::text FROM public.zebridge_user_tenants WHERE principal = $1 ORDER BY tenant_id", 1, null, &params[0], null, null, 0);
-    defer c.PQclear(res);
+fn rosterTenants(a: std.mem.Allocator, res: ?*c.PGresult) ![]const []const u8 {
     if (c.PQresultStatus(res) != c.PGRES_TUPLES_OK) return error.RosterUnavailable;
     const n: usize = @intCast(c.PQntuples(res));
     const out = try a.alloc([]const u8, n);
