@@ -3,12 +3,16 @@
 steps, held, cut off once all together, and compared with the writer at the end of every period.
 Run it through ramp.sh, which watches the hub and stops this when the hub is in trouble (README "Ramp").
 
-  ramp.py run IDS --bridge URL [--steps 500,1000,1500,2000] [--period 900] [--hold 7] [--guard FILE]
+  ramp.py run IDS --bridge URL [--steps 500,1000,1500,2000] [--rate 1] [--period 900] [--hold 7] [--guard FILE]
       On the load machine. Clients 0 to --writers - 1 share --rate writes a second, each on rows of its
       own. Every period: the step's clients are opened together, then the writes flow, then they pause:
       client 0 must hold what every writer wrote, and every replica what client 0 holds. In the first hold period every NATS connection of this machine is cut
       (`ss -K` on the NATS port only) and each client is timed back. One JSON line per period in --out,
       and this machine's CPU, disk waits and memory every 10 s in machine.csv beside it.
+      Several rates (--rate 50,100,200): one period each once every client is open, up to the first the hub
+      does not follow (--max-verdict), which ends the run.
+      With --truth, the rows are PostgreSQL's own instead of client 0's: they are asked for at each pause,
+      through the guard, the only one that reaches the database.
       A failed check, clients that cannot open, or a --guard file not touched for --guard-age seconds
       end the run and every connection with it.
 
@@ -17,7 +21,7 @@ Run it through ramp.sh, which watches the hub and stops this when the hub is in 
       machine's guard file while they are good. A limit passed stops the run at once; a guard that
       dies, or a Mac that sleeps, stops it too, by silence.
 """
-import argparse, bisect, json, math, os, pathlib, queue, random, resource, shutil, signal, sqlite3, subprocess, sys, threading, time
+import argparse, bisect, hashlib, json, math, os, pathlib, queue, random, resource, shutil, signal, sqlite3, subprocess, sys, threading, time
 from collections import Counter
 from datetime import datetime, timezone
 
@@ -107,7 +111,7 @@ def worker(args):
         def writer(self):
             """This process's writers in turn, at their share of --rate. A schedule, not a pause after each write:
             a pause made 15 a second of 20."""
-            every, k, due = args.writers / (args.rate * len(self.mine)), 0, time.monotonic()
+            k, due = 0, time.monotonic()
             while True:
                 if self.paused.is_set():
                     time.sleep(0.2)
@@ -122,7 +126,7 @@ def worker(args):
                         except Exception as e:
                             self.errors["write"] += 1
                             print(f"✗ {now()} client {args.offset + i}, write {k}: {e}", file=sys.stderr, flush=True)
-                due = max(due + every, time.monotonic() - 1)   # late: catch up on a second at most
+                due = max(due + args.writers / (self.rate * len(self.mine)), time.monotonic() - 1)   # late: catch up on a second at most
                 time.sleep(max(0, due - time.monotonic()))
 
         def do(self, m):
@@ -142,6 +146,7 @@ def worker(args):
                     t.join()
                 return {"took": took, "failed": failed}
             if m["do"] == "write":   # the processes that hold writers
+                self.rate = m["rate"]
                 self.paused.clear()
                 if not getattr(self, "started", False):
                     self.started = True
@@ -247,7 +252,7 @@ def machine_line(proc, before, now, seconds):
 class Ramp:
     def __init__(self, args):
         self.args, self.workers, self.answers, self.stopped, self.clients = args, [], queue.Queue(), None, 0
-        self.steps = [int(s) for s in args.steps.split(",")]
+        self.steps, self.rates = [int(s) for s in args.steps.split(",")], [float(r) for r in args.rate.split(",")]
         self.logs = pathlib.Path(args.logs)
         self.logs.mkdir(parents=True, exist_ok=True)
 
@@ -307,7 +312,7 @@ class Ramp:
     def spawn(self, offset):
         a = self.args
         p = subprocess.Popen([sys.executable, __file__, "worker", a.ids, "--offset", str(offset), "--count", str(min(PER_PROCESS, self.steps[-1] - offset)),
-                              "--bridge", a.bridge, "--tenant", a.tenant, "--rate", str(a.rate), "--writers", str(a.writers), "--dbs", a.dbs],
+                              "--bridge", a.bridge, "--tenant", a.tenant, "--rate", str(self.rates[0]), "--writers", str(a.writers), "--dbs", a.dbs],
                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=open(self.logs / f"w{offset:05d}.log", "w"), text=True)
         k = len(self.workers)
         self.workers.append((offset, p))
@@ -348,8 +353,21 @@ class Ramp:
             raise Abort(f"the cut failed: {cmd}")
         return t
 
-    def period(self, n, target, cut):
-        a, line = self.args, {"period": n, "at": datetime.now(timezone.utc).isoformat(), "clients": target}
+    def truth(self):
+        """PostgreSQL's live rows, id → note: the guard sees the question at its next reading, and answers."""
+        ask, answer = (pathlib.Path(self.args.guard + e) for e in (".ask", ".truth"))
+        answer.unlink(missing_ok=True)
+        ask.write_text("rows\n")
+        end = time.monotonic() + self.args.settle
+        while not answer.exists():
+            if time.monotonic() > end:
+                raise Abort(f"PostgreSQL's rows did not come in {self.args.settle:.0f} s")
+            self.alive()
+            time.sleep(.5)
+        return json.loads(answer.read_text())
+
+    def period(self, n, target, rate, cut):
+        a, line = self.args, {"period": n, "at": datetime.now(timezone.utc).isoformat(), "clients": target, "rate": rate}
         start, self.clients = time.monotonic(), target
         while len(self.workers) * PER_PROCESS < target:
             self.spawn(len(self.workers) * PER_PROCESS)
@@ -364,7 +382,7 @@ class Ramp:
             raise Abort(f"{len(failed)} clients could not open, e.g. {failed[0]}")
         joined = time.time()
         writing = [k for k in every if self.workers[k][0] < a.writers]
-        self.ask(writing, {"do": "write"})
+        self.ask(writing, {"do": "write", "rate": rate})
         at = None
         if cut:
             self.wait(a.cut_after)
@@ -406,8 +424,14 @@ class Ramp:
         line["outcomes"], line["no_verdict"], line["write_errors"] = dict(outcomes), sum(x["open"] for x in wrote), sum(x["write_errors"] for x in wrote)
         if took:
             line["verdict_s"] = {n: round(took[min(len(took) - 1, int(len(took) * p))], 2) for n, p in (("median", .5), ("p95", .95), ("p99", .99), ("slowest", 1))}
-        live = self.ask([0], {"do": "live", "settle": a.settle, "rows": {k: v for x in wrote for k, v in x["rows"].items()},
-                              "gone": [k for x in wrote for k in x["gone"]]})[0]
+        left, gone = {k: v for x in wrote for k, v in x["rows"].items()}, [k for x in wrote for k in x["gone"]]
+        truth = self.truth() if a.truth else None
+        if truth is None:
+            live = self.ask([0], {"do": "live", "settle": a.settle, "rows": left, "gone": gone})[0]
+        else:   # every verdict is in: PostgreSQL holds the writers' last word, and every replica, client 0 too, must hold PostgreSQL's
+            wrong = sorted([k for k, v in left.items() if truth.get(k) != v] + [k for k in gone if k in truth])
+            live = {"md5": hashlib.md5(",".join(f"{k}:{truth[k]}" for k in sorted(truth)).encode()).hexdigest(),   # soak.py's
+                    "rows": len(truth), "wrong": len(wrong), "sample": wrong[:10]}
         line["wrong"], line["wrong_sample"] = live["wrong"], live["sample"]
         t = time.monotonic()
         checks = self.ask(every, {"do": "check", "md5": live["md5"], "settle": a.settle})
@@ -415,7 +439,7 @@ class Ramp:
         line.update(rows=live["rows"], md5=live["md5"], settle_s=round(time.monotonic() - t, 1),
                     disagree=behind[:20], disagree_count=len(behind), client_errors=sum(c["errors"] for c in checks))
         if behind:   # how the first one differs
-            want, got = self.ask([0], {"do": "rows", "client": 0})[0]["rows"], self.ask([behind[0] // PER_PROCESS], {"do": "rows", "client": behind[0]})[0]["rows"]
+            want, got = self.ask([0], {"do": "rows", "client": 0})[0]["rows"] if truth is None else truth, self.ask([behind[0] // PER_PROCESS], {"do": "rows", "client": behind[0]})[0]["rows"]
             line["sample"] = {"client": behind[0], "missing": sorted(set(want) - set(got))[:10], "extra": sorted(set(got) - set(want))[:10],
                               "differ": {k: [want[k], got[k]] for k in sorted(set(want) & set(got)) if want[k] != got[k]}}
         with open(a.out, "a") as f:
@@ -425,25 +449,42 @@ class Ramp:
         if live["wrong"] or line["no_verdict"]:
             raise Abort(f"{line['no_verdict']} write(s) without a verdict; {live['wrong']} row(s) not as their writer left them, e.g. {live['sample'][:3]}")
         if behind:
-            raise Abort(f"{len(behind)} replica(s) differ from the writer, e.g. client {behind[0]}: their files are kept in {a.dbs}")
+            raise Abort(f"{len(behind)} replica(s) differ from {'the writer' if truth is None else 'PostgreSQL'}, e.g. client {behind[0]}: their files are kept in {a.dbs}")
+        return line
 
     def run(self):
         have = len(list(pathlib.Path(self.args.ids).glob("*.identity")))
         if have < self.steps[-1] or self.steps != sorted(self.steps) or self.steps[0] < 2:
             sys.exit(f"--steps {self.args.steps}: rising numbers from 2, at most the {have} identities in {self.args.ids}")
-        if not 1 <= self.args.writers < self.steps[0] or self.args.rate <= 0:
+        if not 1 <= self.args.writers < self.steps[0] or min(self.rates) <= 0:
             sys.exit(f"--writers {self.args.writers}, --rate {self.args.rate}: from 1 writer to one fewer than the first step ({self.steps[0]}: the others time the arrivals), a rate over 0")
+        if self.args.truth and not self.args.guard:
+            sys.exit("--truth: the rows come through --guard")
         for s in (signal.SIGTERM, signal.SIGINT):
             signal.signal(s, lambda *_: setattr(self, "stopped", "stopped by a signal"))
         if self.args.trim:
             threading.Thread(target=self.trim, daemon=True).start()
         if sys.platform == "linux":
             threading.Thread(target=self.machine, daemon=True).start()
-        plan = [(t, False) for t in self.steps] + [(self.steps[-1], i == 0 and not self.args.no_cut) for i in range(self.args.hold)]
-        say(f"▶ {self.steps} then {self.args.hold} hold period(s), {self.args.period:.0f} s each: about {len(plan) * self.args.period / 60:.0f} min")
+        top, rates = self.steps[-1], self.rates
+        plan = ([(t, rates[0], False) for t in self.steps] + [(top, r, False) for r in rates[1:]]
+                + [(top, rates[-1], i == 0 and not self.args.no_cut) for i in range(self.args.hold)])
+        say(f"▶ {self.steps} at {self.args.rate} writes/s, then {self.args.hold} hold period(s), {self.args.period:.0f} s each: about {len(plan) * self.args.period / 60:.0f} min")
         try:
-            for n, (target, cut) in enumerate(plan, 1):
-                self.period(n, target, cut)
+            held = None
+            for n, (target, rate, cut) in enumerate(plan, 1):
+                line = self.period(n, target, rate, cut)
+                if len(rates) > 1:
+                    p95 = line.get("verdict_s", {}).get("p95", math.inf)
+                    if line["writes_s"] < rate * .9:
+                        why = f"the clients made only {line['writes_s']}: this machine's limit (machine.csv), or too few writers"
+                    elif p95 > self.args.max_verdict:
+                        why = f"verdicts in {p95} s (p95), over {self.args.max_verdict:g}"
+                    else:
+                        held = rate
+                        continue
+                    say(f"■ the limit: {rate:g} writes/s asked, {why}. Held: {'none' if held is None else f'{held:g}/s'}. Every check passed")
+                    return 0
             say("■ done, every check passed")
             return 0
         except Abort as e:
@@ -507,6 +548,9 @@ while True:
 '''
 
 
+TRUTH = "SELECT coalesce(json_object_agg(id, coalesce(note, '')), '{{}}') FROM storm_items WHERE tenant_id = '{tenant}' AND deleted_at IS NULL;\n"
+
+
 def guard(args):
     ssh = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=3"]
 
@@ -530,8 +574,9 @@ def guard(args):
                 except ValueError:
                     pass   # cut in the middle of a line
 
-    def gen(cmd):
-        return subprocess.run(["sh", "-c", cmd] if args.sampler else [*ssh, args.gen, cmd], timeout=30).returncode
+    def gen(cmd, given=""):
+        """Its output. The question asked at a pause (Ramp.truth) comes back with the touch."""
+        return subprocess.run(["sh", "-c", cmd] if args.sampler else [*ssh, "-C", args.gen, cmd], timeout=30, input=given, stdout=subprocess.PIPE, text=True).stdout
     first, out = None, open(args.out, "a")
     for s in numbers():
         if first is None:
@@ -549,9 +594,14 @@ def guard(args):
             gen(args.stop_cmd)
             return 1
         try:
-            gen(args.touch_cmd)
+            if gen(args.touch_cmd) and args.truth:
+                r = subprocess.run(["sh", "-c", args.truth], input=TRUTH.format(tenant=args.tenant), capture_output=True, text=True, timeout=30)
+                if r.returncode == 0:
+                    gen(args.answer_cmd, r.stdout)
+                else:   # asked again at the next reading
+                    say(f"PostgreSQL does not answer: {r.stderr.strip()[-200:]}")
         except subprocess.TimeoutExpired:
-            say("the load machine does not answer")
+            say("the load machine, or PostgreSQL, does not answer")
     say("✗ no more numbers from the hub: the clients stop by themselves")
     return 1
 
@@ -562,9 +612,12 @@ def main():
     r, w, g = sub.add_parser("run"), sub.add_parser("worker"), sub.add_parser("guard")
     for p in (r, w):
         p.add_argument("ids"); p.add_argument("--bridge", required=True); p.add_argument("--tenant", default="ramp")
-        p.add_argument("--rate", type=float, default=1.0, help="writes a second, all writers together")
         p.add_argument("--writers", type=int, default=1, help="clients that write, from client 0 on")
         p.add_argument("--dbs", default=str(HERE / "ramp-run"))
+    w.add_argument("--rate", type=float, required=True)
+    r.add_argument("--rate", default="1", help="writes a second, all writers together; several, rising: a period each")
+    r.add_argument("--max-verdict", type=float, default=2, help="with several rates: the seconds in which 95%% of the verdicts must come")
+    r.add_argument("--truth", action="store_true", help="compare with PostgreSQL's rows, asked for through the guard (its own --truth)")
     r.add_argument("--steps", default="500,1000,1500,2000")
     r.add_argument("--period", type=float, default=900, help="seconds of a step, and of a hold period")
     r.add_argument("--hold", type=int, default=7, help="periods at the last step")
@@ -579,7 +632,10 @@ def main():
     w.add_argument("--offset", type=int, required=True); w.add_argument("--count", type=int, required=True)
     g.add_argument("--hub", default=""); g.add_argument("--gen", default=""); g.add_argument("--out", default="hub.csv")
     g.add_argument("--min-free-mb", type=int, default=4096); g.add_argument("--max-consumers", type=int, default=15000, help="the fullest stream's; nats-server refuses more at 20000")
-    g.add_argument("--touch-cmd", default="touch ramp/guard"); g.add_argument("--stop-cmd", default="sudo systemctl stop ramp")
+    g.add_argument("--touch-cmd", default="touch ramp/guard; cat ramp/guard.ask 2>/dev/null"); g.add_argument("--stop-cmd", default="sudo systemctl stop ramp")
+    g.add_argument("--truth", default="", help="a command, here, that runs the SQL on its stdin and prints bare rows (psql -XAt)")
+    g.add_argument("--tenant", default="ramp")
+    g.add_argument("--answer-cmd", default="cat > ramp/guard.part && mv ramp/guard.part ramp/guard.truth && rm -f ramp/guard.ask")
     g.add_argument("--allow-restart", action="store_true", help="for a run in which they are killed on purpose")
     g.add_argument("--retries", type=int, default=1000, help="times the connection to the hub is opened again"); g.add_argument("--retry-wait", type=float, default=5)
     g.add_argument("--sampler", default="", help="a local command instead of the hub (ramp_smoke.py)")

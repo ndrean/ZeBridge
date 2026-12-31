@@ -9,10 +9,13 @@
   C  a silent guard ends the run, and every connection with it
   D  the guard stops the run when a number of the hub passes its limit, and not before; it asks again when the
      connection to the hub drops
+  E  rising rates, every replica compared with PostgreSQL's own rows (the guard carries them); the rate that
+     cannot be followed ends the run as its result, not as a failure
+  F  a damaged client 0 is the one named: it is no longer what the others are compared with
 
 Needs a built bridge and libzb (ZB_LIBZB), PostgreSQL at 127.0.0.1:5432, nats-server.
 """
-import asyncio, json, os, pathlib, sqlite3, subprocess, sys, tempfile, time, urllib.request
+import asyncio, json, os, pathlib, shlex, sqlite3, subprocess, sys, tempfile, time, urllib.request
 
 import zb
 from hub_fallback_stage2 import LIBRARY, port
@@ -150,6 +153,38 @@ async def main():
                                 f"echo x >> {n}; [ $(wc -l < {n}) -gt 1 ] && tail -n 2 {tmp}/hub.txt || cat {tmp}/one.txt",
                                 "--touch-cmd", "true", "--stop-cmd", f"touch {tmp}/stopped2", "--out", str(tmp / "hub2.csv")], capture_output=True, text=True, timeout=30)
             check(r.returncode == 1 and "asking again" in r.stdout and (tmp / "stopped2").exists(), f"D  asked again after a dropped connection ({r.stdout.strip()})")
+
+            # E and F, with a guard: client 0's rows are not asked for, PostgreSQL's are
+            def watched(name, truth, *extra):
+                beat = tmp / f"{name}-guard"
+                beat.touch()
+                g = subprocess.Popen([*RAMP, "guard", "--sampler", f"while echo '{json.dumps(good)}'; do sleep 1; done", "--stop-cmd", "true", "--tenant", "soak",
+                                      "--touch-cmd", f"touch {beat}; cat {beat}.ask 2>/dev/null", "--truth", truth,
+                                      "--answer-cmd", f"cat > {beat}.part && mv {beat}.part {beat}.truth && rm -f {beat}.ask", "--out", str(tmp / f"{name}.csv")],
+                                     stdout=open(tmp / f"{name}-guard.log", "w"), start_new_session=True)
+                return ramp(name, "--no-cut", "--writers", "20", "--truth", "--guard", str(beat), *extra), g
+
+            psql = shlex.join([*s.psql, "-d", s.name])
+            once = f"[ -e {tmp}/asked ] || {{ touch {tmp}/asked; echo down >&2; exit 1; }}; {psql}"   # PostgreSQL away at the first question
+            p, g = watched("e", once, "--steps", "60", "--period", "12", "--hold", "5", "--rate", "10,40,4000")
+            rc, got = await ended(p, 120), lines("e")
+            os.killpg(g.pid, 15)
+            log = (tmp / "e.log").read_text()
+            print(log)
+            check(rc == 0 and [(l["rate"], l["disagree_count"], l["wrong"]) for l in got] == [(10, 0, 0), (40, 0, 0), (4000, 0, 0)] and "■ the limit: 4000 writes/s" in log and "Held: 40/s" in log,
+                  f"E  three rates, the last one not followed, every replica PostgreSQL's (exit {rc}, {[(l['rate'], l['writes_s'], l.get('verdict_s')) for l in got]})")
+            check(bool(got) and got[-1]["md5"] == s.sql(PG_MD5) and "PostgreSQL does not answer: down" in (tmp / "e-guard.log").read_text(), "E  the md5 is PostgreSQL's; a question it did not answer is asked again")
+            p, g = watched("f", psql, "--steps", "60", "--period", "15", "--hold", "3", "--settle", "8")
+            await said("f", "opened", 60)
+            await asyncio.sleep(2)
+            db = sqlite3.connect(tmp / "f" / "00000.db", timeout=10)
+            db.execute("DELETE FROM storm_items WHERE id IN (SELECT id FROM storm_items WHERE id LIKE 'soak-%' AND deleted_at IS NULL LIMIT 40)")
+            db.commit()
+            db.close()
+            rc, got = await ended(p, 90), lines("f")
+            os.killpg(g.pid, 15)
+            check(rc == 1 and [l["disagree"] for l in got] == [[0]] and "differ from PostgreSQL" in (tmp / "f.log").read_text(),
+                  f"F  client 0, damaged, is the one named (exit {rc}, {[l['disagree'][:5] for l in got]})")
         finally:
             s.stop()
     print("PASS" if not fails else f"FAIL: {fails}")
