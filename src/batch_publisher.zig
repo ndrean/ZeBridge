@@ -111,6 +111,7 @@ pub const CDCEvent = struct {
     msg_id_len: u8 = 0,
 
     relation_id: u32 = 0, // PostgreSQL relation OID (for schema version tracking)
+    session: u32 = 0, // the replication session it came in (EventProcessor.newSession)
     lsn: u64 = 0, // WAL LSN for this event
 
     // Packed data area - column names and values packed contiguously
@@ -510,6 +511,9 @@ pub const BatchPublisher = struct {
 
     // Atomic state shared between threads
     last_confirmed_lsn: std.atomic.Value(u64), // Last LSN confirmed by NATS
+    /// The replication session (`EventProcessor.newSession`) of `last_confirmed_lsn`, stored after it.
+    confirmed_session: std.atomic.Value(u32) = .init(0),
+    acked: nats_publisher.Acked, // the flush thread's
     fatal_error: std.atomic.Value(bool), // Set when NATS reconnection fails
     flush_complete: std.atomic.Value(bool), // Set when flush thread finishes final flush
     force_flush: std.atomic.Value(bool), // Set by WAL thread on COMMIT
@@ -701,6 +705,7 @@ pub const BatchPublisher = struct {
             .pending_events = pending_events,
             .free_slots = free_slots,
             .last_confirmed_lsn = std.atomic.Value(u64).init(0),
+            .acked = .{ .allocator = allocator },
             .fatal_error = std.atomic.Value(bool).init(false),
             .flush_complete = std.atomic.Value(bool).init(false),
             .flush_thread = null,
@@ -749,6 +754,7 @@ pub const BatchPublisher = struct {
         while (it.next()) |k| allocator.free(k.*);
         self.streamless.deinit(allocator);
         self.members.deinit(allocator);
+        self.acked.deinit();
         if (self.members_arena) |*ar| ar.deinit();
 
         // 2. Unlock the data slab from RAM (symmetric with mlock in init)
@@ -784,8 +790,10 @@ pub const BatchPublisher = struct {
     }
 
     /// Get the last LSN that was successfully confirmed by NATS
-    /// Called only when ACK thresholds are met (bytes/time/keepalive)
-    pub fn getLastConfirmedLsn(self: *BatchPublisher) u64 {
+    /// Called only when ACK thresholds are met (bytes/time/keepalive). 0 until something of `session` is:
+    /// what an earlier one left in the ring says nothing about what the slot sends again.
+    pub fn getLastConfirmedLsn(self: *BatchPublisher, session: u32) u64 {
+        if (self.confirmed_session.load(.seq_cst) != session) return 0;
         return self.last_confirmed_lsn.load(.seq_cst);
     }
 
@@ -883,6 +891,9 @@ pub const BatchPublisher = struct {
         }
 
         while (!self.should_stop.load(.seq_cst)) {
+            if (batch.items.len == 0) self.publisher.probe();
+            // Before the first pop: an event off the queue and not yet acknowledged must never look drained.
+            self.draining.store(true, .seq_cst);
             // Drain events from the queue until we hit a threshold
             while (batch.items.len < self.config.max_events and
                 current_payload_size < self.config.max_payload_bytes)
@@ -910,7 +921,7 @@ pub const BatchPublisher = struct {
             const reason_max_payload = current_payload_size >= self.config.max_payload_bytes;
             const reason_timeout = time_elapsed >= self.config.max_wait_ms;
 
-            if (batch.items.len > 0) self.draining.store(true, .release);
+            if (batch.items.len == 0) self.draining.store(false, .release);
             const should_flush = batch.items.len > 0 and (force or reason_max_events or reason_max_payload or reason_timeout);
 
             if (should_flush) {
@@ -1006,11 +1017,12 @@ pub const BatchPublisher = struct {
 
     /// Update confirmed LSN and return slots to free queue after successful publish
     fn updateConfirmedLsn(self: *BatchPublisher, batch_items: []usize) void {
-        // Calculate maximum LSN in this batch
+        // Calculate maximum LSN in this batch, of its newest session: they follow each other in the ring
+        const session = self.events[batch_items[batch_items.len - 1]].session;
         var max_lsn: u64 = 0;
         for (batch_items) |slot_idx| {
             const event = &self.events[slot_idx];
-            if (event.lsn > max_lsn) {
+            if (event.session == session and event.lsn > max_lsn) {
                 max_lsn = event.lsn;
             }
         }
@@ -1018,6 +1030,7 @@ pub const BatchPublisher = struct {
         // Update last confirmed LSN after successful flush
         if (max_lsn > 0) {
             self.last_confirmed_lsn.store(max_lsn, .seq_cst);
+            self.confirmed_session.store(session, .seq_cst);
             log.debug("Updated last confirmed LSN to {x}", .{max_lsn});
         }
 
@@ -1046,7 +1059,7 @@ pub const BatchPublisher = struct {
         // "nobody answered", and without the subject an operator cannot tell whether a
         // stream is missing, a bucket was wiped, or one subject in a mixed batch is
         // unrouted (diagnosed the hard way 2026-09-17).
-        self.publisher.publishRetrying(subject, msg_id, data, retries) catch |err| {
+        self.publisher.publishRetrying(subject, msg_id, data, retries, &self.acked) catch |err| {
             // A tenant subject with no stream: publishSubjectGroup decides (skip, or say
             // it), so a tenant nobody is mapped to yet does not log once per event.
             const tenant_503 = err == error.NoStreamResponse and
@@ -1195,7 +1208,7 @@ pub const BatchPublisher = struct {
             // The window is closed before anything below may publish: `publish` can
             // reconnect, and a reconnect waits for every window on the connection to close
             // (Publisher.teardown) — this thread's own included.
-            var win = try self.publisher.beginWindow(self.allocator);
+            var win = try self.publisher.beginWindow(self.allocator, &self.acked);
             defer win.deinit();
             for (groups.items) |*g| {
                 const eg = try self.encodeGroup(g.indices.items);

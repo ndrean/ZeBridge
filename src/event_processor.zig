@@ -1047,6 +1047,7 @@ pub const EventProcessor = struct {
         try event.setTable(table);
         try event.setOperation(operation);
         try event.setMsgId(msg_id);
+        event.session = self.session;
 
         // Set remaining fields
         event.relation_id = relation_id;

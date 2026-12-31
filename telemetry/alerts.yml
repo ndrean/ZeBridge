@@ -177,7 +177,7 @@ groups:
 
       # ── nats-server: what the bridge's guarantees assume of it ─────────────────────────────────
       - alert: NatsSyncIntervalTooLong
-        # The bridge confirms a WAL position CONFIRM_HOLD_MS (6 s) after NATS acknowledged it, so a
+        # The bridge confirms a WAL position CONFIRM_HOLD_MS (15 s) after NATS acknowledged it, so a
         # flush every 5 s is on disk first (OPERATIONS, power loss). A conf without the line falls back to
         # 2 minutes. The bridge cannot see NATS's conf; this compares with the default hold, not the running one.
         expr: gnatsd_varz_jetstream_config_sync_interval / 1e9 > 5   # nanoseconds

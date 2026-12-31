@@ -41,7 +41,7 @@ dependencies {
 }
 
 mavenPublishing {
-    coordinates("eu.zebridge", "zebridge-android", "0.3.12")
+    coordinates("eu.zebridge", "zebridge-android", "0.3.13")
     configure(AndroidSingleVariantLibrary(
         javadocJar = JavadocJar.Empty(),
         sourcesJar = SourcesJar.Sources(),

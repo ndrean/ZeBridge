@@ -19,6 +19,9 @@ More stacks play the positions and cuts that no applied message vouches for: `ru
 position is a chain's cut), `run_other_table` (an idle client moved to the stream's end over a table it
 does not follow) and `run_stale_manifest` (the manifest survived, the messages up to its cut did not).
 `run_lost_object`: the manifest survived, the object it names did not.
+`run_nats_alone`: the bridge stays up (NATS on its own machine) while NATS loses the end of its streams: back at
+once, back after longer than CONFIRM_HOLD_MS, and with the replication connection lost during the outage. The
+bridge used to go on counting the hold, confirm the lost changes to PostgreSQL, and nothing replayed them.
 `run_quiet`: no loss at all, a stream whose messages expired: nothing may be taken for a rewrite.
 `run_leaf`: the clients are connected to a seeding leaf that stays up, so no reconnect tells them.
 A part's name as the argument plays it alone.
@@ -359,6 +362,58 @@ async def run_lost_object(tmp, bridge_dies=True):
         s.stop()
 
 
+async def run_nats_alone(tmp):
+    for case, down, pg_too in (("back at once", 0.2, False), ("away longer than the hold", 9, False), ("PostgreSQL away too", 9, True)):
+        # the chain is built once: a second one would hold the lost rows and hide the hole
+        s = Stack(tmp, "pn" + str(down)[0] + str(int(pg_too)), 3600, {"CONFIRM_HOLD_MS": "6000"}, int(os.environ.get("ZB_TEST_PG_PORT", "5432")))
+        store, snap = tmp / f"{s.name}-js", tmp / f"{s.name}-at-last-fsync"
+        clients = []
+        try:
+            s.start({"dev-a": "t_a"})
+            s.create_table({"t_a": 50}, "a")
+            bridge = s.bridge_up()
+            js = await Js().open(s)
+            check(f"{case}: the tenant mapping is published", await js.tenants_ready(s.creds))
+            clients = [(f"{case}: libzb-online", Client(s, "libzb-online", "dev-a", "t_a")), (f"{case}: ts-online", TsClient(s, "ts-online", "dev-a", "t_a"))]
+            for _, c in clients: c.start()
+            first = want_of(s, T)
+            for name, c in clients: check(f"{name}: seeded ({await until(lambda: c.rows() == first, 90)} s)", c.rows() == first)
+            freeze_copy(s, store, snap)
+            for i in range(20):
+                s.sql(f"INSERT INTO {T} (id, tenant_id, note) VALUES ('lost-{i}', 't_a', 'lost')")
+                await asyncio.sleep(0.1)
+            s.sql(f"UPDATE {T} SET note = 'newest', updated_at = now() WHERE id = 'lost-0'")
+            final = want_of(s, T)
+            for name, c in clients: await until(lambda: c.rows() == final, 20)
+            end = (await js.stream("CDC_t_a")).get("last", 0)
+            await js.close()
+            check(f"{case}: NATS acknowledged the rows it is about to lose", all(c.rows() == final for _, c in clients))
+            p = s.procs.pop("nats"); p.kill(); p.wait()
+            shutil.rmtree(store); shutil.copytree(snap, store)
+            if pg_too:
+                await asyncio.sleep(1)
+                s.sql(f"SELECT pg_terminate_backend(active_pid) FROM pg_replication_slots WHERE slot_name = '{s.name}_slot'")
+            await asyncio.sleep(down)
+            s.spawn("nats", ["nats-server", "-c", str(tmp / f"{s.name}.conf")], dict(os.environ))
+            s.wait_log("nats", "Server is ready")
+            js = await Js().open(s)
+            back = (await js.stream("CDC_t_a")).get("last", 0)
+            # nobody writes again: only a replay can bring the rows back
+            t0, now = time.monotonic(), back
+            while now - back < 2 and time.monotonic() - t0 < 40:
+                await asyncio.sleep(0.5)
+                now = (await js.stream("CDC_t_a")).get("last", 0)
+            await js.close()
+            check(f"{case}: the bridge, never restarted, sends again what NATS lost (last message {end} before, {back} after the loss, {now} now)", s.procs[bridge].poll() is None and now > back)
+            fresh = [(f"{case}: libzb-fresh", Client(s, "libzb-fresh", "dev-a", "t_a")), (f"{case}: ts-fresh", TsClient(s, "ts-fresh", "dev-a", "t_a"))]
+            clients += fresh
+            for _, c in fresh: c.start()
+            await equal(clients, s, 45)
+        finally:
+            for _, c in clients: c.stop()
+            s.stop()
+
+
 async def run_lost_object_bridge_up(tmp): await run_lost_object(tmp, bridge_dies=False)
 
 
@@ -470,7 +525,7 @@ async def run_leaf(tmp):
 
 
 if __name__ == "__main__":
-    for part in (run, run_just_seeded, run_other_table, run_stale_manifest, run_lost_object, run_lost_object_bridge_up, run_quiet, run_leaf):
+    for part in (run, run_just_seeded, run_other_table, run_stale_manifest, run_lost_object, run_lost_object_bridge_up, run_nats_alone, run_quiet, run_leaf):
         if len(sys.argv) > 1 and sys.argv[1] != part.__name__: continue
         with tempfile.TemporaryDirectory(prefix="zb-pl-") as d:
             try: asyncio.run(part(pathlib.Path(d)))

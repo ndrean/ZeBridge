@@ -786,6 +786,13 @@ fn initReplicationStream(
     return pg_stream;
 }
 
+/// The position to confirm now. The sign of life is read before the losses: a connection that broke is counted
+/// before the next one gives any, so what was acknowledged before the break is never released on it.
+fn releasable(gate: *ConfirmGate, publisher: *nats_publisher.Publisher, losses_seen: u32) u64 {
+    const alive = if (gate.hold_ms == 0) utils.getMilliTimestamp() else publisher.aliveMs();
+    return if (nats_publisher.losses() == losses_seen) gate.release(alive) else 0;
+}
+
 pub fn main(init: std.process.Init) !void {
     // Flags that REPLACE the program are answered here, from argv, before the log level
     // is even resolved: their whole output is the answer, and a boot line on stderr is
@@ -1815,6 +1822,7 @@ pub fn main(init: std.process.Init) !void {
     // to fsync it (confirm_gate.zig; nats_power_loss.py).
     var gate = ConfirmGate.init(runtime_config.confirm_hold_ms);
     log.info("Confirming positions to PostgreSQL {d} ms after NATS acknowledges them (CONFIRM_HOLD_MS; nats-server sync_interval must be shorter)", .{runtime_config.confirm_hold_ms});
+    var losses_seen = nats_publisher.losses();
     // Consecutive reconnect attempts that found the slot held by a peer (see below).
     var held_streak: usize = 0;
     // The newest `wal_end` any primary keepalive carried. When the pipeline is fully
@@ -1929,8 +1937,8 @@ pub fn main(init: std.process.Init) !void {
 
         // Flush pending status updates if time threshold reached
         if (now_ms - last_status_update_time >= status_update_interval_ms) {
-            gate.offer(batch_pub.getLastConfirmedLsn(), now_ms);
-            const confirmed_lsn = gate.release(now_ms);
+            gate.offer(batch_pub.getLastConfirmedLsn(event_proc.session), now_ms);
+            const confirmed_lsn = releasable(&gate, &publisher, losses_seen);
             if (confirmed_lsn > last_ack_lsn) {
                 // Soft during an outage: the periodic timer keeps firing while the stream is
                 // down, and a `try` here killed the bridge mid-outage with error.NotConnected
@@ -1971,7 +1979,7 @@ pub fn main(init: std.process.Init) !void {
             // pg_restart.py). Drained + no open transaction makes the confirmation
             // safe: logical slots replay whole transactions by COMMIT position.
             if (tx_slots_count == 0 and batch_pub.isDrained()) gate.offer(latest_wal_end, now_ms);
-            last_ack_lsn = @max(last_ack_lsn, gate.release(now_ms));
+            last_ack_lsn = @max(last_ack_lsn, releasable(&gate, &publisher, losses_seen));
             // Soft during an outage: the periodic timer keeps firing while the stream is
             // down, and a `try` here killed the bridge mid-outage with error.NotConnected
             // (pg_restart.py, 2026-09-03) — the reconnect loop owns recovery, an unsent
@@ -2071,6 +2079,19 @@ pub fn main(init: std.process.Init) !void {
             break;
         }
 
+        // NATS was away, or a stream lost its end: a power loss there takes back what it acknowledged since its
+        // last fsync. PostgreSQL sends nothing twice on an open connection, so the connection is closed and the
+        // reconnection below resumes from the slot, which holds everything since. Once NATS is back: before,
+        // the replay would only fill the ring.
+        const losses = nats_publisher.losses();
+        if (losses != losses_seen and publisher.transportUp()) {
+            losses_seen = losses;
+            gate.reset();
+            last_ack_lsn = 0;
+            log.warn("🔁 NATS was away or lost messages — reopening replication: the slot sends again everything not confirmed yet", .{});
+            pg_stream.disconnect();
+        }
+
         // Zero-allocation ring buffer: no need to reclaim events!
         // Slots are automatically returned to free_slots queue by flush thread
 
@@ -2098,8 +2119,9 @@ pub fn main(init: std.process.Init) !void {
                     // on it is a second of `pg_ctl stop` hanging.
                     const ka_ms = utils.getMilliTimestamp();
                     if (tx_slots_count == 0 and batch_pub.isDrained()) gate.offer(latest_wal_end, ka_ms);
-                    if (gate.release(ka_ms) > last_ack_lsn) {
-                        last_ack_lsn = gate.release(ka_ms);
+                    const drained_lsn = releasable(&gate, &publisher, losses_seen);
+                    if (drained_lsn > last_ack_lsn) {
+                        last_ack_lsn = drained_lsn;
                         // Soft during an outage: the periodic timer keeps firing while the stream is
                         // down, and a `try` here killed the bridge mid-outage with error.NotConnected
                         // (pg_restart.py, 2026-09-03) — the reconnect loop owns recovery, an unsent
@@ -2132,7 +2154,7 @@ pub fn main(init: std.process.Init) !void {
                         // confirmed once held; a fast shutdown waits that long. Nothing confirmed yet
                         // replies 0 ("nothing"), never wal_end.
                         if (tx_slots_count == 0 and batch_pub.isDrained()) gate.offer(wal_msg.wal_end, ka_ms);
-                        last_ack_lsn = @max(last_ack_lsn, gate.release(ka_ms));
+                        last_ack_lsn = @max(last_ack_lsn, releasable(&gate, &publisher, losses_seen));
                         const reply_lsn = last_ack_lsn;
                         // Soft during an outage: the periodic timer keeps firing while the stream is
                         // down, and a `try` here killed the bridge mid-outage with error.NotConnected
@@ -2501,8 +2523,9 @@ pub fn main(init: std.process.Init) !void {
                 // Send buffered status update if we hit byte threshold
                 if (bytes_since_ack >= status_update_byte_threshold) {
                     // Only read atomic LSN when we're about to ACK
-                    gate.offer(batch_pub.getLastConfirmedLsn(), now_ms);
-                    const confirmed_lsn = gate.release(now_ms);
+                    // The time now: this message may have waited 30 s for a slot of the ring.
+                    gate.offer(batch_pub.getLastConfirmedLsn(event_proc.session), utils.getMilliTimestamp());
+                    const confirmed_lsn = releasable(&gate, &publisher, losses_seen);
                     if (confirmed_lsn > last_ack_lsn) {
                         // Soft during an outage: the periodic timer keeps firing while the stream is
                         // down, and a `try` here killed the bridge mid-outage with error.NotConnected
@@ -2615,6 +2638,11 @@ pub fn main(init: std.process.Init) !void {
             };
             held_streak = 0;
             event_proc.newSession(init.io);
+            // Positions of the connection before: PostgreSQL may have moved to a standby that is behind them,
+            // and confirming them there would skip what it writes next.
+            gate.reset();
+            last_ack_lsn = 0;
+            latest_wal_end = 0;
 
             log.info("✓ Reconnected to WAL stream, resumed from the slot's confirmed position", .{});
             metrics.recordReconnect();
@@ -2661,8 +2689,8 @@ pub fn main(init: std.process.Init) !void {
     // Send final ACK to PostgreSQL with last confirmed LSN
     // Only what the gate releases: a position NATS acknowledged moments ago may not be on its disk yet,
     // and the slot replays it at the next start (JetStream's dedup absorbs it).
-    gate.offer(batch_pub.getLastConfirmedLsn(), utils.getMilliTimestamp());
-    const final_lsn = gate.release(utils.getMilliTimestamp());
+    gate.offer(batch_pub.getLastConfirmedLsn(event_proc.session), utils.getMilliTimestamp());
+    const final_lsn = releasable(&gate, &publisher, losses_seen);
     if (final_lsn > last_ack_lsn) {
         pg_stream.sendStatusUpdate(final_lsn) catch |err| {
             log.warn("Failed to send final ACK: {}", .{err});
