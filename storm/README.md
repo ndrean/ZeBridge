@@ -99,4 +99,23 @@ DELETE FROM zebridge_user_tenants WHERE tenant_id = 'ramp' AND principal LIKE 'r
 DELETE FROM storm_items WHERE tenant_id = 'ramp';
 ```
 
+### On a hub of its own
+
+[compose-hub.sh](compose-hub.sh) makes a throwaway hub on a second rented machine, PostgreSQL included, with a release's Compose files, as [its README](../deploy/compose/README.md) tells everyone to: this is where services can be killed. It needs three DNS names pointing at that machine, "DNS only" with Cloudflare: `bridge-test.zebridge.eu`, `ws-test.zebridge.eu` and `nats-test.zebridge.eu` (`SUFFIX` for others).
+
+```sh
+export HUB=debian@TEST_HUB GEN=debian@LOAD BRIDGE=https://bridge-test.zebridge.eu
+ACME_EMAIL=you@example.com storm/compose-hub.sh setup      # Docker, the stack, the ramp's table; ends with --diagnose
+storm/compose-hub.sh invites 4000
+storm/ramp.sh setup
+storm/ramp.sh enroll storm/ramp-codes.txt && rm storm/ramp-codes.txt
+storm/ramp.sh run --steps 20,60 --period 60 --hold 2 --cut-after 10 --rate 50 --writers 10
+```
+
+⚠️ `HUB` and `BRIDGE` go together, and without them `ramp.sh` turns to the hub in use.
+
+`storm/compose-hub.sh distance 30` puts PostgreSQL 30 ms away (each round trip), until its container restarts or `distance 0`. `storm/compose-hub.sh kill nats` (or `postgres`, `bridge`) is a crash under load, and `crash` restarts the whole machine without flushing its disks; start the run with `GUARD=--allow-restart` first, or the watch ends it. `hub.csv` then has each service's memory and CPU (percent of one core), and `lag_bytes`: what the bridge has not confirmed to PostgreSQL.
+
+The replicas are compared with client 0, not with PostgreSQL: when they differ, ask PostgreSQL which side is right.
+
 `scripts/scenarios/ramp_smoke.py` runs it on a private stack with 110 clients in about four minutes, 55 of them writing in one part, and proves that a damaged replica, a write PostgreSQL lost, a silent guard and a hub past its limits each end the run.

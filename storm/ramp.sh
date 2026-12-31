@@ -6,7 +6,8 @@
 #   GEN=debian@1.2.3.4 storm/ramp.sh run [ramp.py run's options]
 #   GEN=debian@1.2.3.4 storm/ramp.sh stop               # at any moment
 #
-# HUB only answers questions (its /varz, /jsz, memory); nothing is changed on it. Results: storm/results/ramp-<date>/
+# HUB (with BRIDGE, its URL) is the hub in use unless given: compose-hub.sh makes one to break. It only answers questions
+# (its /varz, /jsz, memory); nothing is changed on it. GUARD: ramp.py guard's options, "--allow-restart" to kill services. Results: storm/results/ramp-<date>/
 set -eu
 H=$(cd "$(dirname "$0")" && pwd)
 : "${GEN:?the load machine, user@address}"
@@ -16,7 +17,8 @@ on() { ssh -o BatchMode=yes -o ServerAliveInterval=10 -o ServerAliveCountMax=6 "
 cmd=${1:?setup, enroll, run or stop}; shift
 case $cmd in
 setup)
-  V=${VERSION:-$(ssh -o BatchMode=yes "$HUB" '/usr/bin/bridge --version' | awk '{print $2}')}
+  V=${VERSION:-$(ssh -o BatchMode=yes "$HUB" '[ ! -x /usr/bin/bridge ] || exec /usr/bin/bridge --version
+    sudo docker exec $(sudo docker ps -q -f label=com.docker.compose.service=bridge) bridge --version' | awk '{print $2}')}
   on 'mkdir -p ramp && chmod 700 ramp'
   scp -q "$H/storm.py" "$H/soak.py" "$H/ramp.py" "$GEN:ramp/"
   on "sudo DEBIAN_FRONTEND=noninteractive sh -c 'apt-get update -q && apt-get install -y -q python3-venv iproute2' >/dev/null &&
@@ -31,16 +33,17 @@ run)
   mkdir -p "$R"
   on 'systemctl is-active -q ramp' && { echo "already running on $GEN" >&2; exit 1; }
   on 'cd ramp && sudo rm -rf ramp-run ramp-logs ramp.jsonl machine.csv && touch guard'
+  S=$(on 'date +%s')   # the journal keeps the runs before this one
   # as root for the cut (ss -K); 4 h is the last resort, over the guard's 90 s of silence
   on "cd ramp && sudo systemd-run -q --unit ramp --collect -p LimitNOFILE=1048576 -p TasksMax=infinity -p RuntimeMaxSec=4h \
     -p WorkingDirectory=\$PWD \$PWD/venv/bin/python ramp.py run ids --bridge $BRIDGE --guard \$PWD/guard $*"
-  caffeinate -i python3 -I "$H/ramp.py" guard --hub "$HUB" --gen "$GEN" --out "$R/hub.csv" & G=$!
+  caffeinate -i python3 -I "$H/ramp.py" guard --hub "$HUB" --gen "$GEN" --out "$R/hub.csv" ${GUARD:-} & G=$!
   touch "$R/ramp.log"; tail -F "$R/ramp.log" 2>/dev/null & T=$!
   trap 'kill $G $T 2>/dev/null; echo "the watch ends: the clients stop within 90 s"' EXIT INT TERM
   # 255 is ssh's own: the connection dropped, the run did not end. Follow it again (its log from the start).
   while :; do
     r=0
-    on 'sudo journalctl -u ramp -o cat -f --no-tail & J=$!; while systemctl is-active -q ramp; do sleep 3; done; sleep 2; sudo kill $J; exit 0' > "$R/ramp.log" || r=$?
+    on 'sudo journalctl -u ramp -o cat -f --no-tail --since @'"$S"' & J=$!; while systemctl is-active -q ramp; do sleep 3; done; sleep 2; sudo kill $J; exit 0' > "$R/ramp.log" || r=$?
     [ $r -eq 255 ] || break
     echo "the connection to $GEN dropped: following again" >&2; sleep 5
   done
