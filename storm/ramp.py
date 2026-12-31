@@ -13,6 +13,9 @@ Run it through ramp.sh, which watches the hub and stops this when the hub is in 
       does not follow (--max-verdict), which ends the run.
       With --truth, the rows are PostgreSQL's own instead of client 0's: they are asked for at each pause,
       through the guard, the only one that reaches the database.
+      With --tenants T, the clients are dealt out over T tenants (<tenant>-0000 …) as compose-hub.sh's
+      `tenants` enrolled them: client i is in tenant i modulo T. Every replica must hold its own tenant's rows
+      and nobody else's. --writers T: one in each.
       A failed check, clients that cannot open, or a --guard file not touched for --guard-age seconds
       end the run and every connection with it.
 
@@ -38,6 +41,10 @@ def say(text):
     print(f"{datetime.now(timezone.utc):%H:%M:%S} {text}", flush=True)
 
 
+def tenant_of(args, i):
+    return args.tenant if args.tenants == 1 else f"{args.tenant}-{i % args.tenants:04d}"
+
+
 # ── one process's clients: commands on stdin, one JSON answer each on stdout ─────────────────────
 def delays(sent, steady, seen):
     """Seconds from each write of `steady` to its arrival, None for one that never came. `sent`: every write of
@@ -55,7 +62,7 @@ def delays(sent, steady, seen):
 
 
 def worker(args):
-    from soak import TABLE, Soak, now   # these need the zebridge package; the guard does not
+    from soak import TABLE, Soak, digest, now   # these need the zebridge package; the guard does not
     from zebridge import ZeBridge
 
     class Slice(Soak):
@@ -64,9 +71,13 @@ def worker(args):
                                                 bridge=args.bridge, rate=args.rate))
             self.idents = sorted(pathlib.Path(args.ids).glob("*.identity"))[args.offset:args.offset + args.count]
             self.seen = [[] for _ in range(args.count)]
-            self.sent, self.settled = {}, {}   # msgId → when: the write made, its verdict received
+            self.sent, self.settled, self.whose = {}, {}, {}   # msgId → when: the write made, its verdict received; its tenant
             self.mine, self.gone = [{} for _ in range(max(0, min(args.writers - args.offset, args.count)))], []
             self.writing = threading.Lock()
+
+        def live(self, i):
+            """Every live row, whoever's: soak.py's asks for the tenant's own, and would not show a neighbour's."""
+            return digest(self.clients[i].query(f"SELECT id, note FROM {TABLE} WHERE deleted_at IS NULL"))
 
         def open(self, i):
             writer = i < len(self.mine)
@@ -94,7 +105,7 @@ def worker(args):
             t = time.time()   # before the call: a slow mutate() must not shorten the latency
             if roll < 0.2 or len(rows) < max(2, 100 // args.writers):
                 key, note = f"r-{self.run_id}-{args.offset + i:05d}-{k:07d}", f"i{k}"
-                r = self.clients[i].mutate(TABLE, "INSERT", {"id": key}, {"id": key, "tenant_id": args.tenant, "note": note, "updated_at": stamp})
+                r = self.clients[i].mutate(TABLE, "INSERT", {"id": key}, {"id": key, "tenant_id": tenant_of(args, args.offset + i), "note": note, "updated_at": stamp})
             elif roll < 0.4:
                 note = None
                 r = self.clients[i].mutate(TABLE, "UPDATE", {"id": key}, {"deleted_at": stamp, "updated_at": stamp})
@@ -102,6 +113,7 @@ def worker(args):
                 note = f"u{k}"
                 r = self.clients[i].mutate(TABLE, "UPDATE", {"id": key}, {"note": note, "updated_at": stamp})
             self.sent[r["msgId"]] = t
+            self.whose[r["msgId"]] = tenant_of(args, args.offset + i)
             if note is None:
                 del rows[key]
                 self.gone.append(key)
@@ -155,7 +167,10 @@ def worker(args):
             if m["do"] == "pause":
                 self.paused.set()
                 with self.writing:   # the write in hand is queued
-                    return {"sent": list(self.sent.values())}
+                    sent = {}
+                    for w, t in self.sent.items():
+                        sent.setdefault(self.whose[w], []).append(t)
+                    return {"sent": sent}
             if m["do"] == "verdicts":   # what this process's writers wrote, once every verdict is in
                 end = time.monotonic() + m["settle"]
                 while (open_ := [w for w in self.sent if w not in self.settled]) and time.monotonic() < end:
@@ -163,7 +178,7 @@ def worker(args):
                 took = [round(self.settled[w] - t, 3) for w, t in self.sent.items() if w in self.settled]
                 got = {"took": took, "open": len(open_), "rows": {k: v for r in self.mine for k, v in r.items()}, "gone": self.gone,
                        "outcomes": dict(self.outcomes), "write_errors": self.errors["write"]}
-                self.sent, self.settled, self.gone = {}, {}, []
+                self.sent, self.settled, self.whose, self.gone = {}, {}, {}, []
                 return got
             if m["do"] == "live":   # client 0's rows, once they are what the writers wrote
                 end = time.monotonic() + m["settle"]
@@ -180,7 +195,8 @@ def worker(args):
                 for i in up:
                     if args.offset + i < args.writers:
                         continue   # a writer's own changes are not on the way to it
-                    for d in delays(m["sent"], m["steady"], self.seen[i]):
+                    t = tenant_of(args, args.offset + i)
+                    for d in delays(m["sent"].get(t, []), m["steady"].get(t, []), self.seen[i]):
                         if d is None:
                             lost += 1
                         else:
@@ -196,7 +212,7 @@ def worker(args):
             if m["do"] == "check":
                 behind, end = up, time.monotonic() + m["settle"]
                 while True:
-                    behind = [i for i in behind if self.live(i)[0] != m["md5"]]
+                    behind = [i for i in behind if self.live(i)[0] != m["md5"].get(tenant_of(args, args.offset + i), digest([])[0])]
                     if not behind or time.monotonic() > end:
                         break
                     time.sleep(1)
@@ -312,7 +328,7 @@ class Ramp:
     def spawn(self, offset):
         a = self.args
         p = subprocess.Popen([sys.executable, __file__, "worker", a.ids, "--offset", str(offset), "--count", str(min(PER_PROCESS, self.steps[-1] - offset)),
-                              "--bridge", a.bridge, "--tenant", a.tenant, "--rate", str(self.rates[0]), "--writers", str(a.writers), "--dbs", a.dbs],
+                              "--bridge", a.bridge, "--tenant", a.tenant, "--tenants", str(a.tenants), "--rate", str(self.rates[0]), "--writers", str(a.writers), "--dbs", a.dbs],
                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=open(self.logs / f"w{offset:05d}.log", "w"), text=True)
         k = len(self.workers)
         self.workers.append((offset, p))
@@ -354,7 +370,7 @@ class Ramp:
         return t
 
     def truth(self):
-        """PostgreSQL's live rows, id → note: the guard sees the question at its next reading, and answers."""
+        """PostgreSQL's live rows, tenant → id → note: the guard sees the question at its next reading, and answers."""
         ask, answer = (pathlib.Path(self.args.guard + e) for e in (".ask", ".truth"))
         answer.unlink(missing_ok=True)
         ask.write_text("rows\n")
@@ -389,7 +405,12 @@ class Ramp:
             at = self.cut()
             say("cut: every NATS connection of this machine")
         self.wait(max(0, a.period - (time.monotonic() - start)))
-        sent = sorted(t for x in self.ask(writing, {"do": "pause"}) for t in x["sent"])
+        by = {}   # tenant → when its writes were made
+        for x in self.ask(writing, {"do": "pause"}):
+            for tenant, times in x["sent"].items():
+                by.setdefault(tenant, []).extend(times)
+        by = {tenant: sorted(times) for tenant, times in by.items()}
+        sent = sorted(t for times in by.values() for t in times)
         line["writes_s"] = round(len(sent) / (time.time() - joined), 1)
         self.wait(5)   # the last writes arrive, their verdicts too
         if at:
@@ -401,9 +422,9 @@ class Ramp:
                 line["cut"].update(median_s=round(ok[len(ok) // 2], 1), p95_s=round(ok[int(len(ok) * .95)], 1), slowest_s=round(ok[-1], 1))
             say(f"back after the cut: {line['cut']}")
         # writes made while clients opened or came back measure that, not the steady state
-        steady = [w for w in sent if w > joined + 2 and not (at and at - 2 < w < at + 60)]
+        steady = {tenant: [w for w in times if w > joined + 2 and not (at and at - 2 < w < at + 60)] for tenant, times in by.items()}
         hist, lost = {}, 0
-        for x in self.ask(every, {"do": "latency", "sent": sent, "steady": steady}):
+        for x in self.ask(every, {"do": "latency", "sent": by, "steady": steady}):
             lost += x["lost"]
             for b, c in x["hist"].items():
                 hist[int(b)] = hist.get(int(b), 0) + c
@@ -428,18 +449,20 @@ class Ramp:
         truth = self.truth() if a.truth else None
         if truth is None:
             live = self.ask([0], {"do": "live", "settle": a.settle, "rows": left, "gone": gone})[0]
+            md5 = {a.tenant: live["md5"]}
         else:   # every verdict is in: PostgreSQL holds the writers' last word, and every replica, client 0 too, must hold PostgreSQL's
-            wrong = sorted([k for k, v in left.items() if truth.get(k) != v] + [k for k in gone if k in truth])
-            live = {"md5": hashlib.md5(",".join(f"{k}:{truth[k]}" for k in sorted(truth)).encode()).hexdigest(),   # soak.py's
-                    "rows": len(truth), "wrong": len(wrong), "sample": wrong[:10]}
+            md5 = {tenant: hashlib.md5(",".join(f"{k}:{rows[k]}" for k in sorted(rows)).encode()).hexdigest() for tenant, rows in truth.items()}   # soak.py's
+            held = {k: v for rows in truth.values() for k, v in rows.items()}
+            wrong = sorted([k for k, v in left.items() if held.get(k) != v] + [k for k in gone if k in held])
+            live = {"md5": md5.get(a.tenant), "rows": len(held), "wrong": len(wrong), "sample": wrong[:10]}
         line["wrong"], line["wrong_sample"] = live["wrong"], live["sample"]
         t = time.monotonic()
-        checks = self.ask(every, {"do": "check", "md5": live["md5"], "settle": a.settle})
+        checks = self.ask(every, {"do": "check", "md5": md5, "settle": a.settle})
         behind = [i for c in checks for i in c["behind"]]
         line.update(rows=live["rows"], md5=live["md5"], settle_s=round(time.monotonic() - t, 1),
                     disagree=behind[:20], disagree_count=len(behind), client_errors=sum(c["errors"] for c in checks))
         if behind:   # how the first one differs
-            want, got = self.ask([0], {"do": "rows", "client": 0})[0]["rows"] if truth is None else truth, self.ask([behind[0] // PER_PROCESS], {"do": "rows", "client": behind[0]})[0]["rows"]
+            want, got = self.ask([0], {"do": "rows", "client": 0})[0]["rows"] if truth is None else truth.get(tenant_of(a, behind[0]), {}), self.ask([behind[0] // PER_PROCESS], {"do": "rows", "client": behind[0]})[0]["rows"]
             line["sample"] = {"client": behind[0], "missing": sorted(set(want) - set(got))[:10], "extra": sorted(set(got) - set(want))[:10],
                               "differ": {k: [want[k], got[k]] for k in sorted(set(want) & set(got)) if want[k] != got[k]}}
         with open(a.out, "a") as f:
@@ -458,6 +481,8 @@ class Ramp:
             sys.exit(f"--steps {self.args.steps}: rising numbers from 2, at most the {have} identities in {self.args.ids}")
         if not 1 <= self.args.writers < self.steps[0] or min(self.rates) <= 0:
             sys.exit(f"--writers {self.args.writers}, --rate {self.args.rate}: from 1 writer to one fewer than the first step ({self.steps[0]}: the others time the arrivals), a rate over 0")
+        if self.args.tenants > 1 and not self.args.truth:
+            sys.exit("--tenants: only PostgreSQL knows every tenant's rows (--truth)")
         if self.args.truth and not self.args.guard:
             sys.exit("--truth: the rows come through --guard")
         for s in (signal.SIGTERM, signal.SIGINT):
@@ -467,9 +492,10 @@ class Ramp:
         if sys.platform == "linux":
             threading.Thread(target=self.machine, daemon=True).start()
         top, rates = self.steps[-1], self.rates
+        cut = not self.args.no_cut and self.args.tenants == 1   # timed back by the next write, seconds away in one tenant of many
         plan = ([(t, rates[0], False) for t in self.steps] + [(top, r, False) for r in rates[1:]]
-                + [(top, rates[-1], i == 0 and not self.args.no_cut) for i in range(self.args.hold)])
-        say(f"▶ {self.steps} at {self.args.rate} writes/s, then {self.args.hold} hold period(s), {self.args.period:.0f} s each: about {len(plan) * self.args.period / 60:.0f} min")
+                + [(top, rates[-1], i == 0 and cut) for i in range(self.args.hold)])
+        say(f"▶ {self.steps} {f'in {self.args.tenants} tenants ' if self.args.tenants > 1 else ''}at {self.args.rate} writes/s, then {self.args.hold} hold period(s), {self.args.period:.0f} s each: about {len(plan) * self.args.period / 60:.0f} min")
         try:
             held = None
             for n, (target, rate, cut) in enumerate(plan, 1):
@@ -548,7 +574,10 @@ while True:
 '''
 
 
-TRUTH = "SELECT coalesce(json_object_agg(id, coalesce(note, '')), '{{}}') FROM storm_items WHERE tenant_id = '{tenant}' AND deleted_at IS NULL;\n"
+TRUTH = """SELECT coalesce(json_object_agg(tenant_id, rows), '{{}}') FROM (
+  SELECT tenant_id, json_object_agg(id, coalesce(note, '')) AS rows FROM storm_items
+  WHERE (tenant_id = '{tenant}' OR tenant_id ~ '^{tenant}-[0-9]+$') AND deleted_at IS NULL GROUP BY tenant_id) q;
+"""
 
 
 def guard(args):
@@ -612,6 +641,7 @@ def main():
     r, w, g = sub.add_parser("run"), sub.add_parser("worker"), sub.add_parser("guard")
     for p in (r, w):
         p.add_argument("ids"); p.add_argument("--bridge", required=True); p.add_argument("--tenant", default="ramp")
+        p.add_argument("--tenants", type=int, default=1, help="the clients' tenants, dealt out in turn; needs --truth")
         p.add_argument("--writers", type=int, default=1, help="clients that write, from client 0 on")
         p.add_argument("--dbs", default=str(HERE / "ramp-run"))
     w.add_argument("--rate", type=float, required=True)
