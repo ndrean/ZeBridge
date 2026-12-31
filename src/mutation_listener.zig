@@ -1134,7 +1134,7 @@ pub const MutationListener = struct {
     /// §10km: `zebridge_gc_watermark.watermark` in Unix microseconds, read INSIDE the transaction
     /// of each batch and each single attempt, under the shared floor lock; null only when there is
     /// no row (nothing was ever reaped), and then there is no floor to enforce. A read that fails
-    /// fails the attempt: the guard is never silently off. See `acquireGcFloor`.
+    /// fails the attempt: the guard is never silently off. See `readGcFloor`.
     gc_watermark_us: ?i64 = null,
     /// What actually became of the last successfully-executed write — the three outcomes
     /// PROTOCOL.md §7.1 tells clients to key their outbox on.
@@ -1151,6 +1151,10 @@ pub const MutationListener = struct {
     /// Batches replayed message by message since the last warning, and when it was.
     replayed_batches: u64 = 0,
     replay_logged_at: i64 = 0,
+    /// Why the last batch failed, when PostgreSQL refused a write of it (see `judge`).
+    refusal: Refusal = .none,
+    /// The writes in hand passed `admit`: a replay does not charge them again.
+    admitted: bool = false,
     /// Non-null while `applyBatched` has a pipeline open: routes `exec()` into
     /// send-only mode. Always null on the per-message path.
     batch_ctx: ?*BatchCtx = null,
@@ -1322,24 +1326,13 @@ pub const MutationListener = struct {
 
             self.ordered_work_claimed = false;
             if (messages.len > 1) {
-                self.applyBatched(conn, conn_nats, messages) catch |err| {
-                    // The transaction rolled back whole; every message replays
-                    // through the per-message path — the full retry, dead-letter
-                    // and verdict machinery decides there. No delivery budget was
-                    // spent in the failed attempt (nothing was acked or NAK'd).
-                    //
-                    // Said, at most once a second with a count: a replay is correct but
-                    // one write at a time, so batches that keep failing look like a
-                    // slow bridge and nothing else.
-                    self.replayed_batches +|= 1;
-                    const now = std.Io.Clock.real.now(self.io).toSeconds();
-                    if (now != self.replay_logged_at) {
-                        log.warn("⚠️  {d} batch(es) replayed one write at a time, latest because: {s}", .{ self.replayed_batches, @errorName(err) });
-                        self.replay_logged_at = now;
-                        self.replayed_batches = 0;
-                    }
-                    for (messages) |msg| self.processOne(conn, conn_nats, msg);
-                };
+                var admitted_buf: [config.Nats.mutation_pull_batch]*nats.JetStreamMessage = undefined;
+                const lane: Judge = .{ .self = self, .conn = conn, .conn_nats = conn_nats };
+                const writes = self.admit(conn, conn_nats, messages, &admitted_buf);
+                self.admitted = true;
+                defer self.admitted = false;
+                var splits: usize = max_splits;
+                judge(lane, *nats.JetStreamMessage, writes, &splits);
             } else for (messages) |msg| self.processOne(conn, conn_nats, msg);
 
             if (self.ordered_work_claimed) self.park_sweep_at = 0;
@@ -1350,6 +1343,75 @@ pub const MutationListener = struct {
         // Every other thread announces its exit — a shutdown where one thread goes
         // quiet without saying so is indistinguishable from one that is stuck.
         log.info("🛑 Mutation listener stopped", .{});
+    }
+
+    const Refusal = union(enum) {
+        none,
+        /// This write's own statement.
+        write: *nats.JetStreamMessage,
+        /// A constraint checked at COMMIT: it does not say which write broke it.
+        commit,
+    };
+
+    /// `judge`'s two ways to apply writes, on this lane's connections.
+    const Judge = struct {
+        self: *MutationListener,
+        conn: ?*c.PGconn,
+        conn_nats: *nats.Connection,
+
+        fn batch(j: Judge, msgs: []const *nats.JetStreamMessage) !void {
+            return j.self.applyBatched(j.conn, j.conn_nats, msgs);
+        }
+        fn one(j: Judge, msg: *nats.JetStreamMessage) void {
+            j.self.processOne(j.conn, j.conn_nats, msg);
+        }
+        fn refusal(j: Judge) Refusal {
+            return j.self.refusal;
+        }
+        /// Said, at most once a second with a count: a replay is correct but one write at a
+        /// time, so batches that keep failing look like a slow bridge and nothing else.
+        fn replaying(j: Judge, err: anyerror) void {
+            const self = j.self;
+            self.replayed_batches +|= 1;
+            const now = std.Io.Clock.real.now(self.io).toSeconds();
+            if (now == self.replay_logged_at) return;
+            log.warn("⚠️  {d} batch(es) replayed one write at a time, latest because: {s}", .{ self.replayed_batches, @errorName(err) });
+            self.replay_logged_at = now;
+            self.replayed_batches = 0;
+        }
+    };
+
+    /// Batches that may fail on a refused write before the rest goes one write at a time.
+    const max_splits = 16;
+
+    /// Every write of `msgs`, in order. A failed batch rolled back whole and answered nobody
+    /// (after an ambiguous COMMIT its writes are found by their receipts), so its writes are
+    /// judged again. When PostgreSQL refused one of them, that one alone goes through
+    /// `processOne` and the others stay in batches: a single write costs three round trips, and
+    /// one broken foreign key used to make up to 255 good writes pay them, one after the other.
+    /// Any other failure, or too many refusals: one write at a time, where the full retry,
+    /// dead-letter and verdict machinery decides.
+    fn judge(lane: anytype, comptime Msg: type, msgs: []const Msg, splits: *usize) void {
+        var rest = msgs;
+        while (rest.len > 1) {
+            if (lane.batch(rest)) |_| return else |err| {
+                const at: ?usize = if (splits.* == 0) null else switch (lane.refusal()) {
+                    .none => null,
+                    .write => |w| std.mem.findScalar(Msg, rest, w),
+                    .commit => rest.len / 2,
+                };
+                const k = at orelse {
+                    lane.replaying(err);
+                    break;
+                };
+                splits.* -= 1;
+                const alone = lane.refusal() == .write;
+                judge(lane, Msg, rest[0..k], splits);
+                if (alone) lane.one(rest[k]);
+                rest = rest[k + @intFromBool(alone) ..];
+            }
+        }
+        for (rest) |msg| lane.one(msg);
     }
 
     /// Errors a retry can never fix.
@@ -1584,7 +1646,7 @@ pub const MutationListener = struct {
     /// phone cannot spend a whole tenant's budget alone and a tenant cannot crowd
     /// out the others. True when the message was handled here.
     fn rateLimited(self: *MutationListener, conn: ?*c.PGconn, conn_nats: *nats.Connection, msg: *nats.JetStreamMessage, mutation: Mutation) bool {
-        if (self.parked_replay) return false;
+        if (self.parked_replay or self.admitted) return false;
         if (!self.limiter.enabled()) return false;
         // A redelivery was charged when it was refused (the bucket's debt), and a
         // redelivery for any other reason was admitted once already: no second toll.
@@ -1876,13 +1938,16 @@ pub const MutationListener = struct {
         const a = arena.allocator();
         const principal_z = a.dupeSentinel(u8, mutation.principal, 0) catch return self.receiptTrouble(conn, conn_nats, msg, mutation.principal);
         const id_z = a.dupeSentinel(u8, msgIdOf(msg).?, 0) catch return self.receiptTrouble(conn, conn_nats, msg, mutation.principal);
-        // Three exchanges when it succeeds: (1) BEGIN, the claim, SAVEPOINT; (2) the write
-        // and its classify; (3) the outcome, the deferred constraints, COMMIT.
+        // Three exchanges when it succeeds: (1) BEGIN, the claim, SAVEPOINT, the GC floor and
+        // the incarnation; (2) the write and its classify; (3) the outcome, the deferred
+        // constraints, COMMIT.
         const envelope = ordered_ingress.parse(a, payload, id_z) catch return self.receiptTrouble(conn, conn_nats, msg, mutation.principal);
-        var claim = (if (envelope.ordered)
-            receipts.beginOrderedClaim(a, conn, principal_z, id_z, subject, payload, envelope.predecessor, a.dupeSentinel(u8, self.publication, 0) catch return self.receiptTrouble(conn, conn_nats, msg, mutation.principal))
-        else
-            receipts.beginClaim(a, conn, principal_z, id_z, subject, payload)) catch return self.receiptTrouble(conn, conn_nats, msg, mutation.principal);
+        const publication_z = a.dupeSentinel(u8, self.publication, 0) catch return self.receiptTrouble(conn, conn_nats, msg, mutation.principal);
+        const stamped_table: ?[:0]const u8 = if (envelope.incarnation == null) null else a.dupeSentinel(u8, mutation.table, 0) catch return self.receiptTrouble(conn, conn_nats, msg, mutation.principal);
+        var begun = receipts.begin(a, conn, principal_z, id_z, subject, payload, if (envelope.ordered) .{ .predecessor = envelope.predecessor, .publication = publication_z } else null, stamped_table) catch
+            return self.receiptTrouble(conn, conn_nats, msg, mutation.principal);
+        defer begun.deinit();
+        var claim = begun.claim;
         self.noteClaim(id_z, claim);
         if (claim.status == .waiting) {
             receipts.rollback(conn);
@@ -1918,8 +1983,8 @@ pub const MutationListener = struct {
             return;
         }
         requireTransaction(conn) catch return self.receiptTrouble(conn, conn_nats, msg, mutation.principal);
-        // The floor, in THIS transaction and under the shared floor lock (see `acquireGcFloor`).
-        self.acquireGcFloor(conn) catch {
+        // The floor, taken in THIS transaction and under the shared floor lock (see `readGcFloor`).
+        self.readGcFloor(begun.floor) catch {
             receipts.rollback(conn);
             self.clearFailure();
             self.retryOrFail(conn_nats, msg, mutation.principal, "GcFloorUnavailable");
@@ -1927,7 +1992,7 @@ pub const MutationListener = struct {
         };
         // The incarnation gate (see `applyBatched`), in THIS transaction: the lock it takes
         // holds until COMMIT. A confirmed change is this write's durable outcome.
-        if (envelope.incarnation) |stamp| switch (self.checkIncarnation(a, conn, mutation.table, stamp)) {
+        if (envelope.incarnation) |stamp| switch (checkIncarnation(begun.incarnation, mutation.table, stamp)) {
             .current => pauseAt(.incarnation_pause),
             .changed => {
                 log.info("⛔ Mutation refused [{s}] on '{s}': made against incarnation {d}, the table is another one now (not retrying)", .{ mutation.principal, mutation.table, stamp });
@@ -2111,36 +2176,11 @@ pub const MutationListener = struct {
         envelope: ordered_ingress.Envelope = .{},
     };
 
-    /// A fetched batch, in ONE explicit transaction across four pipeline rounds:
-    ///
-    ///   R1  BEGIN, every receipt key locked (`lock_receipts` takes them in hash order, so
-    ///       concurrent batches never deadlock), then the claims, one per distinct
-    ///       (principal, ID), predecessors before their successors
-    ///   R2  the claimed writes, in fetch order, each after its own set_config
-    ///   R3  only when a write touched zero rows: the classify probes (stale or deleted)
-    ///   R4  every finish_receipts, then COMMIT, whose tag must say COMMIT
-    ///
-    /// A message that is not claimed (a duplicate, an expired or reused ID) never reaches
-    /// R2: it is answered from its claim, and its table need not even exist any more. The
-    /// table metadata is pre-warmed only for claimed writes, after R1 and outside pipeline
-    /// mode (a cache miss issues its own synchronous query).
-    ///
-    /// Verdicts and acks come only after COMMIT is confirmed. Any failure rolls the whole
-    /// transaction back, receipts included, and returns an error: the caller replays every
-    /// message through `processOne`, which claims again. After an ambiguous COMMIT the
-    /// replay is safe for the same reason: a committed write is found as a duplicate.
-    ///
-    /// Identities cannot bleed: every write and every classify probe begins with its own
-    /// `set_config(zb.principal, is_local)`, re-scoping RLS inside the shared transaction.
-    fn applyBatched(self: *MutationListener, conn: ?*c.PGconn, conn_nats: *nats.Connection, msgs: []const *nats.JetStreamMessage) !void {
-        var bc = BatchCtx{ .arena = std.heap.ArenaAllocator.init(self.allocator) };
-        defer bc.arena.deinit();
-        defer bc.pending.deinit(self.allocator);
-        const a = bc.arena.allocator();
-
-        var items: std.ArrayList(BatchItem) = .empty;
-        defer items.deinit(self.allocator);
-
+    /// The fetched messages that are writes to apply, in order, copied to `out`. The others are
+    /// answered here, once, however often a failed batch is judged again: a subject that says
+    /// nothing, the bridge's own tables, no message ID, over the rate limit.
+    fn admit(self: *MutationListener, conn: ?*c.PGconn, conn_nats: *nats.Connection, msgs: []const *nats.JetStreamMessage, out: []*nats.JetStreamMessage) []const *nats.JetStreamMessage {
+        var n: usize = 0;
         for (msgs) |msg| {
             const payload = msg.msg.data;
             const subject = admission.originalSubject(msg.msg, self.endpoint_topology.subject_mutations_prefix, self.endpoint_topology.leaf_prefix) catch {
@@ -2167,6 +2207,47 @@ pub const MutationListener = struct {
                 continue;
             }
             if (self.rateLimited(conn, conn_nats, msg, mutation)) continue;
+            out[n] = msg;
+            n += 1;
+        }
+        return out[0..n];
+    }
+
+    /// A fetched batch, in ONE explicit transaction across four pipeline rounds:
+    ///
+    ///   R1  BEGIN, every receipt key locked (`lock_receipts` takes them in hash order, so
+    ///       concurrent batches never deadlock), then the claims, one per distinct
+    ///       (principal, ID), predecessors before their successors
+    ///   R2  the claimed writes, in fetch order, each after its own set_config
+    ///   R3  only when a write touched zero rows: the classify probes (stale or deleted)
+    ///   R4  every finish_receipts, then COMMIT, whose tag must say COMMIT
+    ///
+    /// A message that is not claimed (a duplicate, an expired or reused ID) never reaches
+    /// R2: it is answered from its claim, and its table need not even exist any more. The
+    /// table metadata is pre-warmed only for claimed writes, after R1 and outside pipeline
+    /// mode (a cache miss issues its own synchronous query).
+    ///
+    /// Verdicts and acks come only after COMMIT is confirmed. Any failure rolls the whole
+    /// transaction back, receipts included, and returns an error: the caller judges its
+    /// writes again (see `judge`), which claims again. After an ambiguous COMMIT the
+    /// replay is safe for the same reason: a committed write is found as a duplicate.
+    ///
+    /// Identities cannot bleed: every write and every classify probe begins with its own
+    /// `set_config(zb.principal, is_local)`, re-scoping RLS inside the shared transaction.
+    fn applyBatched(self: *MutationListener, conn: ?*c.PGconn, conn_nats: *nats.Connection, msgs: []const *nats.JetStreamMessage) !void {
+        self.refusal = .none;
+        var bc = BatchCtx{ .arena = std.heap.ArenaAllocator.init(self.allocator) };
+        defer bc.arena.deinit();
+        defer bc.pending.deinit(self.allocator);
+        const a = bc.arena.allocator();
+
+        var items: std.ArrayList(BatchItem) = .empty;
+        defer items.deinit(self.allocator);
+
+        for (msgs) |msg| {
+            const subject = try admission.originalSubject(msg.msg, self.endpoint_topology.subject_mutations_prefix, self.endpoint_topology.leaf_prefix);
+            const mutation = try parseSubject(subject, self.endpoint_topology.subject_mutations_prefix, self.endpoint_topology.leaf_prefix);
+            const payload = msg.msg.data;
             const principal_z = try a.dupeSentinel(u8, mutation.principal, 0);
             const id_z = try a.dupeSentinel(u8, msgIdOf(msg).?, 0);
             var first = items.items.len;
@@ -2251,10 +2332,10 @@ pub const MutationListener = struct {
             sent_ok = sent_ok and (if (any_ordered) try receipts.sendOrderedClaims(a, conn, principals, ids, routes, payloads, flags, preds, try a.dupeSentinel(u8, self.publication, 0)) else try receipts.sendClaims(a, conn, principals, ids, routes, payloads));
         }
         // The GC floor, in the same round: after BEGIN, inside the transaction that will hold
-        // the writes, under the shared floor lock until COMMIT (see `acquireGcFloor`). It was
+        // the writes, under the shared floor lock until COMMIT (see `readGcFloor`). It was
         // its own round trip, one of four per batch, 17 ms each to a database in another
         // building; its result is read with the claims, before any write is built.
-        sent_ok = sent_ok and c.PQsendQueryParams(conn, gc_floor_sql, 0, null, null, null, null, 0) == 1;
+        sent_ok = sent_ok and c.PQsendQueryParams(conn, receipts.gc_floor_sql, 0, null, null, null, null, 0) == 1;
         // The incarnation gate, in the same round: every table a stamped write names, locked
         // until COMMIT (see `lock_incarnations`). Taken for repeats too, whose receipts win
         // over it below: a lock costs nothing they would notice.
@@ -2466,6 +2547,10 @@ pub const MutationListener = struct {
             // deferred constraint, or B's open guard): nothing committed. The replay judges
             // each write alone.
             if (failed_at < finishes) return error.ReceiptInfrastructure;
+            if (failed_at == finishes) {
+                const state = c.PQresultErrorField(r4[finishes], c.PG_DIAG_SQLSTATE);
+                if (state != null and std.mem.startsWith(u8, std.mem.span(state), "23")) self.refusal = .commit;
+            }
             if (failed_at != r4.len or !receipts.committed(r4[finishes])) return error.MutationFailed;
         }
 
@@ -2700,7 +2785,8 @@ pub const MutationListener = struct {
                 const msg_text: []const u8 = if (msg_ptr != null) std.mem.span(msg_ptr) else "";
                 self.rememberFailure(sqlstate, msg_text);
                 if (pi < bc.pending.items.len) {
-                    log.info("⛔ Batched mutation refused [{s}] on '{s}': {s} — the batch replays per-message", .{ bc.pending.items[pi].principal, bc.pending.items[pi].table, msg_text });
+                    if (sqlstate.len > 0) self.refusal = .{ .write = bc.pending.items[pi].msg };
+                    log.info("⛔ Batched mutation refused [{s}] on '{s}': {s} — judged alone, the others stay in batches", .{ bc.pending.items[pi].principal, bc.pending.items[pi].table, msg_text });
                 }
                 continue;
             }
@@ -3263,39 +3349,14 @@ pub const MutationListener = struct {
     ///
     /// It never silently switches the guard off: null means there is NO row (nothing was ever
     /// reaped); a read that fails — the function missing because init.write.template.sql was not
-    /// re-applied, the connection gone — fails the attempt, which is retried. Must run outside
-    /// pipeline mode, after the transaction has begun.
-    const gc_floor_sql = "SELECT public.zebridge_gc_floor_acquire()";
-
-    fn acquireGcFloor(self: *MutationListener, conn: ?*c.PGconn) !void {
-        const res = c.PQexec(conn, gc_floor_sql) orelse return error.MutationFailed;
-        defer c.PQclear(res);
-        if (c.PQresultStatus(res) != c.PGRES_TUPLES_OK) {
-            log.err("🔴 the GC floor could not be read ({s}) — writes are retried, not let through unchecked (re-apply init.write.template.sql if zebridge_gc_floor_acquire is missing)", .{c.PQerrorMessage(conn)});
-            return error.MutationFailed;
-        }
-        try self.readGcFloor(res);
-    }
-
-    /// The floor from `zebridge_gc_floor_acquire()`'s one row: null when nothing was ever reaped.
-    /// One call of `lock_incarnations` for a single write, outside pipeline mode. A failed
-    /// call (the function missing, a permission, a table replaced while locked) is
-    /// `.unknown`: retried, never let through.
-    fn checkIncarnation(self: *MutationListener, a: std.mem.Allocator, conn: ?*c.PGconn, table: []const u8, stamp: i64) IncarnationCheck {
-        _ = self;
-        const t = a.dupeSentinel(u8, table, 0) catch return .unknown;
-        const values = [_]?[*:0]const u8{t.ptr};
-        const res = c.PQexecParams(conn, "SELECT tbl, incarnation, live FROM zebridge_private.lock_incarnations(ARRAY[$1::text])", 1, null, &values, null, null, 0);
-        defer c.PQclear(res);
-        if (c.PQresultStatus(res) != c.PGRES_TUPLES_OK) {
-            log.err("🔴 the incarnation of '{s}' could not be read or locked ({s}) — the write is retried", .{ table, c.PQerrorMessage(conn) });
-            return .unknown;
-        }
-        return incarnationRow(res, table, stamp);
-    }
-
+    /// re-applied, the connection gone — fails the attempt, which is retried. `res`: one row, null
+    /// when nothing was ever reaped.
     fn readGcFloor(self: *MutationListener, res: ?*c.PGresult) !void {
         self.gc_watermark_us = null;
+        if (c.PQresultStatus(res) != c.PGRES_TUPLES_OK) {
+            log.err("🔴 the GC floor could not be read ({s}) — writes are retried, not let through unchecked (re-apply init.write.template.sql if zebridge_gc_floor_acquire is missing)", .{c.PQresultErrorMessage(res)});
+            return error.MutationFailed;
+        }
         if (c.PQntuples(res) != 1) return error.MutationFailed;
         if (c.PQgetisnull(res, 0, 0) == 1) return;
         self.gc_watermark_us = std.fmt.parseInt(i64, std.mem.span(c.PQgetvalue(res, 0, 0)), 10) catch return error.MutationFailed;
@@ -5390,6 +5451,16 @@ fn incarnationDecision(incarnation: ?i64, live: ?bool, stamp: i64) IncarnationCh
     return if (n == stamp) .current else .changed;
 }
 
+/// One write's answer from `lock_incarnations`. A failed call (the function missing, a permission,
+/// a table replaced while locked) is `.unknown`: retried, never let through.
+fn checkIncarnation(res: ?*c.PGresult, table: []const u8, stamp: i64) IncarnationCheck {
+    if (c.PQresultStatus(res) != c.PGRES_TUPLES_OK) {
+        log.err("🔴 the incarnation of '{s}' could not be read or locked ({s}) — the write is retried", .{ table, c.PQresultErrorMessage(res) });
+        return .unknown;
+    }
+    return incarnationRow(res, table, stamp);
+}
+
 fn incarnationRow(res: ?*c.PGresult, table: []const u8, stamp: i64) IncarnationCheck {
     const rows = c.PQntuples(res);
     var i: c_int = 0;
@@ -5416,6 +5487,69 @@ fn sendIncarnationLocks(a: std.mem.Allocator, conn: ?*c.PGconn, tables: []const 
     const values = try a.alloc(?[*:0]const u8, tables.len);
     for (tables, 0..) |t, i| values[i] = t.ptr;
     return c.PQsendQueryParams(conn, sql_z.ptr, @intCast(tables.len), null, values.ptr, null, null, 0) == 1;
+}
+
+test "judge: a refused write goes alone, the others stay in batches, in order" {
+    const Fake = struct {
+        bad: []const u32 = &.{},
+        at_commit: bool = false,
+        broken: bool = false,
+        batches: usize = 0,
+        singles: usize = 0,
+        replays: usize = 0,
+        done: [64]u32 = undefined,
+        n: usize = 0,
+        last: union(enum) { none, write: u32, commit } = .none,
+
+        fn put(f: *@This(), m: u32) void {
+            f.done[f.n] = m;
+            f.n += 1;
+        }
+        fn batch(f: *@This(), msgs: []const u32) !void {
+            f.batches += 1;
+            f.last = .none;
+            if (f.broken) return error.PipelineLost;
+            for (msgs) |m| if (std.mem.findScalar(u32, f.bad, m) != null) {
+                f.last = if (f.at_commit) .commit else .{ .write = m };
+                return error.MutationFailed;
+            };
+            for (msgs) |m| f.put(m);
+        }
+        fn one(f: *@This(), m: u32) void {
+            f.singles += 1;
+            f.put(m);
+        }
+        fn refusal(f: *@This()) @FieldType(@This(), "last") {
+            return f.last;
+        }
+        fn replaying(f: *@This(), _: anyerror) void {
+            f.replays += 1;
+        }
+    };
+    var all: [64]u32 = undefined;
+    for (&all, 0..) |*m, i| m.* = @intCast(i);
+    const Case = struct { fake: Fake, batches: usize, singles: usize, replays: usize = 0 };
+    for ([_]Case{
+        .{ .fake = .{}, .batches = 1, .singles = 0 },
+        // failed, what came before it, what came after it
+        .{ .fake = .{ .bad = &.{20} }, .batches = 3, .singles = 1 },
+        .{ .fake = .{ .bad = &.{0} }, .batches = 2, .singles = 1 },
+        .{ .fake = .{ .bad = &.{63} }, .batches = 2, .singles = 1 },
+        .{ .fake = .{ .bad = &.{ 10, 11, 40 } }, .batches = 6, .singles = 3 },
+        // PostgreSQL does not say which: halves (64, 32, ..., 2), then what is left of each
+        .{ .fake = .{ .bad = &.{20}, .at_commit = true }, .batches = 11, .singles = 2 },
+        .{ .fake = .{ .broken = true }, .batches = 1, .singles = 64, .replays = 1 },
+        // everything refused: 16 tries, then one by one
+        .{ .fake = .{ .bad = &all }, .batches = 17, .singles = 64, .replays = 1 },
+    }) |case| {
+        var f = case.fake;
+        var splits: usize = MutationListener.max_splits;
+        MutationListener.judge(&f, u32, &all, &splits);
+        try std.testing.expectEqualSlices(u32, &all, f.done[0..f.n]);
+        try std.testing.expectEqual(case.batches, f.batches);
+        try std.testing.expectEqual(case.singles, f.singles);
+        try std.testing.expectEqual(case.replays, f.replays);
+    }
 }
 
 test "incarnation gate: the decision on one recorded row" {
