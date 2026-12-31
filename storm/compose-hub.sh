@@ -74,7 +74,8 @@ invites)
   ;;
 tenants)
   T=${2:?how many}
-  # NATS sets aside each tenant's caps in advance, 192 MiB by default: 375 GiB for 2,000. BASE_BUF: the bridge
+  # NATS sets aside each tenant's caps in advance, 256 MiB by default: 500 GiB for 2,000. These two and the leaves'
+  # copy of its manifests (64, fixed) make 88 MiB: 172 GiB. BASE_BUF: up to 0.3.13, the bridge
   # writes the sweeper's list of tenants, every one, in one event, and stops when it does not fit
   # (about 680 names of 9 letters in 8 KB, 2,700 in 32 KB).
   setting CDC_MAX_BYTES 16777216; setting READINGS_MAX_BYTES 8388608; setting BASE_BUF 15

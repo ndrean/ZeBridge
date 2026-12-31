@@ -33,4 +33,6 @@ What it shows:
 
 Choosing the caps: a cap must hold a tenant's window, not a fixed figure. `READINGS_MAX_BYTES` holds `READINGS_MAX_AGE_SECONDS` (one day) of that tenant's sensors; `CDC_MAX_BYTES` holds three cadences of its changes ([OPERATIONS](../../../OPERATIONS.md#troubleshooting): a cap that ends the window first is flagged by `bridge_cdc_window_short`).
 
+⚠️ Add 64 MiB a tenant to these figures on a hub with a JetStream domain, as the generated conf has: the bridge also makes `KV_generations_leaf_<tenant>`, whose cap is fixed. The defaults then come to 256 MiB a tenant, and 16 + 8 MiB to 88: a 1 TB disk holds about 4,000 and 11,000.
+
 Not measured here: the bridge's own boot over many tenants (one stream lookup per stream), and the clients.
