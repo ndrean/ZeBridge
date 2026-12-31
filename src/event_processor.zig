@@ -151,6 +151,8 @@ pub const EventProcessor = struct {
     /// pattern the HTTP server's stream endpoints already use.
     publisher: ?*nats_publisher.Publisher = null,
     metrics: ?*Metrics,
+    /// Part of every row change's message id, new each time the slot starts streaming (`newSession`).
+    session: u32 = 0,
     transition_rules: *const Config.EventClassification.TransitionRules,
     pg_config: *const pg_conn.PgConf,
     refused: *RefusedTables.Registry,
@@ -791,12 +793,12 @@ pub const EventProcessor = struct {
                 0,
             );
 
-        // Generate message ID from WAL LSN for idempotent delivery
+        // The WAL position makes a publish that is retried idempotent; the session keeps a REPLAY whole (newSession)
         var msg_id_buf: [Config.Buffers.msg_id_buffer_size]u8 = undefined;
         const msg_id = try std.fmt.bufPrint(
             &msg_id_buf,
-            "{x}-{s}-{s}",
-            .{ wal_end, rel.name, operation_lower },
+            "{x}-{s}-{s}-{x}",
+            .{ wal_end, rel.name, operation_lower, self.session },
         );
 
         // Pack decoded columns into the ring-buffer slab (zero heap allocation).
@@ -937,6 +939,16 @@ pub const EventProcessor = struct {
     pub fn discardSlot(self: *EventProcessor, slot_idx: u32) void {
         self.batch_publisher.events[slot_idx].reset();
         self.batch_publisher.free_slots.push(slot_idx) catch {};
+    }
+
+    /// The slot starts streaming, at boot or after a lost connection, and sends again what it had not confirmed.
+    /// JetStream must then keep all of it or none. With ids made of the WAL position alone it kept a part: changes
+    /// batched differently the second time had a new id and were stored again, while a change that travelled alone
+    /// had its old id and was dropped as a repeat, so the older value came last and every replica ended on it
+    /// (2026-12-31: PostgreSQL killed under 50 writes a second, 43 rows of 745). Kept whole, a replay ends on the
+    /// newest value. A batch's id is made of these, so it changes too; descriptors and mappings are never batched.
+    pub fn newSession(self: *EventProcessor, io: std.Io) void {
+        io.random(std.mem.asBytes(&self.session));
     }
 
     /// Acquire a free slot and pack event data into the ring-buffer slab.
