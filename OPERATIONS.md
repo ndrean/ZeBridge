@@ -690,7 +690,7 @@ nats-server acknowledges a publish before it reaches the disk, and flushes every
 
 Two settings make NATS's loss one that the slot replays:
 
-- **`sync_interval: "5s"`** in nats-server's `jetstream {}` block. `--init-nats` writes it for a new stack; `--update` does not touch that block, so add the line by hand on an older one (the Ansible role does).
+- **`sync_interval: "5s"`** in nats-server's `jetstream {}` block. `--init-nats` writes it for a new stack; `--update` does not touch that block, so add the line by hand on an older one (the Ansible role does). Changing it needs a restart: nats-server refuses a reload whose `sync_interval` differs, and applies none of the file. Raise `CONFIRM_HOLD_MS` first, then `sync_interval`; lower them in the other order.
 - **`CONFIRM_HOLD_MS`** (bridge, default 15000): the bridge confirms a WAL position to PostgreSQL only once NATS acknowledged it that long ago, and answered all that time. Keep it well above `sync_interval`, which is a timer and not a bound: nats-server starts it again only when a flush has ended, and goes on acknowledging during a slow one. With it, the slot never passes what NATS has on disk: after a power loss the bridge replays the lost changes from the slot. Set to 0, the bridge confirms on the acknowledgement, and a power loss can lose changes for good.
 
 What the flush costs nats-server (measured 2026-12-18, `nats bench js pub`, one client, 300-byte messages, file store, nats-server 2.15.4, Apple M2 Pro SSD; three rounds in alternating order for async):
