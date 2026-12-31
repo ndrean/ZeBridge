@@ -16,14 +16,18 @@ done
 nats-server -c "$conf" &
 pid=$!
 trap 'kill -TERM $pid; wait $pid; exit 0' TERM INT
-# The content, not the time: two writes within one second share a modification time.
-seen=$(cksum < "$cert")
-while kill -0 "$pid" 2>/dev/null; do
-  sleep 60 & wait $!
-  now=$(cksum < "$cert" 2>/dev/null || echo "$seen")
-  if [ "$now" != "$seen" ]; then
-    seen=$now
-    kill -HUP "$pid" && echo "certificate changed: nats-server reloaded"
-  fi
-done
+# The renewals are watched from the background, so that this shell waits for nats-server alone:
+# a crash ends the container at once and Docker starts it again. (The loop used to look at the
+# server between two sleeps, and a crash kept NATS away for up to a minute.)
+(
+  # The content, not the time: two writes within one second share a modification time.
+  seen=$(cksum < "$cert")
+  while sleep 60; do
+    now=$(cksum < "$cert" 2>/dev/null || echo "$seen")
+    if [ "$now" != "$seen" ]; then
+      seen=$now
+      kill -HUP "$pid" && echo "certificate changed: nats-server reloaded"
+    fi
+  done
+) &
 wait "$pid"

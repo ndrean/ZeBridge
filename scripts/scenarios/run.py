@@ -67,6 +67,7 @@ GROUPS = {
         "leaf_tenants": ("none", "disposable PostgreSQL: leaf namespaces and explicit tenant lists, refused cross-scope invites, membership changes and policy escalation"),
         "leaf_trust": ("none", "disposable hub and supervised leaf: signed trust refresh, revocation, signing-key rotation, rollback rejection and stale-feed recovery"),
         "leaf_security": ("none",   "disposable Docker hub and leaf: link credentials cannot connect as clients or administer streams; loopback keeper cannot connect directly to the hub; local mirror creation, replication and deletion work"),
+        "compose_crash": ("none", "the Compose stack's NATS and HAProxy start scripts, in Docker: back within 10 s of a SIGKILL, a renewed certificate served by the same process, a quick stop"),
         "hub_recovery": ("none", "disposable PostgreSQL and NATS: scoped native mutation, real checkpoint/pg_restore, returning replica reset and fresh-device seed"),
         "hub_fallback": ("none", "disposable hub/leaf: mirrored TS seeds; durable retry receipts; ordered enrolled TCP/WSS endpoints, initial and reconnect pool checks, both-down recovery without an explicit flush, identity/outbox persistence, TLS endpoint names, explicit overrides; build libzb endpoint-probe first"),
         "outbox_recovery": ("none", "disposable hub crash: real native/TS durable outboxes, 128 in-flight reservations, verdict-clocked refill, retry backoff, restart identities and audit counts; ZB_OUTBOX_STORM_CLIENTS=500 for fleet run"),
