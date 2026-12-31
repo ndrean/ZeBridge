@@ -7,11 +7,13 @@
 #   GEN=debian@1.2.3.4 storm/ramp.sh stop               # at any moment
 #
 # HUB (with BRIDGE, its URL) is the hub in use unless given: compose-hub.sh makes one to break. It only answers questions
-# (its /varz, /jsz, memory); nothing is changed on it. GUARD: ramp.py guard's options, "--allow-restart" to kill services. Results: storm/results/ramp-<date>/
+# (its /varz, /jsz, memory); nothing is changed on it. TRUTH: the psql command whose rows the replicas must hold; on a hub of
+# compose-hub.sh it is found, for another: export SB_ADMIN_URL TRUTH='psql "$SB_ADMIN_URL" -XAt'. GUARD: ramp.py guard's options, "--allow-restart" to kill services. Results: storm/results/ramp-<date>/
 set -eu
 H=$(cd "$(dirname "$0")" && pwd)
 : "${GEN:?the load machine, user@address}"
 HUB=${HUB:-debian@141.95.95.12} BRIDGE=${BRIDGE:-https://bridge.zebridge.eu}
+[ "${HUB#*@}" = 141.95.95.12 ] || TRUTH=${TRUTH:-"'$H/compose-hub.sh' sql"}
 [ "${GEN#*@}" != "${HUB#*@}" ] || { echo "GEN is the hub: the clients would share its memory" >&2; exit 1; }
 on() { ssh -o BatchMode=yes -o ServerAliveInterval=10 -o ServerAliveCountMax=6 "$GEN" "$@"; }
 cmd=${1:?setup, enroll, run or stop}; shift
@@ -32,12 +34,12 @@ run)
   R=$H/results/ramp-$(date +%Y%m%d-%H%M)
   mkdir -p "$R"
   on 'systemctl is-active -q ramp' && { echo "already running on $GEN" >&2; exit 1; }
-  on 'cd ramp && sudo rm -rf ramp-run ramp-logs ramp.jsonl machine.csv && touch guard'
+  on 'cd ramp && sudo rm -rf ramp-run ramp-logs ramp.jsonl machine.csv guard.* && touch guard'
   S=$(on 'date +%s')   # the journal keeps the runs before this one
   # as root for the cut (ss -K); 4 h is the last resort, over the guard's 90 s of silence
   on "cd ramp && sudo systemd-run -q --unit ramp --collect -p LimitNOFILE=1048576 -p TasksMax=infinity -p RuntimeMaxSec=4h \
-    -p WorkingDirectory=\$PWD \$PWD/venv/bin/python ramp.py run ids --bridge $BRIDGE --guard \$PWD/guard $*"
-  caffeinate -i python3 -I "$H/ramp.py" guard --hub "$HUB" --gen "$GEN" --out "$R/hub.csv" ${GUARD:-} & G=$!
+    -p WorkingDirectory=\$PWD \$PWD/venv/bin/python ramp.py run ids --bridge $BRIDGE --guard \$PWD/guard ${TRUTH:+--truth} $*"
+  caffeinate -i python3 -I "$H/ramp.py" guard --hub "$HUB" --gen "$GEN" --out "$R/hub.csv" ${TRUTH:+--truth "$TRUTH"} ${GUARD:-} & G=$!
   touch "$R/ramp.log"; tail -F "$R/ramp.log" 2>/dev/null & T=$!
   trap 'kill $G $T 2>/dev/null; echo "the watch ends: the clients stop within 90 s"' EXIT INT TERM
   # 255 is ssh's own: the connection dropped, the run did not end. Follow it again (its log from the start).
