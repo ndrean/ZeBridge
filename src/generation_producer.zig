@@ -329,7 +329,7 @@ pub const GenerationProducer = struct {
     ///   3. the FLOOR: a cut within a tenth of the stream's span of its oldest message,
     ///      while the stream prunes at all.
     ///
-    /// A stream that is not pruning and not filling costs one STREAM.INFO per check.
+    /// The slow scan over every stream costs one STREAM.LIST per 256 of them; a bursting stream, one STREAM.INFO a second.
     fn edgeCheck(self: *GenerationProducer, only_streams: ?[]const []const u8) !void {
         var snap_arena = std.heap.ArenaAllocator.init(self.allocator);
         defer snap_arena.deinit();
@@ -363,13 +363,17 @@ pub const GenerationProducer = struct {
 
         const StreamRead = struct { first: u64, last: u64, rate: f64, fill: f64, to_cap_s: f64, max_age_s: f64 };
         var reads: std.array_hash_map.String(StreamRead) = .empty;
+        // The slow scan looks at every stream: one list. The few that burst are asked one by one, each second.
+        const streams = if (only_streams != null) Streams.empty else self.listStreams(alloc, &conn_nats) catch |err| blk: {
+            log.debug("🧬 edge watch: NATS did not list its streams ({s}) — asking about each one", .{@errorName(err)});
+            break :blk Streams.empty;
+        };
         const now_ms = utils.unixMillis();
         for (cuts) |cut| {
             if (reads.contains(cut.stream) or !wanted.in(only_streams, cut.stream)) continue;
-            var info = js.getStreamInfo(cut.stream) catch continue;
-            defer info.deinit();
-            const st = info.value.state;
-            const cfg = info.value.config;
+            const facts = streamFacts(alloc, &js, &streams, cut.stream) catch continue;
+            const st = facts.state;
+            const cfg = facts.config;
             var rate: f64 = 0;
             if (self.edges.getPtr(cut.stream)) |e| {
                 const dt_s: f64 = @as(f64, @floatFromInt(now_ms - e.at_ms)) / 1000.0;
@@ -543,6 +547,10 @@ pub const GenerationProducer = struct {
             for (names, 0..) |*nm, i| nm.* = std.mem.span(c.PQgetvalue(derived, @intCast(i), 0));
             self.forgetUnpublishedCuts(names);
         }
+        const streams = self.listStreams(alloc, &cs.conn_nats) catch |err| blk: {
+            log.warn("🧬 NATS did not list its streams ({s}) — asking about each one", .{@errorName(err)});
+            break :blk Streams.empty;
+        };
         for (0..n_tables) |i| {
             if (self.should_stop.load(.acquire)) return;
             const table = try alloc.dupe(u8, std.mem.span(c.PQgetvalue(derived, @intCast(i), 0)));
@@ -587,6 +595,12 @@ pub const GenerationProducer = struct {
                 };
                 defer c.PQclear(tres);
                 const nt: usize = @intCast(c.PQntuples(tres));
+                var quiet = self.quietTenants(alloc, cs, &js, table, vcol, tenant_col_eff, guarded, &streams) catch |err| blk: {
+                    log.warn("🧬 '{s}': {s} while asking which tenants changed — visiting all {d}", .{ table, @errorName(err), nt });
+                    break :blk QuietTable{};
+                };
+                defer quiet.deinit();
+                jobs.clearRetainingCapacity();
                 for (0..nt) |t| {
                     const tenant = try alloc.dupe(u8, std.mem.span(c.PQgetvalue(tres, @intCast(t), 0)));
                     if (allowed) |a| {
@@ -595,8 +609,9 @@ pub const GenerationProducer = struct {
                         if (!ok) continue;
                     }
                     pairs += 1;
-                    try jobs.append(alloc, .{ .table = table, .tenant = tenant, .vcol = try alloc.dupe(u8, vcol), .tcol = tcol, .tenant_col = try alloc.dupe(u8, tenant_col_eff), .guarded = guarded, .force_cut = false });
+                    try jobs.append(alloc, .{ .table = table, .tenant = tenant, .vcol = try alloc.dupe(u8, vcol), .tcol = tcol, .tenant_col = try alloc.dupe(u8, tenant_col_eff), .guarded = guarded, .force_cut = false, .quiet = quiet.tenants.get(tenant) });
                 }
+                self.runJobs(cs, jobs.items, false);
             } else {
                 const tenant = self.topo.open_tenant;
                 if (allowed) |a| {
@@ -605,10 +620,9 @@ pub const GenerationProducer = struct {
                     if (!ok) continue;
                 }
                 pairs += 1;
-                try jobs.append(alloc, .{ .table = table, .tenant = tenant, .vcol = try alloc.dupe(u8, vcol), .tcol = tcol, .tenant_col = "", .guarded = guarded, .force_cut = false });
+                self.runJobs(cs, &.{.{ .table = table, .tenant = tenant, .vcol = try alloc.dupe(u8, vcol), .tcol = tcol, .tenant_col = "", .guarded = guarded, .force_cut = false }}, false);
             }
         }
-        self.runJobs(cs, jobs.items, false);
         log.debug("🧬 tick: {d} published table(s) derived, {d} (table, tenant) pair(s) built or checked", .{ n_tables, pairs });
     }
 
@@ -636,7 +650,7 @@ pub const GenerationProducer = struct {
 
     /// One (table, tenant) build for the pool: what `buildOne` needs, every string
     /// living in the tick's arena.
-    const Job = struct { table: []const u8, tenant: []const u8, vcol: []const u8, tcol: []const u8, tenant_col: []const u8, guarded: bool, force_cut: bool };
+    const Job = struct { table: []const u8, tenant: []const u8, vcol: []const u8, tcol: []const u8, tenant_col: []const u8, guarded: bool, force_cut: bool, quiet: ?Quiet = null };
 
     /// §10ev: the connections one builder holds — PostgreSQL for content and for
     /// bookkeeping, both rendering UTC, and NATS. On the heap: JetStream keeps a
@@ -753,7 +767,7 @@ pub const GenerationProducer = struct {
             const j = jobs[i];
             var arena = std.heap.ArenaAllocator.init(self.allocator);
             defer arena.deinit();
-            const built = self.buildWithRetry(arena.allocator(), cs.pgc, cs.bkc, &js, j.table, j.tenant, j.vcol, j.tcol, j.tenant_col, j.guarded, j.force_cut);
+            const built = self.buildWithRetry(arena.allocator(), cs.pgc, cs.bkc, &js, j.table, j.tenant, j.vcol, j.tcol, j.tenant_col, j.guarded, j.force_cut, j.quiet);
             if (!built and j.force_cut) self.holdCut(j.tenant, j.table, 60_000);
         }
     }
@@ -1056,6 +1070,188 @@ pub const GenerationProducer = struct {
         const del = try queryOne(bkc, "DELETE FROM public.zebridge_generations WHERE tenant=$1 AND tbl=$2", &pair);
         c.PQclear(del);
         log.debug("🧬 '{s}'/'{s}': {d} object(s), manifest and bookkeeping swept", .{ tenant, table, deleted });
+    }
+
+    // ── the tenants where nothing changed ────────────────────────────────────
+    //
+    // A visit (`buildOne`) is about 34 round trips to PostgreSQL before it finds that nothing moved: a second a
+    // tenant 29 ms away, so 2,000 quiet tenants took longer than the cadence. What it compares is asked here once
+    // per table, for all its tenants; what NATS holds is asked per tenant (`stillQuiet`). A pair is left alone only
+    // when EVERY fact equals its last generation's. Anything else — a difference, a fact missing, no answer — is a
+    // visit, which decides as it always did: a wrong "changed" costs one visit, a wrong "quiet" would hide a change.
+
+    /// A pair PostgreSQL has nothing new for. `objects` belongs to the `QuietTable`.
+    const Quiet = struct {
+        gen: i64,
+        /// Its rows in `objects`, newest first, in `findLostObject`'s columns.
+        objects: *c.PGresult,
+        from: usize,
+        to: usize,
+        streams: *const Streams,
+        shared: StreamFacts,
+    };
+
+    const StreamFacts = struct {
+        created: []const u8,
+        config: struct { name: []const u8 = "", max_bytes: i64 = -1, max_msgs: i64 = -1, max_age: u64 = 0 },
+        state: struct { first_seq: u64, last_seq: u64, bytes: u64, messages: u64 },
+    };
+    /// The CDC streams by name, as they stood when the round (or the edge watch's scan) began.
+    const Streams = std.hash_map.StringHashMapUnmanaged(StreamFacts);
+
+    /// Every CDC stream's start and identity: `STREAM.LIST` gives 256 a request, where `STREAM.INFO` is one each.
+    /// The library's `listStreams` stops at the first page.
+    fn listStreams(self: *GenerationProducer, alloc: std.mem.Allocator, conn: *nats.Connection) !Streams {
+        const Page = struct {
+            total: usize = 0,
+            streams: ?[]const StreamFacts = null,
+            @"error": ?std.json.Value = null,
+        };
+        const api = if (self.endpoint.js_domain) |d| try std.fmt.allocPrint(alloc, "$JS.{s}.API.STREAM.LIST", .{d}) else "$JS.API.STREAM.LIST";
+        var out: Streams = .empty;
+        var offset: usize = 0;
+        while (true) {
+            const msg = try conn.request(api, try std.fmt.allocPrint(alloc, "{{\"offset\":{d},\"subject\":\"{s}.>\"}}", .{ offset, self.topo.subject_cdc_prefix }), .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+            defer msg.deinit();
+            const page = try std.json.parseFromSliceLeaky(Page, alloc, msg.data, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
+            if (page.@"error" != null) return error.StreamListRefused;
+            const got = page.streams orelse &.{};
+            for (got) |st| try out.put(alloc, st.config.name, st);
+            offset += got.len;
+            if (got.len == 0 or offset >= page.total) return out;
+        }
+    }
+
+    /// From the round's list, or asked. Absent from the list is not gone: a cluster leaves out the streams whose
+    /// server did not answer in time.
+    fn streamFacts(alloc: std.mem.Allocator, js: *nats.JetStream, streams: *const Streams, name: []const u8) !StreamFacts {
+        if (streams.get(name)) |f| return f;
+        var info = try js.getStreamInfo(name);
+        defer info.deinit();
+        const cfg = info.value.config;
+        const st = info.value.state;
+        return .{
+            .created = try alloc.dupe(u8, info.value.created),
+            .config = .{ .max_bytes = cfg.max_bytes, .max_msgs = cfg.max_msgs, .max_age = cfg.max_age },
+            .state = .{ .first_seq = st.first_seq, .last_seq = st.last_seq, .bytes = st.bytes, .messages = st.messages },
+        };
+    }
+
+    const QuietTable = struct {
+        tenants: std.hash_map.StringHashMapUnmanaged(Quiet) = .empty,
+        objects: ?*c.PGresult = null,
+
+        fn deinit(self: *QuietTable) void {
+            if (self.objects) |r| c.PQclear(r);
+        }
+    };
+
+    fn quietTenants(self: *GenerationProducer, alloc: std.mem.Allocator, cs: *Conns, js: *nats.JetStream, table: []const u8, vcol: []const u8, tenant_col: []const u8, guarded: bool, streams: *const Streams) !QuietTable {
+        var out: QuietTable = .{};
+        errdefer out.deinit();
+        // Without the soft-delete guard a deleted row leaves no trace but a count per tenant: a visit.
+        if (!guarded) return out;
+        // A policy that hides rows blocks each pair where it always did.
+        if ((try rls_guard.check(alloc, cs.pgc, table, tenant_col, self.topo.open_tenant)).verdict != .safe) return out;
+
+        const table_z = try alloc.dupeSentinel(u8, table, 0);
+        const facts = try queryOne(cs.pgc, "SELECT cl.oid::text, cl.relfilenode::text, cat.seed_epoch::text, COALESCE(i.incarnation, 0)::text, " ++
+            "(SELECT COALESCE(string_agg(attname || ':' || format_type(atttypid, atttypmod), ',' ORDER BY attnum), '') " ++
+            " FROM pg_attribute WHERE attrelid = cl.oid AND attnum > 0 AND NOT attisdropped) " ++
+            "FROM public.zebridge_catalogue cat JOIN pg_class cl ON cl.oid = to_regclass(format('%I.%I', 'public', cat.tbl)) " ++
+            "LEFT JOIN public.zebridge_incarnations i ON i.tbl = cat.tbl WHERE cat.tbl = $1", &.{table_z.ptr});
+        defer c.PQclear(facts);
+        if (c.PQntuples(facts) != 1) return out;
+        // A fact missing from a generation's row is NULL, and equals nothing.
+        const heads = try queryOne(cs.bkc, "WITH live AS (SELECT * FROM public.zebridge_generations WHERE tbl = $1 AND retired_at IS NULL), " ++
+            "head AS (SELECT DISTINCT ON (tenant) * FROM live ORDER BY tenant, gen DESC) " ++
+            "SELECT tenant, gen, cutoff_version::text, open_xact_floor::text FROM head h " ++
+            "WHERE relid::text = $2 AND filenode::text = $3 AND seed_epoch = $4::bigint AND incarnation = $5::bigint AND col_shape = $6 " ++
+            "AND del_count IS NOT NULL AND EXISTS (SELECT 1 FROM live f WHERE f.tenant = h.tenant AND f.has_full)", &.{
+            table_z.ptr,                 c.PQgetvalue(facts, 0, 0), c.PQgetvalue(facts, 0, 1),
+            c.PQgetvalue(facts, 0, 2), c.PQgetvalue(facts, 0, 3), c.PQgetvalue(facts, 0, 4),
+        });
+        defer c.PQclear(heads);
+        const n: usize = @intCast(c.PQntuples(heads));
+        if (n == 0) return out;
+
+        // Did a version move? One pass over the table, each tenant against its own bound (`deltaLowerBound`, the
+        // next delta's own filter). A row of the open tenant is in everyone's snapshot, so it moves everyone.
+        const edge_writable = if (self.writable) |w| (w.get(table) orelse true) else true;
+        var sql: std.ArrayList(u8) = .empty;
+        try sql.appendSlice(alloc, "WITH b(t, lo) AS (VALUES ");
+        for (0..n) |i| {
+            const row: c_int = @intCast(i);
+            const floor: ?[]const u8 = if (c.PQgetisnull(heads, row, 3) == 0) std.mem.span(c.PQgetvalue(heads, row, 3)) else null;
+            try sql.print(alloc, "{s}('{s}'::text, {s})", .{
+                if (i > 0) ", " else "",
+                try std.mem.replaceOwned(u8, alloc, std.mem.span(c.PQgetvalue(heads, row, 0)), "'", "''"),
+                try deltaLowerBound(alloc, std.mem.span(c.PQgetvalue(heads, row, 2)), floor, edge_writable),
+            });
+        }
+        try sql.print(alloc, "), m AS (SELECT \"{s}\"::text AS t, max(\"{s}\") AS v FROM public.\"{s}\" WHERE \"{s}\" >= (SELECT min(lo) FROM b) GROUP BY 1) " ++
+            "SELECT b.t FROM b WHERE EXISTS (SELECT 1 FROM m WHERE m.v >= b.lo AND (m.t = b.t OR m.t = $1))", .{ tenant_col, vcol, table, vcol });
+        const open_z = try alloc.dupeSentinel(u8, self.topo.open_tenant, 0);
+        const moved = try queryOne(cs.pgc, try alloc.dupeSentinel(u8, sql.items, 0), &.{open_z.ptr});
+        defer c.PQclear(moved);
+
+        const shared = try streamFacts(alloc, js, streams, self.topo.cdc_stream_public);
+        const objects = try queryOne(cs.bkc, "SELECT gen, incarnation, prev_cutoff IS NOT NULL, has_full, has_checkpoint, tenant " ++
+            "FROM public.zebridge_generations WHERE tbl = $1 AND retired_at IS NULL ORDER BY tenant, gen DESC", &.{table_z.ptr});
+        out.objects = objects;
+
+        for (0..n) |i| try out.tenants.put(alloc, try alloc.dupe(u8, std.mem.span(c.PQgetvalue(heads, @intCast(i), 0))), .{
+            .gen = try std.fmt.parseInt(i64, std.mem.span(c.PQgetvalue(heads, @intCast(i), 1)), 10),
+            .objects = objects,
+            .from = 0,
+            .to = 0,
+            .streams = streams,
+            .shared = shared,
+        });
+        for (0..@intCast(c.PQntuples(moved))) |i| _ = out.tenants.remove(std.mem.span(c.PQgetvalue(moved, @intCast(i), 0)));
+        const rows: usize = @intCast(c.PQntuples(objects));
+        var from: usize = 0;
+        while (from < rows) {
+            const tenant = std.mem.span(c.PQgetvalue(objects, @intCast(from), 5));
+            var to = from + 1;
+            while (to < rows and std.mem.eql(u8, tenant, std.mem.span(c.PQgetvalue(objects, @intCast(to), 5)))) to += 1;
+            if (out.tenants.getPtr(tenant)) |q| {
+                q.from = from;
+                q.to = to;
+            }
+            from = to;
+        }
+        log.debug("🧬 '{s}': {d} tenant(s) with nothing new in PostgreSQL, {d} changed since their last generation", .{ table, out.tenants.count(), c.PQntuples(moved) });
+        return out;
+    }
+
+    /// NATS's side of a quiet pair: the chain a client would read is the one PostgreSQL recorded, whole, and still
+    /// reaches the streams. True when the pair is dealt with; false sends it to a visit.
+    fn stillQuiet(self: *GenerationProducer, alloc: std.mem.Allocator, js: *nats.JetStream, table: []const u8, tenant: []const u8, vcol: []const u8, tcol: []const u8, tenant_col: []const u8, guarded: bool, q: Quiet) !bool {
+        const open = std.mem.eql(u8, tenant, self.topo.open_tenant);
+        const stream = if (open) self.topo.cdc_stream_public else try std.fmt.allocPrint(alloc, "{s}{s}", .{ self.topo.cdc_stream_prefix, tenant });
+        const own = streamFacts(alloc, js, q.streams, stream) catch |err| {
+            if (err != error.StreamNotFound or open) return err;
+            self.streamGone(tenant, stream);
+            return true;
+        };
+        self.streamBack(tenant);
+
+        var kv = try js.kvBind(self.topo.kv_generations); // no STREAM.INFO: a bucket that is gone fails the get
+        defer kv.deinit();
+        var entry = try kv.get(try std.fmt.allocPrint(alloc, "{s}.{s}", .{ tenant, table }));
+        defer entry.deinit();
+        const man = try std.json.parseFromSliceLeaky(std.json.Value, alloc, entry.value, .{});
+        const cut = quietCut(man, q.gen, own.state.first_seq, if (open) null else q.shared.state.first_seq) orelse return false;
+        if (cutRewritten(js, man, "cutoff", "", own.created, own.state.first_seq)) return false;
+        if (!open and cutRewritten(js, man, "shared_cutoff", "shared_", q.shared.created, q.shared.state.first_seq)) return false;
+        if (try self.findLostObject(alloc, null, js, tenant, table, q) != null) return false;
+
+        if (self.rls().clear(tenant, table))
+            log.info("🛡️ '{s}'/'{s}': the reader's read policies verify again — publication resumes", .{ tenant, table });
+        log.debug("🧬 '{s}'/'{s}': unchanged since g{d} — skipped", .{ tenant, table, q.gen });
+        self.recordCut(tenant, table, vcol, tcol, tenant_col, guarded, stream, cut, 100, false) catch {};
+        return true;
     }
 
     /// §10ki: once per tenant, the first time its stream is missing.
@@ -2252,13 +2448,13 @@ pub const GenerationProducer = struct {
     /// enough while this process watches the pair; on its first pass, every one. The description is
     /// published after the chunks: where it survived, they did.
     fn lostObject(self: *GenerationProducer, alloc: std.mem.Allocator, bkc: *c.PGconn, js: *nats.JetStream, tenant: []const u8, table: []const u8) ?[]const u8 {
-        return self.findLostObject(alloc, bkc, js, tenant, table) catch |err| {
+        return self.findLostObject(alloc, bkc, js, tenant, table, null) catch |err| {
             log.debug("🧬 '{s}'/'{s}': the chain's objects were not checked ({s})", .{ tenant, table, @errorName(err) });
             return null;
         };
     }
 
-    fn findLostObject(self: *GenerationProducer, alloc: std.mem.Allocator, bkc: *c.PGconn, js: *nats.JetStream, tenant: []const u8, table: []const u8) !?[]const u8 {
+    fn findLostObject(self: *GenerationProducer, alloc: std.mem.Allocator, bkc: ?*c.PGconn, js: *nats.JetStream, tenant: []const u8, table: []const u8, known: ?Quiet) !?[]const u8 {
         const first_pass = blk: {
             const key = try std.fmt.allocPrint(alloc, "{s}.{s}", .{ tenant, table });
             self.cuts_lock.lock();
@@ -2266,15 +2462,17 @@ pub const GenerationProducer = struct {
             break :blk !self.cuts.contains(key);
         };
         const params = [_]?[*:0]const u8{ (try alloc.dupeSentinel(u8, tenant, 0)).ptr, (try alloc.dupeSentinel(u8, table, 0)).ptr };
-        const res = try queryOne(bkc, "SELECT gen, incarnation, prev_cutoff IS NOT NULL, has_full, has_checkpoint " ++
+        const res = if (known) |k| k.objects else try queryOne(bkc.?, "SELECT gen, incarnation, prev_cutoff IS NOT NULL, has_full, has_checkpoint " ++
             "FROM public.zebridge_generations WHERE tenant=$1 AND tbl=$2 AND retired_at IS NULL ORDER BY gen DESC", &params);
-        defer c.PQclear(res);
+        defer if (known == null) c.PQclear(res);
+        const from: usize, const to: usize = if (known) |k| .{ k.from, k.to } else .{ 0, @intCast(c.PQntuples(res)) };
         const bucket = try std.fmt.allocPrint(alloc, "{s}{s}", .{ self.topo.generation_bucket_prefix, tenant });
         var osm = js.objectStoreManager();
-        var store = osm.openStore(bucket) catch |err| return if (err == error.StoreNotFound or err == error.StreamNotFound) bucket else err;
+        // A quiet pair's bucket is not asked for first: one that is gone fails the lookup, and that is a visit.
+        var store = if (known != null) try nats.ObjectStore.init(js.nc.allocator, js.*, bucket, 128 * 1024) else osm.openStore(bucket) catch |err| return if (err == error.StoreNotFound or err == error.StreamNotFound) bucket else err;
         defer store.deinit();
         for ([_][]const u8{ "delta", "full", "ckpt" }, 2..) |kind, col| {
-            for (0..@intCast(c.PQntuples(res))) |i| {
+            for (from..to) |i| {
                 if (c.PQgetvalue(res, @intCast(i), @intCast(col))[0] != 't') continue;
                 const gen = try std.fmt.parseInt(i64, std.mem.span(c.PQgetvalue(res, @intCast(i), 0)), 10);
                 const inc = try std.fmt.parseInt(i64, std.mem.span(c.PQgetvalue(res, @intCast(i), 1)), 10);
@@ -2753,7 +2951,7 @@ pub const GenerationProducer = struct {
     /// (pause publishing for one build) is the next step, not this one.
     /// Returns false when the build itself failed (the pair is unchanged in NATS);
     /// true when a generation was published, spliceable or not.
-    fn buildWithRetry(self: *GenerationProducer, alloc: std.mem.Allocator, pgc: *c.PGconn, bkc: *c.PGconn, js: *nats.JetStream, table: []const u8, tenant: []const u8, vcol: []const u8, tcol: []const u8, tenant_col: []const u8, guarded: bool, force_cut: bool) bool {
+    fn buildWithRetry(self: *GenerationProducer, alloc: std.mem.Allocator, pgc: *c.PGconn, bkc: *c.PGconn, js: *nats.JetStream, table: []const u8, tenant: []const u8, vcol: []const u8, tcol: []const u8, tenant_col: []const u8, guarded: bool, force_cut: bool, quiet: ?Quiet) bool {
         // A tenant that cannot be a subject token has no CDC stream the bridge will fill (the event
         // path drops its rows) and no object-store subject that fits NATS's 255 characters. Building
         // anyway failed every cadence with a bare `InvalidSubject` (measured at 93 characters).
@@ -2764,6 +2962,10 @@ pub const GenerationProducer = struct {
         // §10gf: one build of a pair at a time, the full lane's snapshot and attach included.
         self.pairAcquire(tenant, table);
         defer self.pairRelease(tenant, table);
+        if (quiet) |q| if (self.stillQuiet(alloc, js, table, tenant, vcol, tcol, tenant_col, guarded, q) catch |err| blk: {
+            log.debug("🧬 '{s}'/'{s}': {s} while checking a quiet pair — visiting it", .{ tenant, table, @errorName(err) });
+            break :blk false;
+        }) return true;
         var attempt: u8 = 0;
         while (attempt < 3) : (attempt += 1) {
             var fell_off = false;
@@ -2898,6 +3100,42 @@ fn cutRewritten(js: *nats.JetStream, man: std.json.Value, comptime cut: []const 
     const m = js.getMsg(Get.text(man, route ++ "cdc_stream"), .{ .seq = @intCast(seq.integer) }) catch |err| return err == error.MessageNotFound;
     defer m.deinit();
     return !std.mem.eql(u8, m.headerGet("Nats-Msg-Id") orelse return false, id);
+}
+
+/// The cut of a manifest that is the recorded generation's and still reaches its streams, or null. `shared_first`:
+/// CDC_PUBLIC's oldest message, null for the open tenant's own chain, which has no second cut.
+fn quietCut(man: std.json.Value, gen: i64, first: u64, shared_first: ?u64) ?u64 {
+    const Get = struct {
+        fn int(m: std.json.Value, key: []const u8) i64 {
+            const v = m.object.get(key) orelse return -1;
+            return if (v == .integer) v.integer else -1;
+        }
+        fn reaches(cut: i64, oldest: u64) bool {
+            return cut >= 0 and (oldest <= 1 or cut + 1 >= @as(i64, @intCast(oldest)));
+        }
+    };
+    if (man != .object or Get.int(man, "gen") != gen) return null;
+    const cut = Get.int(man, "cutoff_seq");
+    if (!Get.reaches(cut, first)) return null;
+    if (shared_first) |sf| if (!Get.reaches(Get.int(man, "shared_cutoff_seq"), sf)) return null;
+    return @intCast(cut);
+}
+
+test "quietCut: another generation, a cut the stream pruned past, or no cut at all is not quiet" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const cases = [_]struct { man: []const u8, first: u64, shared: ?u64, want: ?u64 }{
+        .{ .man = "{\"gen\":3,\"cutoff_seq\":9,\"shared_cutoff_seq\":4}", .first = 10, .shared = 5, .want = 9 },
+        .{ .man = "{\"gen\":3,\"cutoff_seq\":0,\"shared_cutoff_seq\":0}", .first = 1, .shared = 0, .want = 0 },
+        .{ .man = "{\"gen\":4,\"cutoff_seq\":9,\"shared_cutoff_seq\":4}", .first = 10, .shared = 5, .want = null },
+        .{ .man = "{\"gen\":3,\"cutoff_seq\":9,\"shared_cutoff_seq\":4}", .first = 11, .shared = 5, .want = null },
+        .{ .man = "{\"gen\":3,\"cutoff_seq\":9,\"shared_cutoff_seq\":4}", .first = 10, .shared = 6, .want = null },
+        .{ .man = "{\"gen\":3,\"cutoff_seq\":9}", .first = 10, .shared = 1, .want = null },
+        .{ .man = "{\"gen\":3,\"cutoff_seq\":9}", .first = 10, .shared = null, .want = 9 },
+        .{ .man = "{\"gen\":3}", .first = 1, .shared = null, .want = null },
+        .{ .man = "[]", .first = 1, .shared = null, .want = null },
+    };
+    for (cases) |t| try std.testing.expectEqual(t.want, quietCut(try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), t.man, .{}), 3, t.first, t.shared));
 }
 
 /// `"<name>":"<id>",` for the manifest, or nothing. Escaped: the id can carry a table's name.
