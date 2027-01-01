@@ -1915,6 +1915,14 @@ pub fn main(init: std.process.Init) !void {
     // queue — measured: the good 1089-byte descriptor, then the 97-byte suspension
     // overwrote it (§10bj).
     var catalogue_moved = false;
+    // Tables a TRUNCATE emptied, until PostgreSQL has taken their re-seed. No row event says
+    // the rows went, so a replica would keep them: the seed epoch is what tells it. A bridge
+    // that dies first gets the TRUNCATE again from the slot; twice only re-seeds twice.
+    var truncated: std.ArrayList([]const u8) = .empty;
+    defer {
+        for (truncated.items) |t| allocator.free(t);
+        truncated.deinit(allocator);
+    }
     log.info("Ring buffer capacity: {d} slots, transaction flush quantum: {d} rows (no transaction size limit)", .{ ring_buffer_capacity, tx_flush_quantum });
 
     // Track relation metadata (table info)
@@ -2466,6 +2474,16 @@ pub fn main(init: std.process.Init) !void {
                                     cdc_events += 1;
                                 }
                             },
+                            .truncate => |tr| for (tr.relation_ids) |id| {
+                                const rel = relation_map.get(id) orelse continue;
+                                for (truncated.items) |t| {
+                                    if (std.mem.eql(u8, t, rel.name)) break;
+                                } else {
+                                    const name = try allocator.dupe(u8, rel.name);
+                                    errdefer allocator.free(name);
+                                    try truncated.append(allocator, name);
+                                }
+                            },
                             .commit => |commit| {
                                 // Transaction confirmed — release all buffered slots to the publisher.
                                 // On error, recycle remaining unreleased slots rather than leaking them.
@@ -2486,6 +2504,11 @@ pub fn main(init: std.process.Init) !void {
                                 if (catalogue_moved) {
                                     catalogue_moved = false;
                                     live_catalogue.reload(&publisher, &event_proc);
+                                }
+                                // Refused or no connection: asked again at the next commit.
+                                if (truncated.items.len > 0 and refused.reseed(truncated.items, "TRUNCATE")) {
+                                    for (truncated.items) |t| allocator.free(t);
+                                    truncated.clearRetainingCapacity();
                                 }
 
                                 if (commit.commit_lsn != last_lsn) {
