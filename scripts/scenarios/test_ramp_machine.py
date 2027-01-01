@@ -5,6 +5,7 @@ import pathlib, sys, tempfile, unittest
 import zb
 sys.path.insert(0, str(zb.ROOT / "storm"))
 import ramp
+import send
 
 
 def proc(root, stat, cpu=None, io=None):
@@ -17,6 +18,21 @@ def proc(root, stat, cpu=None, io=None):
         for name, total in (("cpu", cpu), ("io", io)):
             (root / "pressure" / name).write_text(f"some avg10=0.00 avg60=0.00 avg300=0.00 total={total}\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=7\n")
     return ramp.counters(root)
+
+
+class SendTests(unittest.TestCase):
+    """send.py: one rate's line from its processes, and why a rate is not held."""
+    def part(self, sent=1000, verdicts=None, p99=20, sent_s=1, answered_s=1, errors=0, missing=0):
+        return {"sent_s": sent_s, "answered_s": answered_s, "unverdicted": missing,
+                "phase1": {"sent": sent, "publish_errors": errors, "verdicts": verdicts or {"accepted": sent}, "ack_p50_ms": 6, "ack_p99_ms": p99}}
+
+    def test_held(self):
+        r = send.total([self.part(), self.part(p99=90)], 2000, 2)
+        self.assertEqual((r["sent"], r["sent_s"], r["answered_s"], r["p99_ms"], r["not_held"]), (2000, 2000, 2000, 90, []))
+
+    def test_each_reason(self):
+        for bad in ({"sent_s": 2}, {"answered_s": 3}, {"verdicts": {"accepted": 999, "failed": 1}}, {"errors": 1}, {"missing": 1}, {"p99": 2001}):
+            self.assertTrue(send.total([self.part(), self.part(**bad)], 2000, 2)["not_held"], bad)
 
 
 class DelayTests(unittest.TestCase):

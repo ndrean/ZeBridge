@@ -12,10 +12,13 @@ The rows are 09-event's (examples/09-event/sensors.py); what varies is the write
     single   one zb1 write at a time, each waiting for its own verdict: every write takes
              the listener's single-message path, so its latency is that path's alone
 
+With --identities the writers are enrolled clients (storm.py enroll), one connection each, and the rows storm_items':
+storm/send.py runs several such processes against a hub.
+
 One JSON line on stdout at the end: sent, publish errors, verdicts by status, and verdict
 latency percentiles (phase 2 apart for `dup`).
 """
-import argparse, asyncio, datetime, json, math, random, time, uuid
+import argparse, asyncio, datetime, json, logging, math, pathlib, random, time, uuid
 
 import msgpack
 import nats
@@ -41,8 +44,8 @@ def comp(s):
     return "".join(chr(b) if b < 0x80 and (chr(b).isalnum() or chr(b) in "_:") else f"~{b:02X}" for b in s.encode())
 
 
-def zb1_id(created_ms, client, key, version):
-    return f"zb1-t{created_ms}-INSERT-{comp(client)}-{comp(TABLE)}-k1-{comp(key)}-{comp(version)}"
+def zb1_id(created_ms, client, key, version, table=TABLE):
+    return f"zb1-t{created_ms}-INSERT-{comp(client)}-{comp(table)}-k1-{comp(key)}-{comp(version)}"
 
 
 class Phase:
@@ -61,8 +64,8 @@ class Phase:
 
 async def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--url", required=True)
-    ap.add_argument("--creds", required=True)
+    ap.add_argument("--url", default="")
+    ap.add_argument("--creds", default="")
     ap.add_argument("--principal", default="bob")
     ap.add_argument("--tenant", default="globex")
     ap.add_argument("--variant", choices=("legacy", "zb1", "dup", "reject", "single"), required=True)
@@ -74,10 +77,19 @@ async def main():
     ap.add_argument("--dup-wait-s", type=float, default=8.0)
     ap.add_argument("--principals", default="", help="comma-separated principals, one connection each (creds in --creds-dir)")
     ap.add_argument("--creds-dir", default="")
+    ap.add_argument("--identities", type=pathlib.Path, help="a directory of enrolled identities: one connection each, rows in storm_items")
+    ap.add_argument("--offset", type=int, default=0, help="the first identity of this process")
+    ap.add_argument("--count", type=int, default=25)
+    ap.add_argument("--tenants", type=int, default=1, help="the identities' tenants, dealt out as ramp.py does: <tenant>-0000, …")
     a = ap.parse_args()
+    if not a.identities and not (a.url and a.creds):
+        ap.error("--url and --creds, or --identities")
+    if a.identities and a.variant != "zb1":
+        ap.error("--identities goes with --variant zb1")
 
+    logging.getLogger("asyncio").setLevel(logging.ERROR)  # a TLS warning per connection closed
     phases = [Phase(), Phase()]
-    sent_at, answered = {}, {}
+    sent_at, answered, last = {}, {}, [0.0]
 
     async def on_verdict(m):
         mid = m.subject.rsplit(".", 1)[-1]  # an ID never holds a dot
@@ -87,6 +99,7 @@ async def main():
         if entry is None:
             return  # another process's write
         t, ph = entry
+        last[0] = time.monotonic()
         phases[ph].ack_ms.append((time.monotonic() - t) * 1000)
         try:
             status = json.loads(m.data).get("status", "?")
@@ -96,11 +109,17 @@ async def main():
 
     # Writers spread over principals: one connection each, as devices are. Receipts are
     # grouped per principal, so how many principals share a batch matters.
-    names = [x for x in a.principals.split(",") if x] or [a.principal]
+    table = "storm_items" if a.identities else TABLE
+    if a.identities:
+        from nats.aio.client import RawCredentials
+        ids = [json.loads(p.read_text()) for p in sorted(a.identities.glob("*.identity"))[a.offset:a.offset + a.count]]
+        devices = [(d["principal"], d["nats_url"], RawCredentials(d["creds"])) for d in ids]
+    else:
+        names = [x for x in a.principals.split(",") if x] or [a.principal]
+        devices = [(name, a.url, f"{a.creds_dir}/{name}.creds" if a.principals else a.creds) for name in names]
     conns = []
-    for name in names:
-        creds = f"{a.creds_dir}/{name}.creds" if a.principals else a.creds
-        nc = await nats.connect(a.url, user_credentials=creds, inbox_prefix=f"_INBOX.{name}".encode())
+    for name, url, creds in devices:
+        nc = await nats.connect(url, user_credentials=creds, inbox_prefix=f"_INBOX.{name}".encode())
         await nc.subscribe(f"mutation_ack.{name}.*", cb=on_verdict)
         conns.append((name, nc, nc.jetstream()))
     period = a.workers / a.rate
@@ -110,7 +129,7 @@ async def main():
         name, _, js = conns[w % len(conns)]
         sent_at[mid] = (time.monotonic(), ph)
         try:
-            await js.publish(f"mutation.{name}.{TABLE}.insert", body, headers={"Nats-Msg-Id": mid})
+            await js.publish(f"mutation.{name}.{table}.insert", body, headers={"Nats-Msg-Id": mid})
             phases[ph].sent += 1
         except Exception:
             phases[ph].errors += 1
@@ -131,6 +150,13 @@ async def main():
             if a.variant == "reject" and random.random() < a.reject_share:
                 row["no_such_column"] = 1
             client = f"sensor-{sid}"
+            if a.identities:
+                who = w % len(conns)
+                client, t = conns[who][0], a.tenant if a.tenants == 1 else f"{a.tenant}-{(a.offset + who) % a.tenants:04d}"
+                row = {"id": f"s-{eid}", "tenant_id": t, "note": "light", "updated_at": iso(now)}
+                body = msgpack.packb({"key": {"id": row["id"]}, "data": row, "version": row["updated_at"], "client_id": client})
+                await publish(0, zb1_id(int(now * 1000), client, row["id"], row["updated_at"], table), body, w)
+                continue
             body = msgpack.packb({"key": {"event_id": row["event_id"]}, "data": row, "version": row["updated_at"], "client_id": client})
             mid = eid.hex if a.variant == "legacy" else zb1_id(int(now * 1000), client, row["event_id"], row["updated_at"])
             if a.variant == "dup":
@@ -163,8 +189,10 @@ async def main():
         await single(start + a.seconds)
     else:
         await asyncio.gather(*(worker(w, start + a.seconds) for w in range(a.workers)))
+    sent_s = time.monotonic() - start
     await settle(0)
-    result = {"variant": a.variant, "offered_per_s": a.rate, "seconds": a.seconds, "phase1": phases[0].summary()}
+    result = {"variant": a.variant, "offered_per_s": a.rate, "seconds": a.seconds, "phase1": phases[0].summary(),
+              "sent_s": round(sent_s, 2), "answered_s": round(last[0] - start, 2)}
     if a.variant == "dup":
         await asyncio.sleep(a.dup_wait_s)  # past the duplicate window: only the bridge can tell
         resend_start = time.monotonic()
