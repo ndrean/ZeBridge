@@ -1535,7 +1535,7 @@ Clients never read PostgreSQL. The bridge reads the WAL and builds each table's 
 
 ### The bridge: one per publication
 
-One bridge publishes over 100k rows/s. To split the work, give a second bridge its own publication, slot and tables: a table belongs to one publication, so the unit you split by is a set of tables, not a set of tenants. Two bridges on one database and one NATS pass `scripts/scenarios/multi_bridge.py` for correctness. What two bridges carry together has not been measured, and one bridge is the setup we recommend ([Running the Bridge](DEPLOYMENT.md#running-the-bridge)).
+One bridge publishes over 100k rows/s. One database has one bridge ([DEPLOYMENT](DEPLOYMENT.md#one-bridge-per-database)).
 
 The bridge's HTTP side (`/enroll`, `/renew`) serves 80 connections and 32 enrollments or renewals at once, and answers the rest "busy". The library retries a busy answer, so a wave of first starts is slower, not refused: 20 devices of a new tenant starting at once all got through.
 

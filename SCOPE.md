@@ -47,4 +47,4 @@ What remains: a flooder still fills its own backlog, and it can cost a share of 
 
 ## Not yet battle-tested at scale
 
-Chaos-tested and stress-tested to about 20k client writes/s sustained on one machine, and a 3.2M-row table seeded on a low-end Android phone, but not run against a real fleet. Untested: whole-system disaster recovery (the claim that NATS state rebuilds from PostgreSQL at boot is sound but unproven as a runbook). Two bridges side by side on one database pass a scenario, but are not recommended yet.
+Chaos-tested and stress-tested to about 20k client writes/s sustained on one machine, and a 3.2M-row table seeded on a low-end Android phone, but not run against a real fleet. Untested: whole-system disaster recovery (the claim that NATS state rebuilds from PostgreSQL at boot is sound but unproven as a runbook). Two bridges on one database are not supported ([DEPLOYMENT](DEPLOYMENT.md#one-bridge-per-database)).

@@ -470,30 +470,28 @@ The slot is created by the bridge if it does not exist; the publication is not �
 The bridge accepts runtime env var configuration:
 
 - a memory budget: `BASE_BUF` (default 2^12 = 4 KB) and `RING_BUFFER_COUNT` (default 32_768), sized to the tables this instance handles — see [Sizing the ring](OPERATIONS.md#sizing-the-ring). `MAX_COLUMNS` is usually left unset and auto-detected.
-- a unique `--slot` — the WAL pointer PostgreSQL keeps for this instance. Each running instance needs its own.
-- a unique `--port` for its telemetry webserver. Each running instance needs its own.
+- a `--slot` — the WAL pointer PostgreSQL keeps for this bridge.
+- a `--port` for its telemetry webserver.
 - the NATS credential: `NATS_CREDS`, the creds file `--init-nats operator` wrote (or `NATS_BRIDGE_NKEY_SEED` on a server without operator mode).
 - `DATABASE_READER_URL`, `DATABASE_WRITER_URL`, `NATS_URL` — the connection strings.
 - `NATS_JS_DOMAIN` — optional: the JetStream domain, when JetStream is reached across a leaf link. The bridge then addresses `$JS.<domain>.API.`, and `/enroll` hands the name to every client as `js_domain` (they pass it as `jsDomain`). Generate the matching server conf and grants with `--init-nats operator --js-domain <name>`.
 
-### Running more than one bridge
+### One bridge per database
 
-For example, a second instance next to the one in `.env.bridge`, on its own publication, slot and port, with a smaller buffer:
+**One database, one publication, one bridge.** A second bridge on the same database, even with its own publication, slot and tables, is not a supported setup:
 
-```sh
-set -a; . /etc/zebridge/.env.nats; . /etc/zebridge/.env.bridge; set +a
-BASE_BUF=10 RING_BUFFER_COUNT=4096 bridge --pub my_pub_2 --slot my_slot_2 --port 27435
-```
+- **Client writes share one queue.** NATS hands each write to whichever bridge asks first. When a parent goes to one bridge and its child to the other, the child waits: with two bridges both applying writes, 8,000 writes/s offered went in at about 1,000. A bridge releases only the waiting writes of its own publication, so turning one bridge's writes off (no `DATABASE_WRITER_URL`) leaves its tables' waiting writes where they are.
+- **It is not high availability.** Each bridge serves its own tables; neither takes over from the other.
+- **It adds cost everywhere else**: one more replication slot, snapshots built twice for the internal tables, and the writer role's connections to share. `ZB_FEED_RESTART=1` on one bridge deletes the streams the other still feeds.
 
-⚠️ Never point two bridges at the same publication: each publishes what its publication carries and builds those tables' chains, so both would publish every change and race on the same chain manifests. Create the second publication with `zebridge_create_publication('my_pub_2')`, and enable each table into one publication only (`zebridge_enable(..., publication => 'my_pub_2')`).
+⚠️ Two bridges on the same publication are worse: each publishes every change, and both write the same snapshot manifests.
 
-**One bridge deployment per database is the recommended setup.** A second bridge is not high availability, and a copy that follows the same tables adds replication, snapshot and coordination cost without useful throughput. Two bridges on one database are supported as an explicitly constrained configuration, for what they do buy: serving different table sets, isolating workloads, or running separate NATS deployments and lifecycles from one PostgreSQL database. They pass `scripts/scenarios/multi_bridge.py` (each publishes and snapshots only its own tables, neither touches the other's snapshots, a client enrolled at one follows and writes the tables of both, a schema change is published once) and `scripts/scenarios/gc_isolation.py`. The constraints:
+For more write speed, raise `ZB_INGRESS_LANES` (1 to 8) and keep the bridge next to PostgreSQL.
 
-- **One GC policy and one sweeper per database, not per bridge.** The sweeper reaps every catalogued table, so `GC_THRESHOLD_MS` is the whole database's offline window and independent retention per bridge does not exist: a shorter one would delete history another bridge's clients still need, and no number written afterwards brings it back. Run **one** `bridge_sweeper`. A second one idles on an advisory lock ([Sweeper](OPERATIONS.md#sweeper)). To give different tables different windows you would need per-table floors, which is a feature of its own.
-- **Publications select tables; they do not own history.** Enable each table into one publication only. Publications may overlap in PostgreSQL, but a table in two of them is built and published twice.
-- each bridge serves the fleet series (`bridge_fleet_*`) on its `/metrics`, so a dashboard that sums them counts every client twice;
-- `ZB_FEED_RESTART=1` on one bridge's new slot deletes the CDC streams the other bridge still feeds;
-- the bridges of one database use one JetStream: one server, or one cluster, with leaf nodes around it if you like. A few internal tables are in every publication, and their snapshot records in PostgreSQL are shared: two bridges on two independent JetStreams would each rebuild those snapshots on every tick.
+Two setups fit the rule:
+
+- **A spare bridge that waits**, on another machine, with the same publication and the same slot. PostgreSQL gives a slot to one connection at a time: the second bridge says so and exits, and its supervisor starts it again until the slot is free.
+- **Separate databases**, each with its own bridge and its own NATS.
 
 The flags win over the environment, so `.env.bridge` can carry the usual pair and a one-off run can still point at another publication.
 
