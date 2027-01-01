@@ -86,6 +86,8 @@ lists only what differs.
 
 - `mutation_loss.py` / `sync_standby.py` — the durability contract of client writes (README): NATS loses a write or its verdict and the device sends it again; no verdict before the synchronous standby has the write (needs Docker).
 
+- `late_write.py` — a write made before a snapshot's cut and stored after it is in the next delta (a version says when a write was made, `snap_xmin` when it was stored); private stack.
+
 - `many_tenants.py` — 600 tenants on 4 KB events (the sweeper's list, a new tenant's cost, a principal in too many tenants, a readings stream lost with NATS away); private stack.
 
 - `scripts/scenarios/run.py {offline|live|owns|all}` sequences the groups; `--list` shows them.

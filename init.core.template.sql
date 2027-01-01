@@ -1030,6 +1030,9 @@ ALTER TABLE public.zebridge_generations
 -- transaction already open when the cut was read. The floor is the start of the oldest
 -- of those (or the cut itself), and the next delta reads `version >= floor`.
 ALTER TABLE public.zebridge_generations ADD COLUMN IF NOT EXISTS open_xact_floor timestamptz;
+-- The oldest transaction running at the cut: the next delta takes the rows written since, whatever
+-- their version says (a device's write keeps the time it was made, and may be stored much later).
+ALTER TABLE public.zebridge_generations ADD COLUMN IF NOT EXISTS snap_xmin xid8;
 -- §10gt: the incremental chain's middle level. A checkpoint carries every row whose
 -- version moved inside its window — tombstoned rows included, which is what lets a
 -- returning client learn about a delete without reloading the table — and attaches to an
