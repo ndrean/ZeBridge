@@ -477,7 +477,7 @@ pub const WalMonitor = struct {
     pub const default_check_interval_seconds = 30;
     /// The slot INVENTORY (§10db): every replication slot on the server, not just ours,
     /// with its retained WAL — an operator signal on a slow cadence, never the hot loop.
-    pub const default_slot_inventory_seconds: u64 = 300;
+    pub const default_slot_inventory_seconds: u64 = 30; // a busy hub can use up max_slot_wal_keep_size in two minutes
     pub const min_slot_inventory_seconds: u64 = 5;
     pub const max_slot_inventory_seconds: u64 = 86_400;
 };

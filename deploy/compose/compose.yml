@@ -235,7 +235,7 @@ services:
       - -c
       - max_connections=200   # the bridge's roles may take 55 (OPERATIONS, the connection budget)
       - -c
-      - max_slot_wal_keep_size=2GB   # a slot left behind cannot fill the disk
+      - max_slot_wal_keep_size=${PG_MAX_SLOT_WAL_KEEP_SIZE:-8GB}   # a slot left behind cannot fill the disk; past it the slot is lost and every client reseeds
     environment:
       POSTGRES_DB: zebridge
       # No ${…:?} here: compose interpolates every service, profile or not, so a required

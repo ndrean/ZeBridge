@@ -41,6 +41,7 @@ pub const SlotRegistry = struct {
         kind: []const u8,
         active: bool,
         retained_wal_bytes: i64,
+        room_bytes: ?i64, // safe_wal_size; null when max_slot_wal_keep_size is -1, or the slot is lost already
         is_self: bool,
     };
 
@@ -98,6 +99,11 @@ pub const SlotRegistry = struct {
         for (self.slots) |s| {
             try w.print("bridge_replication_slot_retained_wal_bytes{{slot=\"{s}\",type=\"{s}\",self=\"{s}\"}} {d}\n", .{ s.name, s.kind, if (s.is_self) "true" else "false", s.retained_wal_bytes });
         }
+        try w.print("# HELP bridge_replication_slot_room_bytes WAL that can still be written before PostgreSQL may invalidate the slot (max_slot_wal_keep_size); absent when nothing bounds it\n", .{});
+        try w.print("# TYPE bridge_replication_slot_room_bytes gauge\n", .{});
+        for (self.slots) |s| if (s.room_bytes) |room| {
+            try w.print("bridge_replication_slot_room_bytes{{slot=\"{s}\",type=\"{s}\",self=\"{s}\"}} {d}\n", .{ s.name, s.kind, if (s.is_self) "true" else "false", room });
+        };
     }
 };
 
@@ -218,7 +224,7 @@ fn checkSlotInventory(config: WalConfig, allocator: std.mem.Allocator) !void {
 
     const res = c.PQexec(conn,
         "SELECT slot_name, slot_type, active::text, " ++
-            "COALESCE(pg_wal_lsn_diff(public.zebridge_wal_head(), restart_lsn), 0)::bigint::text " ++
+            "COALESCE(pg_wal_lsn_diff(public.zebridge_wal_head(), restart_lsn), 0)::bigint::text, safe_wal_size::text " ++
             "FROM pg_replication_slots ORDER BY slot_name");
     defer c.PQclear(res);
     if (c.PQresultStatus(res) != c.PGRES_TUPLES_OK) {
@@ -245,6 +251,7 @@ fn checkSlotInventory(config: WalConfig, allocator: std.mem.Allocator) !void {
             .kind = kind,
             .active = active,
             .retained_wal_bytes = retained,
+            .room_bytes = if (c.PQgetisnull(res, @intCast(i), 4) != 0) null else std.fmt.parseInt(i64, std.mem.span(c.PQgetvalue(res, @intCast(i), 4)), 10) catch null,
             .is_self = std.mem.eql(u8, name, config.slot_name),
         };
     }
