@@ -1142,6 +1142,8 @@ pub const MutationListener = struct {
     /// When the receipt partitions are next maintained (epoch seconds; 0: at once).
     receipts_due_at: i64 = 0,
     park_sweep_at: i64 = 0,
+    /// No release search before this (ms, awake clock): twice what the last one took goes to the lane's own writes.
+    park_rest_until: i64 = 0,
     /// How many lanes share the parked writes; this one's share is its queue's index.
     lanes: usize = 1,
     ordered_work_claimed: bool = false,
@@ -1806,7 +1808,7 @@ pub const MutationListener = struct {
 
     fn sweepParked(self: *MutationListener, conn: ?*c.PGconn, nc: *nats.Connection) void {
         const now = std.Io.Clock.real.now(self.io).toSeconds();
-        if (self.parked_replay or now < self.park_sweep_at) return;
+        if (self.parked_replay or now < self.park_sweep_at or std.Io.Clock.awake.now(self.io).toMilliseconds() < self.park_rest_until) return;
         self.park_sweep_at = now + 1;
         if (c.PQtransactionStatus(conn) != c.PQTRANS_IDLE) return;
         var arena = std.heap.ArenaAllocator.init(self.allocator);
@@ -1836,8 +1838,13 @@ pub const MutationListener = struct {
             log.warn("park credit settlement deferred: {s}", .{@errorName(err)});
             return;
         };
+        // A batch with parked work about asks for a search at once: 1 ms with a few parked, 250 ms with
+        // 150,000 (a crashed hub), when the searches left the lanes a quarter of their time.
+        const searched = std.Io.Clock.awake.now(self.io).toMilliseconds();
         // Binary result retains bytea exactly; all other columns are UTF-8 strings.
         const r = c.PQexecParams(conn, "SELECT principal,message_id,route,payload,headers::text FROM zebridge_private.parked_mutations_ready($1,4096,$2::int,$3::int)", 3, null, &[_]?[*:0]const u8{ publication.ptr, share.ptr, shares.ptr }, null, null, 1);
+        const found = std.Io.Clock.awake.now(self.io).toMilliseconds();
+        self.park_rest_until = found + 2 * (found - searched);
         defer c.PQclear(r);
         if (c.PQresultStatus(r) != c.PGRES_TUPLES_OK) {
             log.warn("park release scan failed: {s}", .{c.PQerrorMessage(conn)});

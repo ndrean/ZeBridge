@@ -1840,8 +1840,10 @@ BEGIN
                    x(pr,id,route,payload,pred,seq,fp,new) WHERE x.new
         ), checked AS MATERIALIZED (
             SELECT NOT EXISTS (SELECT 1 FROM rows r JOIN rows o ON o.pr=r.pr AND o.id=r.pred AND o.pred=r.id)
-               AND NOT EXISTS (SELECT 1 FROM rows r JOIN zebridge_private.mutation_parked q
-                                 ON q.principal=r.pr AND q.message_id=r.pred AND q.predecessor=r.id)
+               -- By key from this batch: joined the other way round, it read every parked row under the lock.
+               AND NOT EXISTS (SELECT 1 FROM rows r CROSS JOIN LATERAL (SELECT q.predecessor FROM zebridge_private.mutation_parked q
+                                WHERE q.principal=r.pr AND q.message_id=r.pred AND q.id_month=zebridge_private.receipt_month(r.pred) OFFSET 0) q
+                               WHERE q.predecessor=r.id)
                AND (SELECT t.rows + b.rows <= pol.max_rows AND t.bytes + b.bytes <= pol.max_bytes
                       FROM zebridge_private.mutation_park_total t, zebridge_private.mutation_park_policy pol,
                            (SELECT count(*) AS rows, sum(bytes) AS bytes FROM rows) b)
@@ -2062,12 +2064,12 @@ BEGIN
           LEFT JOIN positions pred_pos ON pred_pos.pr=x.pr AND pred_pos.id=x.pred
           LEFT JOIN zebridge_private.receipts own_receipt ON own_receipt.principal=x.pr
                AND own_receipt.message_id=x.id AND own_receipt.id_month=x.month
-          LEFT JOIN zebridge_private.mutation_parked own_park ON own_park.principal=x.pr
-               AND own_park.message_id=x.id AND own_park.id_month=x.month
+          LEFT JOIN LATERAL (SELECT p.* FROM zebridge_private.mutation_parked p WHERE p.principal=x.pr
+               AND p.message_id=x.id AND p.id_month=x.month OFFSET 0) own_park ON true
           LEFT JOIN zebridge_private.receipts pred_receipt ON pred_receipt.principal=x.pr
                AND pred_receipt.message_id=x.pred AND pred_receipt.id_month=x.pred_month
-          LEFT JOIN zebridge_private.mutation_parked pred_park ON pred_park.principal=x.pr
-               AND pred_park.message_id=x.pred AND pred_park.id_month=x.pred_month;
+          LEFT JOIN LATERAL (SELECT p.* FROM zebridge_private.mutation_parked p WHERE p.principal=x.pr
+               AND p.message_id=x.pred AND p.id_month=x.pred_month OFFSET 0) pred_park ON true;
         -- The joins must not accidentally discard an invalid/null identity.
         IF cardinality(kinds)=cardinality(p_ids) AND NOT 0 = ANY(kinds) THEN
             FOR i IN 1..cardinality(kinds) LOOP
