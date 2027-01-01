@@ -1712,7 +1712,7 @@ $$;
 CREATE OR REPLACE FUNCTION zebridge_private.ordered_mutation_state(
     p_principal text, p_id text, p_route bytea, p_payload bytea, p_predecessor text)
 RETURNS TABLE(status text, fingerprint bytea, outcome jsonb)
-LANGUAGE plpgsql SECURITY DEFINER SET jit = off ROWS 1 SET search_path = pg_catalog AS $$
+LANGUAGE plpgsql SECURITY DEFINER SET jit = off SET enable_seqscan = off ROWS 1 SET search_path = pg_catalog AS $$
 DECLARE r record; s_ms bigint; p_ms bigint; floor_ms bigint;
 BEGIN
     IF p_principal IS NULL OR p_principal = '' OR p_route IS NULL OR p_payload IS NULL THEN
@@ -1768,7 +1768,7 @@ $$;
 
 CREATE OR REPLACE FUNCTION zebridge_private.park_mutation(
     p_principal text, p_id text, p_route bytea, p_payload bytea, p_predecessor text, p_headers jsonb)
-RETURNS text LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
+RETURNS text LANGUAGE plpgsql SECURITY DEFINER SET jit = off SET enable_seqscan = off SET search_path = pg_catalog AS $$
 DECLARE d record; n bigint; pol record; total record; quota record;
 BEGIN
     PERFORM zebridge_private.lock_receipts(ARRAY[p_principal], ARRAY[p_id]);
@@ -1807,6 +1807,74 @@ BEGIN
     UPDATE zebridge_private.mutation_park_total SET rows = rows + 1, bytes = bytes + n;
     UPDATE zebridge_private.mutation_park_quota SET rows = rows + 1, bytes = bytes + n WHERE principal = p_principal;
     RETURN 'parked';
+END;
+$$;
+
+-- A batch's waiting writes in one call: one at a time, each paid a round trip and its own turn at the
+-- global counter. Each is decided before the counters are locked, so the lanes wait for an INSERT and not for
+-- the decisions. A full backlog or a cycle takes `park_mutation`, one write at a time. A predecessor committed
+-- since the decision is found by the next release turn, as for any parked write.
+CREATE OR REPLACE FUNCTION zebridge_private.park_mutations(
+    p_principals text[], p_ids text[], p_routes bytea[], p_payloads bytea[], p_predecessors text[], p_sequences bigint[])
+RETURNS TABLE(ord integer, state text) LANGUAGE plpgsql SECURITY DEFINER
+SET jit = off SET enable_seqscan = off SET search_path = pg_catalog AS $$
+DECLARE states text[]; fps bytea[]; fresh boolean[]; plain boolean;
+BEGIN
+    PERFORM zebridge_private.lock_receipts(p_principals, p_ids);
+    SELECT array_agg(CASE WHEN d.status IN ('waiting','unreadable_predecessor') THEN 'parked' ELSE d.status END ORDER BY x.n),
+           array_agg(d.fingerprint ORDER BY x.n),
+           array_agg(d.status IN ('waiting','unreadable_predecessor') AND x.copy = 1
+                     AND NOT EXISTS (SELECT 1 FROM zebridge_private.mutation_parked p WHERE p.principal=x.pr
+                                     AND p.message_id=x.id AND p.id_month=zebridge_private.receipt_month(x.id)) ORDER BY x.n)
+      INTO states, fps, fresh
+      FROM (SELECT u.*, row_number() OVER (PARTITION BY u.pr,u.id ORDER BY u.n) AS copy
+              FROM unnest(p_principals,p_ids,p_routes,p_payloads,p_predecessors) WITH ORDINALITY u(pr,id,route,payload,pred,n)) x
+      CROSS JOIN LATERAL zebridge_private.ordered_mutation_state(x.pr,x.id,x.route,x.payload,x.pred) d;
+    IF true = ANY(fresh) THEN
+        PERFORM zebridge_private.lock_mutation_parks(ARRAY(SELECT DISTINCT x.pr FROM unnest(p_principals,fresh) x(pr,new) WHERE x.new));
+        WITH rows AS MATERIALIZED (
+            SELECT x.*, jsonb_build_object('seq',x.seq) AS headers,
+                   256::bigint + octet_length(x.pr) + octet_length(x.id) + octet_length(x.pred) + octet_length(x.route)
+                   + octet_length(x.payload) + octet_length(jsonb_build_object('seq',x.seq)::text) AS bytes
+              FROM unnest(p_principals,p_ids,p_routes,p_payloads,p_predecessors,p_sequences,fps,fresh)
+                   x(pr,id,route,payload,pred,seq,fp,new) WHERE x.new
+        ), checked AS MATERIALIZED (
+            SELECT NOT EXISTS (SELECT 1 FROM rows r JOIN rows o ON o.pr=r.pr AND o.id=r.pred AND o.pred=r.id)
+               -- By key from this batch: joined the other way round, it read every parked row under the lock.
+               AND NOT EXISTS (SELECT 1 FROM rows r CROSS JOIN LATERAL (SELECT q.predecessor FROM zebridge_private.mutation_parked q
+                                WHERE q.principal=r.pr AND q.message_id=r.pred AND q.id_month=zebridge_private.receipt_month(r.pred) OFFSET 0) q
+                               WHERE q.predecessor=r.id)
+               AND (SELECT t.rows + b.rows <= pol.max_rows AND t.bytes + b.bytes <= pol.max_bytes
+                      FROM zebridge_private.mutation_park_total t, zebridge_private.mutation_park_policy pol,
+                           (SELECT count(*) AS rows, sum(bytes) AS bytes FROM rows) b)
+               AND NOT EXISTS (SELECT 1 FROM (SELECT pr, count(*) AS rows, sum(bytes) AS bytes FROM rows GROUP BY pr) b
+                                 JOIN zebridge_private.mutation_park_quota u ON u.principal=b.pr
+                                CROSS JOIN zebridge_private.mutation_park_policy pol
+                                WHERE u.rows + b.rows > pol.principal_rows OR u.bytes + b.bytes > pol.principal_bytes) AS ok
+        ), stored AS (
+            INSERT INTO zebridge_private.mutation_parked(principal, message_id, id_month, predecessor, route, payload, headers, fingerprint, charged_bytes)
+            SELECT r.pr, r.id, zebridge_private.receipt_month(r.id), r.pred, r.route, r.payload, r.headers, r.fp, r.bytes
+              FROM rows r WHERE (SELECT ok FROM checked)
+        ), counted AS (
+            UPDATE zebridge_private.mutation_park_total t SET rows = t.rows + b.rows, bytes = t.bytes + b.bytes
+              FROM (SELECT count(*) AS rows, sum(bytes) AS bytes FROM rows) b WHERE (SELECT ok FROM checked)
+        ), charged AS (
+            UPDATE zebridge_private.mutation_park_quota u SET rows = u.rows + b.rows, bytes = u.bytes + b.bytes
+              FROM (SELECT pr, count(*) AS rows, sum(bytes) AS bytes FROM rows GROUP BY pr) b
+             WHERE u.principal = b.pr AND (SELECT ok FROM checked)
+        )
+        SELECT ok INTO STRICT plain FROM checked;
+        IF plain IS NOT TRUE THEN
+            FOR i IN 1..cardinality(p_ids) LOOP
+                IF states[i] = 'parked' THEN
+                    states[i] := zebridge_private.park_mutation(p_principals[i], p_ids[i], p_routes[i], p_payloads[i], p_predecessors[i],
+                                                                jsonb_build_object('seq', p_sequences[i]));
+                END IF;
+            END LOOP;
+            DELETE FROM zebridge_private.mutation_park_quota q WHERE q.principal = ANY(p_principals) AND q.rows = 0;
+        END IF;
+    END IF;
+    RETURN QUERY SELECT x.n::integer, x.st FROM unnest(states) WITH ORDINALITY x(st,n) ORDER BY x.n;
 END;
 $$;
 
@@ -1866,6 +1934,8 @@ BEGIN
         RAISE EXCEPTION 'credit settle limit must be between 1 and 4096' USING ERRCODE = '22023';
     END IF;
     IF NOT EXISTS (SELECT 1 FROM zebridge_private.mutation_park_credit WHERE NOT verdict_pending) THEN RETURN 0; END IF;
+    -- One settler at a time: the others would wait for the same credits, and every lane came at once.
+    IF NOT pg_try_advisory_xact_lock(hashtextextended('zebridge park settle', 23106)) THEN RETURN 0; END IF;
     PERFORM 1 FROM zebridge_private.mutation_park_total WHERE singleton FOR UPDATE;
     IF NOT FOUND THEN RAISE EXCEPTION 'missing global park counter' USING ERRCODE = 'ZBG01'; END IF;
     SELECT array_agg(c.credit_id), array_agg(DISTINCT c.principal) INTO ids, principals
@@ -1921,14 +1991,18 @@ END $$;
 CREATE OR REPLACE FUNCTION zebridge_private.lookup_ordered_receipts(
     p_principals text[], p_ids text[], p_routes bytea[], p_payloads bytea[], p_ordered boolean[], p_predecessors text[], p_publication text DEFAULT '')
 RETURNS TABLE(ord integer, status text, outcome jsonb, fingerprint bytea, released boolean)
-LANGUAGE plpgsql SECURITY DEFINER SET jit = off SET search_path = pg_catalog AS $$
+-- No full read of `mutation_parked`: it is nearly always empty, so a plan made then reads it whole, and is
+-- kept while a NATS restart fills it (measured: 1.3 billion rows read, 12,000 writes/s down to 3,000).
+LANGUAGE plpgsql SECURITY DEFINER SET jit = off SET enable_seqscan = off SET search_path = pg_catalog AS $$
 DECLARE i integer; j integer; d record; claim record; prior text[] := '{}'; saved zebridge_private.mutation_parked%ROWTYPE;
-    fast boolean;
+    kinds integer[];     -- 0 the full table below, 1 claimed, 2 as its predecessor at `after`, 3 waiting, 4 duplicate
+    after integer[];
     fast_fps bytea[];
+    outcomes jsonb[];
     parked boolean[];
+    releases bigint := 0;
     gone bigint;
     budget integer;
-    guard_keys text[];
     guard_on boolean;
     floor_ms bigint;
     now_ms bigint := (extract(epoch FROM clock_timestamp()) * 1000)::bigint;
@@ -1941,12 +2015,11 @@ BEGIN
     -- Common ordered batch: read both generations of receipts and parked state in
     -- sets, once. No scalar security-definer call, policy read or guard UPDATE per
     -- write. The caller already holds all OWN receipt locks; predecessors are only
-    -- read. A committed predecessor is immutable, and an in-batch predecessor is
-    -- safe only when every candidate below can be claimed in this transaction.
-    -- Any exception falls through WITHOUT changing guards, parks or counters to
-    -- the full decision table below. In particular duplicates/conflicts/expiry,
-    -- unknown outcomes and mixed legacy batches keep their paths. A parked write is in:
-    -- what a crash left behind comes back in whole batches, and one at a time costs 1 ms each.
+    -- read. A committed predecessor is immutable, and a write behind another of this batch
+    -- is claimed or waits as that one does. Waiting writes and duplicates are decided here
+    -- too: after NATS restarts nearly every batch has one, and one sent the whole batch to
+    -- the table below, at 1 ms a write. Anything else falls through WITHOUT changing guards,
+    -- parks or counters: conflicts, expiry, unknown outcomes and mixed legacy batches.
     IF cardinality(p_ids) > 0 AND NOT EXISTS (
         SELECT 1 FROM unnest(p_ordered) x WHERE x IS DISTINCT FROM true
     ) THEN
@@ -1964,41 +2037,47 @@ BEGIN
         ), positions AS MATERIALIZED (
             SELECT pr,id,min(n) AS first_n,count(*) AS copies FROM inputs GROUP BY pr,id
         )
-        SELECT coalesce(bool_and(coalesce(
-                   x.pr IS NOT NULL AND x.pr <> '' AND x.route IS NOT NULL AND x.payload IS NOT NULL
-                   AND x.ms IS NOT NULL AND x.ms >= floor_ms AND x.ms <= now_ms + 60000
-                   AND octet_length(x.id) BETWEEN 1 AND 512 AND x.id !~ '[.*>\x01-\x20\x7f]'
-                   AND own_pos.copies = 1
-                   AND own_receipt.message_id IS NULL
-                   AND (own_park.message_id IS NULL OR (own_park.fingerprint = x.fp
-                        AND own_park.predecessor IS NOT DISTINCT FROM x.pred AND own_park.attempts < budget))
-                   AND (x.pred IS NULL OR (
-                       x.pred_ms IS NOT NULL AND x.pred_ms <= x.ms AND x.pred <> x.id
-                       AND octet_length(x.pred) BETWEEN 1 AND 512 AND x.pred !~ '[.*>\x01-\x20\x7f]'
-                       AND split_part(x.id,'-',4) <> '' AND split_part(x.id,'-',4)=split_part(x.pred,'-',4)
-                       AND pred_park.predecessor IS DISTINCT FROM x.id
-                       AND (CASE WHEN pred_receipt.message_id IS NOT NULL THEN
-                           jsonb_typeof(pred_receipt.outcome)='object'
-                           AND pred_receipt.outcome->>'status' IN ('accepted','stale','row_deleted','rejected')
-                         ELSE pred_pos.first_n < x.n END)
-                   )),false)),false),
-               array_agg(x.fp ORDER BY x.n), array_agg(x.pr || chr(31) || x.id ORDER BY x.n),
-               array_agg(own_park.message_id IS NOT NULL ORDER BY x.n)
-          INTO fast, fast_fps, guard_keys, parked
+        SELECT array_agg(CASE
+                   WHEN NOT coalesce(x.pr <> '' AND x.route IS NOT NULL AND x.payload IS NOT NULL AND x.ms IS NOT NULL
+                        AND octet_length(x.id) BETWEEN 1 AND 512 AND x.id !~ '[.*>\x01-\x20\x7f]' AND own_pos.copies = 1,false) THEN 0
+                   WHEN own_receipt.message_id IS NOT NULL THEN
+                        CASE WHEN own_receipt.fingerprint = x.fp AND own_park.message_id IS NULL THEN 4 ELSE 0 END
+                   WHEN x.ms < floor_ms OR x.ms > now_ms + 60000 THEN 0
+                   WHEN own_park.message_id IS NOT NULL AND NOT (own_park.fingerprint = x.fp
+                        AND own_park.predecessor IS NOT DISTINCT FROM x.pred AND own_park.attempts < budget) THEN 0
+                   WHEN x.pred IS NULL THEN 1
+                   WHEN NOT coalesce(x.pred_ms <= x.ms AND x.pred <> x.id
+                        AND octet_length(x.pred) BETWEEN 1 AND 512 AND x.pred !~ '[.*>\x01-\x20\x7f]'
+                        AND split_part(x.id,'-',4) <> '' AND split_part(x.id,'-',4)=split_part(x.pred,'-',4)
+                        AND pred_park.predecessor IS DISTINCT FROM x.id,false) THEN 0
+                   WHEN pred_receipt.message_id IS NOT NULL THEN
+                        CASE WHEN jsonb_typeof(pred_receipt.outcome)='object'
+                              AND pred_receipt.outcome->>'status' IN ('accepted','stale','row_deleted','rejected') THEN 1 ELSE 0 END
+                   WHEN pred_pos.first_n < x.n THEN 2
+                   WHEN x.pred_ms >= floor_ms THEN 3
+                   ELSE 0 END ORDER BY x.n),
+               array_agg(pred_pos.first_n::integer ORDER BY x.n), array_agg(x.fp ORDER BY x.n),
+               array_agg(own_receipt.outcome ORDER BY x.n), array_agg(own_park.message_id IS NOT NULL ORDER BY x.n)
+          INTO kinds, after, fast_fps, outcomes, parked
           FROM inputs x
           JOIN positions own_pos ON own_pos.pr=x.pr AND own_pos.id=x.id
           LEFT JOIN positions pred_pos ON pred_pos.pr=x.pr AND pred_pos.id=x.pred
           LEFT JOIN zebridge_private.receipts own_receipt ON own_receipt.principal=x.pr
                AND own_receipt.message_id=x.id AND own_receipt.id_month=x.month
-          LEFT JOIN zebridge_private.mutation_parked own_park ON own_park.principal=x.pr
-               AND own_park.message_id=x.id AND own_park.id_month=x.month
+          LEFT JOIN LATERAL (SELECT p.* FROM zebridge_private.mutation_parked p WHERE p.principal=x.pr
+               AND p.message_id=x.id AND p.id_month=x.month OFFSET 0) own_park ON true
           LEFT JOIN zebridge_private.receipts pred_receipt ON pred_receipt.principal=x.pr
                AND pred_receipt.message_id=x.pred AND pred_receipt.id_month=x.pred_month
-          LEFT JOIN zebridge_private.mutation_parked pred_park ON pred_park.principal=x.pr
-               AND pred_park.message_id=x.pred AND pred_park.id_month=x.pred_month;
+          LEFT JOIN LATERAL (SELECT p.* FROM zebridge_private.mutation_parked p WHERE p.principal=x.pr
+               AND p.message_id=x.pred AND p.id_month=x.pred_month OFFSET 0) pred_park ON true;
         -- The joins must not accidentally discard an invalid/null identity.
-        IF fast AND cardinality(fast_fps)=cardinality(p_ids) THEN
-            IF true = ANY(parked) THEN
+        IF cardinality(kinds)=cardinality(p_ids) AND NOT 0 = ANY(kinds) THEN
+            FOR i IN 1..cardinality(kinds) LOOP
+                IF kinds[i] = 2 THEN kinds[i] := CASE WHEN kinds[after[i]] = 3 THEN 3 ELSE 1 END; END IF;
+                parked[i] := parked[i] AND kinds[i] = 1;
+                IF parked[i] THEN releases := releases + 1; END IF;
+            END LOOP;
+            IF releases > 0 THEN
                 -- Each row is under its own receipt lock, which the caller holds.
                 WITH taken AS (
                     DELETE FROM zebridge_private.mutation_parked p
@@ -2009,18 +2088,19 @@ BEGIN
                 INSERT INTO zebridge_private.mutation_park_credit(principal,message_id,charged_bytes,verdict_pending,publication)
                 SELECT t.principal,t.message_id,t.charged_bytes,true,p_publication FROM taken t ORDER BY t.n;
                 GET DIAGNOSTICS gone = ROW_COUNT;
-                IF gone <> cardinality(array_positions(parked,true)) THEN
+                IF gone <> releases THEN
                     RAISE EXCEPTION 'a parked write changed under its receipt lock' USING ERRCODE = 'ZBG01';
                 END IF;
             END IF;
-            IF guard_on THEN
+            IF guard_on AND 1 = ANY(kinds) THEN
                 INSERT INTO zebridge_private.receipt_guards AS g(txid,expected_keys,expected_fps)
-                VALUES(pg_current_xact_id(),guard_keys,fast_fps)
+                SELECT pg_current_xact_id(), array_agg(x.pr || chr(31) || x.id ORDER BY x.n), array_agg(x.fp ORDER BY x.n)
+                  FROM unnest(p_principals,p_ids,fast_fps,kinds) WITH ORDINALITY x(pr,id,fp,kind,n) WHERE x.kind = 1
                 ON CONFLICT(txid) DO UPDATE SET expected_keys=g.expected_keys || EXCLUDED.expected_keys,
                                                 expected_fps=g.expected_fps || EXCLUDED.expected_fps;
             END IF;
-            RETURN QUERY SELECT n::integer,'claimed'::text,NULL::jsonb,fp,was
-                FROM unnest(fast_fps,parked) WITH ORDINALITY x(fp,was,n) ORDER BY n;
+            RETURN QUERY SELECT n::integer, CASE kind WHEN 1 THEN 'claimed' WHEN 3 THEN 'waiting' ELSE 'duplicate' END, verdict, fp, was
+                FROM unnest(kinds,outcomes,fast_fps,parked) WITH ORDINALITY x(kind,verdict,fp,was,n) ORDER BY n;
             RETURN;
         END IF;
     END IF;
@@ -2101,8 +2181,16 @@ LANGUAGE sql SECURITY DEFINER SET jit = off SET search_path = pg_catalog AS $$
         UNION
         SELECT p.principal,p.message_id,p.id_month,p.parked_at FROM heads p
         WHERE split_part(convert_from(p.route,'UTF8'),'.',-2) IN (SELECT name FROM published)
-          AND (SELECT status FROM zebridge_private.ordered_mutation_state(p.principal,p.message_id,p.route,p.payload,p.predecessor))
-              IN ('ready','predecessor_unknown','invalid_predecessor','duplicate','expired')
+          -- Most heads still wait: two reads by key say so, where the full decision cost 0.2 ms a head, each turn.
+          AND CASE WHEN zebridge_private.receipt_created_ms(p.predecessor) >= (SELECT min_accepted_ms FROM policy)
+                    AND NOT EXISTS (SELECT 1 FROM zebridge_private.receipts r WHERE r.principal=p.principal
+                                    AND r.message_id=p.predecessor AND r.id_month=zebridge_private.receipt_month(p.predecessor))
+                    AND NOT EXISTS (SELECT 1 FROM zebridge_private.receipts r WHERE r.principal=p.principal
+                                    AND r.message_id=p.message_id AND r.id_month=p.id_month)
+                    AND NOT EXISTS (SELECT 1 FROM zebridge_private.mutation_parked q WHERE q.principal=p.principal
+                                    AND q.message_id=p.predecessor) THEN false
+              ELSE (SELECT status FROM zebridge_private.ordered_mutation_state(p.principal,p.message_id,p.route,p.payload,p.predecessor))
+                   IN ('ready','predecessor_unknown','invalid_predecessor','duplicate','expired') END
     ), turns AS (
         SELECT r.principal, row_number() OVER w AS turn, sum(r.rows) OVER w - r.rows AS before
           FROM (SELECT r.principal, min(r.parked_at) AS since, coalesce(max(q.rows),1) AS rows FROM ready r
@@ -2123,7 +2211,9 @@ LANGUAGE sql SECURITY DEFINER SET jit = off SET search_path = pg_catalog AS $$
         SELECT c.principal,c.message_id,c.id_month,c.turn,min(c.depth) AS depth FROM candidates c GROUP BY 1,2,3,4
     ), picked AS (
         SELECT p.*, r.turn, r.depth, sum(p.charged_bytes) OVER (ORDER BY r.turn,r.depth,p.parked_at,p.message_id) - p.charged_bytes AS bytes_before
-          FROM ranked r JOIN zebridge_private.mutation_parked p USING(principal,message_id,id_month)
+          FROM ranked r CROSS JOIN LATERAL ( -- by key, whatever its statistics say: a join read it whole, and ranked again for each row
+              SELECT x.* FROM zebridge_private.mutation_parked x
+               WHERE x.principal=r.principal AND x.message_id=r.message_id AND x.id_month=r.id_month OFFSET 0) p
          ORDER BY r.turn,r.depth,p.parked_at,p.message_id LIMIT (SELECT room FROM policy)
     )
     SELECT p.principal,p.message_id,p.route,p.payload,p.headers FROM picked p WHERE p.bytes_before < 16777216
@@ -2255,6 +2345,7 @@ GRANT EXECUTE ON FUNCTION zebridge_private.completion_guard_on() TO ${POSTGRES_W
 GRANT EXECUTE ON FUNCTION zebridge_private.lock_mutation_parks(text[]) TO ${POSTGRES_WRITER_USER};
 GRANT EXECUTE ON FUNCTION zebridge_private.ordered_mutation_state(text, text, bytea, bytea, text) TO ${POSTGRES_WRITER_USER};
 GRANT EXECUTE ON FUNCTION zebridge_private.park_mutation(text, text, bytea, bytea, text, jsonb) TO ${POSTGRES_WRITER_USER};
+GRANT EXECUTE ON FUNCTION zebridge_private.park_mutations(text[], text[], bytea[], bytea[], text[], bigint[]) TO ${POSTGRES_WRITER_USER};
 GRANT EXECUTE ON FUNCTION zebridge_private.take_parked_mutation(text, text) TO ${POSTGRES_WRITER_USER};
 GRANT EXECUTE ON FUNCTION zebridge_private.fail_parked_mutation(text, text) TO ${POSTGRES_WRITER_USER};
 GRANT EXECUTE ON FUNCTION zebridge_private.settle_park_credits(integer) TO ${POSTGRES_WRITER_USER};

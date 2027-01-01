@@ -73,9 +73,42 @@ pub fn park(a: std.mem.Allocator, conn: ?*c.PGconn, principal: [:0]const u8, id:
     return a.dupe(u8, std.mem.span(c.PQgetvalue(r, 0, 0)));
 }
 
+/// A batch's waiting writes in one call, their states in the same order.
+pub fn parkAll(a: std.mem.Allocator, conn: ?*c.PGconn, principals: []const [:0]const u8, ids: []const [:0]const u8, routes: []const []const u8, payloads: []const []const u8, preds: []const ?[:0]const u8, sequences: []const u64) ![]const []const u8 {
+    const n = ids.len;
+    const kinds = [_][]const u8{ "text", "text", "bytea", "bytea", "text", "bigint" };
+    var sql: std.ArrayList(u8) = .empty;
+    try sql.appendSlice(a, "SELECT state FROM zebridge_private.park_mutations(");
+    for (kinds, 0..) |kind, k| {
+        if (k > 0) try sql.appendSlice(a, ", ");
+        try receipts.placeholders(a, &sql, 1 + k * n, n, kind);
+    }
+    try sql.appendSlice(a, ") ORDER BY ord");
+    const sql_z = try a.dupeSentinel(u8, sql.items, 0);
+    const values = try a.alloc(?[*]const u8, 6 * n);
+    const lengths = try a.alloc(c_int, 6 * n);
+    const formats = try a.alloc(c_int, 6 * n);
+    @memset(lengths, 0);
+    @memset(formats, 0);
+    for (0..n) |i| {
+        values[i] = principals[i].ptr;
+        values[n + i] = ids[i].ptr;
+        values[2 * n + i], lengths[2 * n + i], formats[2 * n + i] = .{ routes[i].ptr, @intCast(routes[i].len), 1 };
+        values[3 * n + i], lengths[3 * n + i], formats[3 * n + i] = .{ payloads[i].ptr, @intCast(payloads[i].len), 1 };
+        values[4 * n + i] = if (preds[i]) |p| p.ptr else null;
+        values[5 * n + i] = (try std.fmt.allocPrintSentinel(a, "{d}", .{sequences[i]}, 0)).ptr;
+    }
+    const r = c.PQexecParams(conn, sql_z.ptr, @intCast(6 * n), null, values.ptr, lengths.ptr, formats.ptr, 0);
+    defer c.PQclear(r);
+    if (c.PQresultStatus(r) != c.PGRES_TUPLES_OK or c.PQntuples(r) != n) return error.ReceiptInfrastructure;
+    const states = try a.alloc([]const u8, n);
+    for (states, 0..) |*s, i| s.* = try a.dupe(u8, std.mem.span(c.PQgetvalue(r, @intCast(i), 0)));
+    return states;
+}
+
 pub fn settle(conn: ?*c.PGconn) !void {
     if (c.PQtransactionStatus(conn) != c.PQTRANS_IDLE) return error.ReceiptInfrastructure;
-    const r = c.PQexec(conn, "SELECT zebridge_private.settle_park_credits(256)");
+    const r = c.PQexec(conn, "SELECT zebridge_private.settle_park_credits(4096)");
     defer c.PQclear(r);
     if (c.PQresultStatus(r) != c.PGRES_TUPLES_OK) return error.ReceiptInfrastructure;
 }
