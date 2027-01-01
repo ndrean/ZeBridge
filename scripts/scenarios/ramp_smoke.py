@@ -12,6 +12,8 @@
   E  rising rates, every replica compared with PostgreSQL's own rows (the guard carries them); the rate that
      cannot be followed ends the run as its result, not as a failure
   F  a damaged client 0 is the one named: it is no longer what the others are compared with
+  G  20 tenants, a writer and a reader in each: every replica holds its own tenant's rows, timed there
+  H  a neighbour's row in one replica ends the run, and the replica is named
 
 Needs a built bridge and libzb (ZB_LIBZB), PostgreSQL at 127.0.0.1:5432, nats-server.
 """
@@ -48,7 +50,7 @@ async def main():
                            env=ENV, check=True, capture_output=True, text=True)
             check(len(list(ids.glob("*.identity"))) == 110, "110 identities enrolled")
 
-            def ramp(name, *extra):
+            def ramp(name, *extra, ids=ids):
                 return subprocess.Popen([*RAMP, "run", str(ids), "--bridge", bridge, "--tenant", "soak", "--rate", "4", "--settle", "20",
                                          "--dbs", str(tmp / name), "--logs", str(tmp / (name + "-logs")), "--out", str(tmp / (name + ".jsonl")), *extra],
                                         env=ENV, stdout=open(tmp / (name + ".log"), "w"), stderr=subprocess.STDOUT)
@@ -155,14 +157,14 @@ async def main():
             check(r.returncode == 1 and "asking again" in r.stdout and (tmp / "stopped2").exists(), f"D  asked again after a dropped connection ({r.stdout.strip()})")
 
             # E and F, with a guard: client 0's rows are not asked for, PostgreSQL's are
-            def watched(name, truth, *extra):
+            def watched(name, truth, *extra, ids=ids, writers=20):
                 beat = tmp / f"{name}-guard"
                 beat.touch()
                 g = subprocess.Popen([*RAMP, "guard", "--sampler", f"while echo '{json.dumps(good)}'; do sleep 1; done", "--stop-cmd", "true", "--tenant", "soak",
                                       "--touch-cmd", f"touch {beat}; cat {beat}.ask 2>/dev/null", "--truth", truth,
                                       "--answer-cmd", f"cat > {beat}.part && mv {beat}.part {beat}.truth && rm -f {beat}.ask", "--out", str(tmp / f"{name}.csv")],
                                      stdout=open(tmp / f"{name}-guard.log", "w"), start_new_session=True)
-                return ramp(name, "--no-cut", "--writers", "20", "--truth", "--guard", str(beat), *extra), g
+                return ramp(name, "--no-cut", "--writers", str(writers), "--truth", "--guard", str(beat), *extra, ids=ids), g
 
             psql = shlex.join([*s.psql, "-d", s.name])
             once = f"[ -e {tmp}/asked ] || {{ touch {tmp}/asked; echo down >&2; exit 1; }}; {psql}"   # PostgreSQL away at the first question
@@ -185,6 +187,37 @@ async def main():
             os.killpg(g.pid, 15)
             check(rc == 1 and [l["disagree"] for l in got] == [[0]] and "differ from PostgreSQL" in (tmp / "f.log").read_text(),
                   f"F  client 0, damaged, is the one named (exit {rc}, {[l['disagree'][:5] for l in got]})")
+
+            # G and H: client i is in tenant i modulo 20, as compose-hub.sh's `tenants` enrolls them
+            many = tmp / "many"
+            s.sql("INSERT INTO storm_items (id, tenant_id, note) SELECT format('soak-%s-%s', lpad(t::text, 4, '0'), i), 'soak-' || lpad(t::text, 4, '0'), 'n' || i "
+                  "FROM generate_series(0, 19) AS t, generate_series(1, 5) AS i")
+            (tmp / "many.txt").write_text(s.sql("SELECT zebridge_invite('many-' || lpad(i::text, 4, '0'), 'soak-' || lpad((i % 20)::text, 4, '0'), interval '1 day') FROM generate_series(0, 39) AS i") + "\n")
+            t = time.monotonic()
+            subprocess.run([sys.executable, str(STORM / "storm.py"), "enroll", str(tmp / "many.txt"), str(many), "--bridge", bridge, "--parallel", "8"],
+                           env=ENV, check=True, capture_output=True, text=True)
+            print(f"  40 enrolled in 20 new tenants in {time.monotonic() - t:.1f} s")
+            p, g = watched("g", psql, "--steps", "40", "--tenants", "20", "--period", "20", "--hold", "1", "--rate", "20", ids=many)
+            rc, got = await ended(p, 150), lines("g")
+            os.killpg(g.pid, 15)
+            print((tmp / "g.log").read_text())
+            check(rc == 0 and [(l["disagree_count"], l["wrong"], l["no_verdict"]) for l in got] == [(0, 0, 0)] * 2 and set(got[-1]["outcomes"]) == {"applied"},
+                  f"G  20 tenants, every replica its own tenant's rows (exit {rc})")
+            lat = got[-1]["latency_s"] if got else None
+            check(bool(lat) and lat["not_arrived"] == 0 and 300 < lat["arrivals"] <= got[-1]["writes"], f"G  each write timed once, at its tenant's reader ({lat}, {got and got[-1]['writes']} writes)")
+            p, g = watched("h", psql, "--steps", "40", "--tenants", "20", "--period", "15", "--hold", "3", "--settle", "8", ids=many)
+            await said("h", "opened", 60)
+            await asyncio.sleep(2)
+            db = sqlite3.connect(tmp / "h" / "00027.db", timeout=10)
+            db.execute("CREATE TEMP TABLE n AS SELECT * FROM storm_items LIMIT 1")
+            db.execute("UPDATE n SET id = 'soak-0008-1', tenant_id = 'soak-0008'")
+            db.execute("INSERT INTO storm_items SELECT * FROM n")
+            db.commit()
+            db.close()
+            rc, got = await ended(p, 90), lines("h")
+            os.killpg(g.pid, 15)
+            check(rc == 1 and [l["disagree"] for l in got] == [[27]] and got[-1]["sample"]["extra"] == ["soak-0008-1"],
+                  f"H  the replica with a neighbour's row is named (exit {rc}, {[(l['disagree'][:5], l.get('sample')) for l in got]})")
         finally:
             s.stop()
     print("PASS" if not fails else f"FAIL: {fails}")

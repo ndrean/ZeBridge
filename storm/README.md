@@ -127,4 +127,29 @@ storm/ramp.sh run --steps 1000 --writers 200 --rate 50,100,200,400,800 --period 
 GUARD=--allow-restart storm/ramp.sh run --steps 1000 --writers 200 --rate 200 --period 300 --settle 300 --hold 2 --no-cut
 ```
 
-`scripts/scenarios/ramp_smoke.py` runs it on a private stack with 110 clients in about six minutes, 55 of them writing in one part, and proves that a damaged replica (client 0 included), a write PostgreSQL lost, a silent guard and a hub past its limits each end the run, and that rising rates stop at the limit.
+### Many tenants
+
+The ramp puts every client in one tenant: that loads connections and fan-out. Many tenants load something else: each one has its own streams, and nats-server flushes each busy stream to disk on its own timer. `tenants` replaces `invites`, and makes two clients for each tenant, one that writes and one that reads:
+
+```sh
+storm/compose-hub.sh tenants 2000
+storm/ramp.sh enroll storm/ramp-codes.txt && rm storm/ramp-codes.txt
+storm/ramp.sh run --tenants 2000 --steps 4000 --writers 2000 --rate 200,400,800,1600 --period 120 --settle 300 --hold 0
+```
+
+The first `--writers` tenants are the busy ones: `--writers 500` leaves 1,500 of them idle. Every replica must hold its own tenant's rows and nobody else's, compared with PostgreSQL. To enroll another number of tenants, first delete the identities (`ramp/ids`) on the load machine.
+
+During a run, in another terminal, `storm/compose-hub.sh flush 120` measures the disk flushes of nats-server and PostgreSQL. Expect the number of busy streams divided by `sync_interval`: 2,000 busy tenants at 5 s are about 400 a second. Compare settings with the same run each time:
+
+```sh
+storm/compose-hub.sh sync 3 15    # sync_interval 3 s, CONFIRM_HOLD_MS 15 s; restarts both, and prints what they now use
+storm/compose-hub.sh sync 5 15
+storm/compose-hub.sh sync 10 30
+storm/compose-hub.sh restart nats     # and bridge: how long a restart takes with that many streams
+```
+
+Then the crash, at about half the limit found: `GUARD=--allow-restart storm/ramp.sh run --tenants 2000 --steps 4000 --writers 2000 --rate 400 --period 300 --settle 300 --hold 2`, and `storm/compose-hub.sh crash` during a period.
+
+⚠️ `tenants` sets `BASE_BUF=15`. The bridge publishes the list of every tenant for the sweeper's account in one event, and stops when that list does not fit its event buffer.
+
+`scripts/scenarios/ramp_smoke.py` runs it on a private stack with 110 clients in about six minutes, 55 of them writing in one part, and proves that a damaged replica (client 0 included), a write PostgreSQL lost, a silent guard and a hub past its limits each end the run, and that rising rates stop at the limit. It also runs 20 tenants, and proves that a neighbour's row in one replica ends the run.
