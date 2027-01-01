@@ -395,6 +395,39 @@ pub fn finishOne(conn: ?*c.PGconn, principal: [:0]const u8, id: [:0]const u8, fp
     };
 }
 
+/// Set when PostgreSQL gave up waiting for its synchronous standby. The transaction is then
+/// committed here and maybe nowhere else, yet COMMIT still answers success: a WARNING is the
+/// only sign. It arrives on the thread that reads the results, hence threadlocal.
+threadlocal var standby_wait_cut = false;
+var default_receiver: c.PQnoticeReceiver = null;
+
+/// Every connection that commits receipts calls this once; a PQreset keeps it.
+pub fn watchStandbyWaits(conn: ?*c.PGconn) void {
+    const previous = c.PQsetNoticeReceiver(conn, onNotice, null);
+    if (previous != @as(c.PQnoticeReceiver, onNotice)) default_receiver = previous;
+}
+
+fn onNotice(arg: ?*anyopaque, r: ?*const c.PGresult) callconv(.c) void {
+    // The message is translated (lc_messages) and a cancel has no SQLSTATE of its own; the
+    // function that raised it is neither.
+    const source = c.PQresultErrorField(r, c.PG_DIAG_SOURCE_FUNCTION);
+    if (source != null and std.mem.eql(u8, std.mem.span(source), "SyncRepWaitForLSN")) {
+        standby_wait_cut = true;
+        log.warn("⚠️  PostgreSQL stopped waiting for its synchronous standby: the write is not answered until a retry proves it replicated", .{});
+        return;
+    }
+    if (default_receiver) |f| f(arg, r);
+}
+
+/// COMMIT for an answer read from a receipt. The receipt may be visible and not yet on the
+/// synchronous standby (its own wait was cut, or PostgreSQL restarted), and a transaction that
+/// wrote nothing waits for nothing. This writes one small WAL record, so its COMMIT waits for
+/// the standby to hold everything before it, that receipt included.
+pub fn commitReplicated(conn: ?*c.PGconn) !void {
+    try exec(conn, "SELECT pg_logical_emit_message(true, 'zebridge', '')", null);
+    try commit(conn, null);
+}
+
 /// COMMIT, and the proof it committed: PostgreSQL answers a COMMIT of an aborted
 /// transaction with the tag ROLLBACK and no error, so the tag is what is checked.
 pub fn commit(conn: ?*c.PGconn, failure: ?*Failure) !void {
@@ -404,12 +437,13 @@ pub fn commit(conn: ?*c.PGconn, failure: ?*Failure) !void {
         if (failure) |f| note(f, r);
         return error.CommitFailed;
     }
-    if (!std.mem.eql(u8, std.mem.span(c.PQcmdStatus(r)), "COMMIT")) return error.CommitFailed;
+    if (!committed(r)) return error.CommitFailed;
 }
 
-/// The commit tag of a pipelined COMMIT's result.
+/// The commit tag of a COMMIT's result, and that its wait for the standby was not cut.
 pub fn committed(r: ?*c.PGresult) bool {
-    return c.PQresultStatus(r) == c.PGRES_COMMAND_OK and std.mem.eql(u8, std.mem.span(c.PQcmdStatus(r)), "COMMIT");
+    defer standby_wait_cut = false;
+    return !standby_wait_cut and c.PQresultStatus(r) == c.PGRES_COMMAND_OK and std.mem.eql(u8, std.mem.span(c.PQcmdStatus(r)), "COMMIT");
 }
 
 /// Best effort: a failed ROLLBACK means the connection is gone, and the caller's next

@@ -1244,6 +1244,7 @@ pub const MutationListener = struct {
             return;
         }
         defer c.PQfinish(conn);
+        receipts.watchStandbyWaits(conn);
         // Asked of libpq rather than read back from the config fields: with
         // DATABASE_READER_URL set those fields hold the unused PG_* defaults, so printing them
         // would report a host this connection never dialled.
@@ -1693,6 +1694,14 @@ pub const MutationListener = struct {
             log.warn("park verdict scan failed: {s}", .{c.PQerrorMessage(conn)});
             return;
         }
+        if (c.PQntuples(r) == 0) return;
+        // These outcomes were read, not committed here: as for a duplicate, replicated first.
+        receipts.exec(conn, "BEGIN", null) catch return;
+        receipts.commitReplicated(conn) catch |err| {
+            receipts.rollback(conn);
+            log.warn("park verdict delivery deferred: {s}", .{@errorName(err)});
+            return;
+        };
         const js = nats.JetStream.init(nc, .{ .domain = self.endpoint.js_domain });
         var i: c_int = 0;
         while (i < c.PQntuples(r)) : (i += 1) {
@@ -1898,7 +1907,9 @@ pub const MutationListener = struct {
         if (claim.status == .expired or claim.status == .exhausted or claim.status == .duplicate) {
             // An ordered lookup may have released a park into a credit, even without
             // claiming an application write. Keep that deletion on terminal exits.
-            if (envelope.ordered) receipts.commit(conn, null) catch return self.receiptTrouble(conn, conn_nats, msg, mutation.principal);
+            if (claim.status == .duplicate) {
+                receipts.commitReplicated(conn) catch return self.receiptTrouble(conn, conn_nats, msg, mutation.principal);
+            } else if (envelope.ordered) receipts.commit(conn, null) catch return self.receiptTrouble(conn, conn_nats, msg, mutation.principal);
         }
         if (claim.status != .claimed) {
             receipts.rollback(conn); // the claim inserted nothing
@@ -2401,7 +2412,12 @@ pub const MutationListener = struct {
         var done: std.ArrayList(usize) = .empty;
         for (order.items) |k| if (items.items[k].pending != null or items.items[k].refused != null) try done.append(a, k);
         if (done.items.len == 0) {
-            try receipts.commit(conn, null); // ordered expiry may have produced release credits
+            // Ordered expiry may have produced release credits. With writes below, their own
+            // COMMIT covers the duplicates of the batch.
+            const duplicates = for (items.items) |it| {
+                if (it.claim.status == .duplicate) break true;
+            } else false;
+            if (duplicates) try receipts.commitReplicated(conn) else try receipts.commit(conn, null);
         } else {
             // The transaction must still hold the claims and the writes: a COMMIT sent
             // outside one answers only a warning, with the very tag COMMIT.

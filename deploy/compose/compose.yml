@@ -138,6 +138,7 @@ services:
       GENERATIONS_ENABLED: "1"
       BRIDGE_BIND: 0.0.0.0          # the compose network only: 27434 is not published
       BASE_BUF: ${BASE_BUF:-13}
+      CONFIRM_HOLD_MS: ${CONFIRM_HOLD_MS:-15000}   # well above nats-server's sync_interval (5 s); at 40 s or more, raise postgres' stop_grace_period
       ENROLL_NATS_URL: tls://${NATS_HOST}:${NATS_PUBLIC_PORT:-4222}
       ENROLL_NATS_WS_URL: wss://${WS_HOST}:443
       MUTATION_RATE_PER_PRINCIPAL: ${MUTATION_RATE_PER_PRINCIPAL:-100}

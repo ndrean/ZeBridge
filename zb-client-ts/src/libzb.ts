@@ -788,7 +788,7 @@ export class ZeBridge {
 
   /// `version` is the stamp the write carries: the CDC echo that confirms it is the
   /// row bearing THAT stamp, not any row on the same key (§10dt).
-  private pendingWrites = new Map<string, { table: string; id: number | string; at: number; version?: string | null }>();
+  private pendingWrites = new Map<string, { table: string; id: number | string; at: number; version?: string | null; echoed?: boolean }>();
   /// §10fk: a `rate_limited` verdict names `retry_after_ms`; the outbox is not flushed before then.
   private holdUntil = 0;
   private nextOutboxRetry = 0;
@@ -796,8 +796,6 @@ export class ZeBridge {
   private outboxWake = false;
   private outboxReconnect = 0;
   private outboxRetryEpoch = 0;
-  /// Writes settled by their CDC echo whose verdict has not come yet (`settleByEcho`).
-  private echoedWrites?: Map<string, { version: string; table: string; key: any; columns: string[] }>;
   /// IDs whose outcome was already reported in this session (`firstReport`).
   private verdictReported?: Set<string>;
   /// IDs whose verdict is being handled right now (`handleVerdict`).
@@ -1031,7 +1029,7 @@ export class ZeBridge {
     this.storage = factory(this.dbName);
     this.dialect = this.storage.dialect ?? sqliteDialect;
     this.sql = this.storage.exec;
-    this.transaction = (fn) => this.storage.transaction(fn);
+    this.transaction = (fn, synced) => this.storage.transaction(fn, synced);
     this.deleteDatabaseFile = () => this.storage.deleteDatabaseFile();
   }
 
@@ -1360,11 +1358,6 @@ export class ZeBridge {
     await this.outboxInitPromise;
     let row: any;
     try { row = (await this.run(`SELECT tbl, payload FROM _zebridge_outbox WHERE msg_id = ?`, msgId))[0]; } catch { /* none */ }
-    if (!row) {
-      // Settled by its echo before its verdict: the description kept at the echo, read once.
-      const kept = this.echoedWrites?.get(msgId);
-      if (kept) { this.echoedWrites!.delete(msgId); return kept; }
-    }
     if (!row && !fallback) return null;
     let sent: any = {};
     try { sent = row ? parseBinaryJson(row.payload) : {}; } catch { /* unreadable */ }
@@ -2041,7 +2034,7 @@ export class ZeBridge {
     // Another device's verdict (same principal): no write transaction for nothing.
     if (!(await this.run(`SELECT 1 FROM _zebridge_outbox WHERE msg_id = ?`, msgId)).length) { this.wakeOutbox(); return; }
     // Keep an accepted write as rollback history while another write on its row is pending
-    // or owed (the receipt/echo settles retransmission, not the other edits' baseline); the
+    // or owed (the verdict settles retransmission, not the other edits' baseline); the
     // row's history goes once nothing else is left on it (libzb's `settleAccepted`). Every
     // check is bound to the row's key: a form correlated per history row cost O(depth) per
     // verdict (1 ms at 5,000 stacked).
@@ -3530,33 +3523,21 @@ export class ZeBridge {
     if (!ev.optimistic) await this.advanceGlobal(exec, ev.lsn ?? 0, ev.stream ?? '', ev.seq ?? 0);
   }
 
-  /// The echo is the success signal: the CDC row that carries OUR stamp pops the
-  /// outbox entry. §10dt: it must be our stamp, not merely our key — a queued
-  /// offline write met another client's row on the same key arriving in the
-  /// reconnect catch-up, was "confirmed" by it, and was dropped unsent (or, when the
-  /// flush won the race, judged stale with no outbox row left to rebase from).
+  /// The CDC row that carries OUR stamp shows the write landed; it does not release it. A
+  /// change can be decoded while its COMMIT still waits for the synchronous standby, so after
+  /// a failover the write may exist only here: the outbox keeps it until its verdict, as
+  /// libzb does (PROTOCOL §7.1). §10dt: our stamp, not merely our key — another client's row
+  /// on the same key is not our echo.
   private confirmEcho(table: string, state: TableState, ev: any) {
     if (ev.optimistic || !state.pkCols.length || !this.pendingWrites.size) return;
     const echoedKey = state.pkCols.map((c) => String(ev.data?.[c])).join('|');
     const echoedVersion = state.versionColumn ? normalizeVersion(String(ev.data?.[state.versionColumn] ?? '')) : null;
-    for (const [msgId, w] of this.pendingWrites) {
-      if (w.table !== table || String(w.id) !== echoedKey) continue;
+    for (const w of this.pendingWrites.values()) {
+      if (w.echoed || w.table !== table || String(w.id) !== echoedKey) continue;
       if (w.version && echoedVersion && normalizeVersion(w.version) !== echoedVersion) continue; // someone else's row on our key
-      this.pendingWrites.delete(msgId);
-      void this.settleByEcho(msgId, w);
+      w.echoed = true;
       this.appendLog(table, `confirmed by CDC echo after ${Date.now() - w.at}ms`, 'CONFIRMED');
     }
-  }
-
-  /// The echo stops retransmission; it does not complete the write for the app. Its
-  /// verdict may still be on its way: the write's description is kept until that verdict
-  /// reads it, so onVerdict fires once whichever comes first. Dropping both here lost the
-  /// callback when the echo won (shared_record: alice's accepted doc write, then a
-  /// 60-second settle timeout).
-  private async settleByEcho(msgId: string, w: { table: string; version?: string | null }) {
-    const write = await this.outboxWrite(msgId, w);
-    if (write && !this.verdictReported?.has(msgId) && !this.verdictInFlight?.has(msgId)) (this.echoedWrites ??= new Map()).set(msgId, write);
-    await this.outboxDrop(msgId, true);
   }
 
   /// The ID's definitive outcome was handled to the end in this session; bounded.
@@ -6667,7 +6648,7 @@ export class ZeBridge {
         if (first) await this.saveBaseline(txExec, table, String(r.row_id), Number(r.created_at), before);
         await txExec(`UPDATE _zebridge_outbox SET before = ?, authoritative = ? WHERE msg_id = ?`, before == null ? null : stringifyBinaryJson(before), first ? 1 : 0, r.msg_id);
         await this.applyEvent(table, ev, txExec);
-      });
+      }, true); // synced: until its verdict, this write exists only here
       applied++;
     }
     if (applied) this.appendLog('SYS', `${table}: ${applied} pending write(s) re-applied over the seed`, 'INFO');
@@ -6692,6 +6673,7 @@ export class ZeBridge {
     for (const [msgId, w] of this.pendingWrites) {
       if (now - w.at < WRITE_TIMEOUT_MS) continue;
       this.pendingWrites.delete(msgId);
+      if (w.echoed) continue; // it landed; the outbox asks for its verdict again
       // No echo and no verdict: report as unconfirmed, not denied — the two are
       // indistinguishable from here and only one is the client's fault.
       this.appendLog(msgId, `no echo and no verdict within ${WRITE_TIMEOUT_MS}ms — unconfirmed (${w.table})`, 'ERROR');

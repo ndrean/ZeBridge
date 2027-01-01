@@ -230,5 +230,5 @@ tests:
           - exp_labels: {severity: warning, server_id: b}
             exp_annotations:
               description: "A power loss or kernel crash can lose messages the bridge has already confirmed to PostgreSQL; the slot cannot replay them. A process crash loses nothing."
-              fix: 'sync_interval: "5s" in the jetstream block of nats-server.conf, then systemctl reload nats; keep it below CONFIRM_HOLD_MS.'
+              fix: 'sync_interval: "5s" in the jetstream block of nats-server.conf, then systemctl restart nats (a reload is refused); keep it below CONFIRM_HOLD_MS.'
               summary: "nats-server b flushes to disk every 2m 0s"
