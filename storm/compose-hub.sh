@@ -73,7 +73,7 @@ invites)
   echo "$(grep -c . "$H/ramp-codes.txt") invites in storm/ramp-codes.txt"
   ;;
 tenants)
-  T=${2:?how many}
+  T=${2:?how many} D=${3:-2}   # devices in each
   # NATS sets aside each tenant's caps in advance, 256 MiB by default: 500 GiB for 2,000. These two and the leaves'
   # copy of its manifests (64, fixed) make 88 MiB: 172 GiB. BASE_BUF: up to 0.3.13, the bridge
   # writes the sweeper's list of tenants, every one, in one event, and stops when it does not fit
@@ -82,8 +82,8 @@ tenants)
   on "$dc up -d bridge 2>&1 | tail -1"
   echo "INSERT INTO storm_items (id, tenant_id, note) SELECT format('ramp-%s-%s', lpad(t::text, 4, '0'), i), 'ramp-' || lpad(t::text, 4, '0'), 'n' || i
     FROM generate_series(0, $T - 1) AS t, generate_series(1, 10) AS i ON CONFLICT (id) DO NOTHING" | sql
-  (umask 077; echo "SELECT zebridge_invite('many$T-' || lpad(i::text, 5, '0'), 'ramp-' || lpad((i % $T)::text, 4, '0'), interval '1 day') FROM generate_series(0, 2 * $T - 1) AS i" | sql -At > "$H/ramp-codes.txt")
-  echo "$(grep -c . "$H/ramp-codes.txt") invites in storm/ramp-codes.txt, 2 in each of $T tenants"
+  (umask 077; echo "SELECT zebridge_invite('many$T-' || lpad(i::text, 5, '0'), 'ramp-' || lpad((i % $T)::text, 4, '0'), interval '1 day') FROM generate_series(0, $D * $T - 1) AS i" | sql -At > "$H/ramp-codes.txt")
+  echo "$(grep -c . "$H/ramp-codes.txt") invites in storm/ramp-codes.txt, $D in each of $T tenants"
   ;;
 sync)
   S=${2:?seconds between flushes} HOLD=${3:?seconds before the bridge confirms}
