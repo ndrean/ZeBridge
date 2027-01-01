@@ -2111,7 +2111,7 @@ pub const MutationListener = struct {
             }
             if (self.parked_replay) return;
             log.err("Failed to handle mutation, will retry: {}", .{err});
-            msg.nak() catch {};
+            retryLater(msg);
             utils.sleep(1 * std.time.ns_per_s);
             return;
         };
@@ -3223,6 +3223,14 @@ pub const MutationListener = struct {
         self.retryOrFail(conn_nats, msg, principal, "ReceiptUnavailable");
     }
 
+    /// Redelivered in a second, by NATS's clock: the lane's own pause does not space the retries, another lane
+    /// takes a write given back at once, and `mutation_max_deliver` was spent in a few seconds (sync_standby.py).
+    fn retryLater(msg: *nats.JetStreamMessage) void {
+        msg.nakWithDelay(.fromSeconds(1)) catch {
+            msg.nak() catch {};
+        };
+    }
+
     /// Every retryable failure ends here. While deliveries remain: NAK, and a pause. On
     /// the last one JetStream stops redelivering, so the client is told: `failed` (never a
     /// receipt, so the write stays in its outbox and is sent again) and an ACK.
@@ -3234,7 +3242,7 @@ pub const MutationListener = struct {
             msg.ack() catch {};
             return;
         }
-        msg.nak() catch {};
+        retryLater(msg);
         utils.sleep(1 * std.time.ns_per_s);
     }
 
