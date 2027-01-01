@@ -939,6 +939,15 @@ ADMIN_DATABASE_URL=xxx bridge --drop-slot my_slot   # if the lost slot is still 
 ZB_FEED_RESTART=1 bridge                              # the first start only, then remove it
 ```
 
+With Compose, from its directory:
+
+```sh
+docker compose stop bridge
+docker compose exec postgres psql -U postgres -d zebridge -c "SELECT pg_drop_replication_slot('zb_slot')"
+ZB_FEED_RESTART=1 docker compose up -d bridge    # this start only
+docker compose up -d bridge                      # once it runs: the same container without it
+```
+
 `ZB_FEED_RESTART=1` makes the bridge's start on its new slot a new feed: the CDC streams are recreated empty, the next tick builds a full for every table, and every client re-seeds from it, so the lost window is filled from the database. It is opt-in because a new slot can also be a second bridge next to a running one, whose streams it must not delete. `bridge --diagnose` says which case you are in.
 
 A client that stays connected notices by itself: its stream has a new creation time, so the library logs `stream recreated`, resets its position, re-seeds the table from the new full and reads on. The app does nothing; the re-seeded tables come back in the poll report's `seeded` (libzb), or as an `onChange` with no event (TypeScript).
