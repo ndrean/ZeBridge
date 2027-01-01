@@ -1,0 +1,11 @@
+# Added to the test hub's compose.yml: its PostgreSQL is the one under Patroni, reached through `pg`.
+# The `postgres` service is left with psql only, so compose-hub.sh and ramp.sh ask their questions as before.
+services:
+  pg:
+    image: haproxy:3.4.6-alpine
+    volumes: ["../ha/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro"]
+    restart: unless-stopped
+  postgres:
+    command: ["sleep", "infinity"]
+    environment: {PGHOST: pg, PGPASSWORD: "${PG_ADMIN_PASSWORD}"}
+    depends_on: {pg: {condition: service_started}}

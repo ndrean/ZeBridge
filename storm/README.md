@@ -152,4 +152,25 @@ Then the crash, at about half the limit found: `GUARD=--allow-restart storm/ramp
 
 ⚠️ `tenants` sets `BASE_BUF=15`. The bridge publishes the list of every tenant for the sweeper's account in one event, and stops when that list does not fit its event buffer.
 
+### Losing PostgreSQL's machine
+
+[ha.sh](ha.sh) replaces the test hub's PostgreSQL by three, on three machines, under [Patroni](https://patroni.readthedocs.io): the hub (n1), the load machine (n2, a copy that never becomes the primary) and a third machine as strong as the hub (n3). The bridge reaches the primary through HAProxy, and the three talk over a private WireGuard network: open UDP port 51820 between them if the provider filters it.
+
+```sh
+export STANDBY=debian@THIRD                 # with HUB, GEN and BRIDGE as above
+storm/ha.sh setup                           # ⚠️ empties the test hub, NATS and PostgreSQL
+storm/compose-hub.sh invites 1000
+storm/ramp.sh enroll storm/ramp-codes.txt && rm storm/ramp-codes.txt     # delete ramp/ids on the load machine first
+GUARD=--allow-restart storm/ramp.sh run --steps 1000 --writers 200 --rate 200 --period 600 --settle 300 --hold 2 --no-cut
+storm/ha.sh switch                          # in another terminal, during a period: the primary goes to n3
+storm/ha.sh kill                            # its processes killed; or
+storm/ha.sh crash                           # its machine; or
+storm/ha.sh cut 60                          # its network
+storm/ha.sh alone 60                        # no standby left: writes wait
+```
+
+Each command prints how long no write was accepted, and the ramp then compares every replica with PostgreSQL: an accepted write that is lost ends the run. The settings are the strict ones: a write is accepted once a second machine has it on disk (`synchronous_mode_strict`), and the bridge is never sent a change that machine lacks (`manage_synchronized_standby_slots`, with the bridge's slot created as a failover slot). Hence three copies: with two, losing one stops every write until it is back.
+
+`compose-hub.sh kill postgres` and `distance` do nothing here, and the PostgreSQL columns of `hub.csv` are not its own.
+
 `scripts/scenarios/ramp_smoke.py` runs it on a private stack with 110 clients in about six minutes, 55 of them writing in one part, and proves that a damaged replica (client 0 included), a write PostgreSQL lost, a silent guard and a hub past its limits each end the run, and that rising rates stop at the limit. It also runs 20 tenants, and proves that a neighbour's row in one replica ends the run.
