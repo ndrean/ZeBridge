@@ -15,16 +15,17 @@ requests, so this checks what a kept connection could get wrong, on a private st
      whatever the number of simultaneous attempts
   E. a writer role still limited to 20 (an older init SQL): the bridge serves 18 at once and
      says so
-  F. the bridge's own question about each new mapping (has this principal a revoked key?),
-     asked in the replication loop: 100 mappings on one connection, not 100, and as many
-     removed at once (was a purge asked for?) on the same one; that connection
-     killed, the next mapping is published and a revoked principal's ban is still not lifted
+  F. the bridge's own questions, asked in the replication loop: 100 new mappings ask PostgreSQL
+     nothing (only a principal whose ban NATS retains is asked about: has it a revoked key?), and
+     as many removed at once (was a purge asked for?) share one connection; that connection
+     killed, the next mapping is published and a revoked principal's ban is still not lifted;
+     NATS silent when it is asked: no ban is lifted, and the log says so
 
 Usage:  python scripts/scenarios/enroll_pool.py
 Needs a PostgreSQL superuser at 127.0.0.1:${ZB_TEST_PG_PORT:-5432}, with max_connections of
 at least 60, nats-server and zig-out/bin/bridge.
 """
-import base64, concurrent.futures, json, os, pathlib, subprocess, sys, tempfile, time, urllib.error, urllib.parse, urllib.request
+import base64, concurrent.futures, json, os, pathlib, signal, subprocess, sys, tempfile, time, urllib.error, urllib.parse, urllib.request
 
 import nkeys
 
@@ -138,6 +139,11 @@ def run(stack):
     got = at_once(PERMITS, lambda _: get(stack, "/enroll", code="enroll-pool-000001", user_pubkey=key[1])[0])
     check(sorted(got) == [200] + [403] * (PERMITS - 1), f"then {PERMITS} attempts at once redeem it once: {({c: got.count(c) for c in set(got)})}")
     check(renew(stack, key)[0] == 200, "the enrolled key renews")
+    stack.sql("INSERT INTO zebridge_invites (code, principal, tenant_id) VALUES ('enroll-pool-000002', 'dev4', 'beta')")
+    t0 = time.monotonic()
+    status, body = get(stack, "/enroll", code="enroll-pool-000002", user_pubkey=new_key()[1])
+    took = time.monotonic() - t0
+    check(status == 200 and all(any(x in t for t in tags(body)) for x in ("acme", "beta")), f"a second invite for dev4 joins: both tenants are in its JWT ({took * 1000:.0f} ms)")
 
     note("F. one connection for the mappings")
     sessions = lambda: int(stack.sql(f"SELECT pg_stat_get_db_sessions(oid) FROM pg_database WHERE datname = '{stack.name}'"))
@@ -152,6 +158,8 @@ def run(stack):
     done, took = mapped("fleet-", 100)
     time.sleep(2); opened = sessions() - before
     check(done and opened < 40, f"100 mappings through the replication loop in {took:.1f} s; {opened} sessions opened in the database, everyone's included")
+    asked = stack.sql(f"SELECT count(*) FROM pg_stat_activity WHERE datname = '{stack.name}' AND query LIKE '%revoked_at IS NOT NULL)::text' AND pid <> pg_backend_pid()")
+    check(asked == "0", f"none of them had a ban: PostgreSQL was not asked about a revoked key ({asked} connection(s) had been)")
     before, t = sessions(), time.monotonic()
     stack.sql("INSERT INTO zebridge_purges (principal) VALUES ('fleet-50'); DELETE FROM zebridge_user_tenants WHERE principal LIKE 'fleet-%' AND principal <> 'fleet-1'")
     banned = lambda: [l for l in logged().splitlines() if "'fleet-" in l and "revoked — the ban is on" in l]
@@ -159,7 +167,7 @@ def run(stack):
     took = time.monotonic() - t; time.sleep(2); opened = sessions() - before
     check(len(banned()) == 99 and opened < 40, f"99 mappings removed at once in {took:.1f} s; {opened} sessions opened in the database, everyone's included")
     check([l.split("'")[1] for l in banned() if PURGE in l] == ["fleet-50"], "and only the principal whose purge was asked for is told to purge")
-    stack.sql(f"SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE datname = '{stack.name}' AND query LIKE '%revoked_at IS NOT NULL)::text' AND pid <> pg_backend_pid()")
+    stack.sql(f"SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE datname = '{stack.name}' AND query LIKE '%zebridge_purges WHERE principal = $1)::text' AND pid <> pg_backend_pid()")
     stack.sql("DELETE FROM zebridge_user_tenants WHERE principal IN ('dev2', 'fleet-1')")
     # Whose ban the bridge kept. dev2 may be there already: far from PostgreSQL, C revokes its key before
     # the bridge has asked about its first mapping.
@@ -175,6 +183,19 @@ def run(stack):
     check(kept()[before:] == ["dev2"], "and a principal with a revoked key keeps its ban")
     while "'fleet-1' mapped again — the ban" not in logged() and time.monotonic() - t < 20: time.sleep(.2)
     check("'fleet-1' mapped again — the ban" in logged() and set(kept()) == {"dev2"}, "nobody else does: fleet-1, unmapped and mapped again, has its ban lifted")
+
+    # fleet-2 is banned. NATS falls silent for 7 s: past the question's 5 s, back before a delete sent after it would give up.
+    nats_pid = stack.procs["nats"].pid
+    os.kill(nats_pid, signal.SIGSTOP)
+    try:
+        stack.sql("INSERT INTO zebridge_user_tenants (principal, tenant_id) VALUES ('fleet-2', 'acme')")
+        time.sleep(7)
+    finally: os.kill(nats_pid, signal.SIGCONT)
+    t = time.monotonic()
+    while "'fleet-2' mapped, but NATS did not say" not in logged() and time.monotonic() - t < 20: time.sleep(.2)
+    check("'fleet-2' mapped, but NATS did not say" in logged(), "NATS silent: the bridge says it does not know whether fleet-2 is banned")
+    stack.sql("INSERT INTO zebridge_user_tenants (principal, tenant_id) VALUES ('after-silence', 'acme')")
+    check(mapped("after-silence", 1)[0] and "'fleet-2' mapped again" not in logged(), "NATS back: mappings are published again, and fleet-2's ban was left in place")
 
     note(f"A, the end: {IDLE_SECONDS} s unused")
     time.sleep(IDLE_SECONDS * 1.25 + 5)

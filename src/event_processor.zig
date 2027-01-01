@@ -1241,6 +1241,15 @@ pub const EventProcessor = struct {
     /// put back by hand must not reopen the door for the revoked device's unexpired JWT.
     /// Returns whether a ban was lifted.
     pub fn liftRevoked(self: *EventProcessor, arena: std.mem.Allocator, principal: []const u8) bool {
+        // Is there a ban at all? A new device has none, and this runs in the replication loop,
+        // everyone's changes behind it: NATS is asked first, on this machine, and PostgreSQL,
+        // maybe far away, only about a principal that is banned. No answer: nothing is lifted. A
+        // purge would only wait as long again, and a ban kept too long is the safe side.
+        const banned = self.banRetained(principal) catch |err| {
+            log.warn("⛔ '{s}' mapped, but NATS did not say whether a ban is retained ({s}) — if there is one it stays, and its clients refuse to connect, until it ages out (2 h at most) or the bridge restarts", .{ principal, @errorName(err) });
+            return false;
+        };
+        if (!banned) return false;
         if (self.hasRevokedKey(arena, principal)) {
             log.warn("⛔ '{s}' mapped again, but it has a revoked key — the ban stays (a revoked name is dead for good; give the person a new principal)", .{principal});
             return false;
@@ -1258,6 +1267,17 @@ pub const EventProcessor = struct {
             return r.value.purged > 0;
         } else |err| log.warn("⛔ '{s}' mapped again, but the ban on {s} could not be lifted ({s}) — its clients refuse to connect until it ages out", .{ principal, subject, @errorName(err) });
         return false;
+    }
+
+    fn banRetained(self: *EventProcessor, principal: []const u8) !bool {
+        const publ = self.publisher orelse return false;
+        const borrowed = publ.borrow() orelse return error.NotConnected;
+        defer borrowed.release();
+        var buf: [256]u8 = undefined;
+        const subject = try std.fmt.bufPrint(&buf, "{s}.{s}.revoked", .{ self.topology.mutation_ack_prefix, principal });
+        const msg = borrowed.js.getMsg(self.topology.stream_verdicts, .{ .last_by_subj = subject }) catch |err| return if (err == error.NoMessageFound) false else err;
+        msg.deinit();
+        return true;
     }
 
     /// §10kb: whether any key of `principal` is revoked — the same test `/enroll` applies
