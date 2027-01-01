@@ -6,6 +6,8 @@
 
 GRAFANA_URL (https://<stack>.grafana.net) and GRAFANA_TOKEN (a service account token, role Editor)
 come from the environment, or from ~/.config/zebridge/grafana.env (KEY=value lines, mode 0600).
+The files are in Grafana's classic format: the JSON Model editor of Grafana 13 shows the v2 one
+(apiVersion, metadata, spec) and refuses them pasted, this API converts them.
 A dashboard keeps its folder and the data source selected in it. An edit made in Grafana is
 replaced; its version history keeps it.
 """
