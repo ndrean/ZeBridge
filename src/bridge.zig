@@ -1239,6 +1239,11 @@ pub fn main(init: std.process.Init) !void {
             break :blk preflight.Summary{};
         },
     };
+    if (runtime_config.generations_enabled and generation_producer.initSqlMissing(allocator, &pg_config)) {
+        log.err("🔴 FATAL: zebridge_generations has no snap_xmin: no snapshot could be built, and a new client would wait for one — apply the current `bridge --init-sql` to this database before starting this bridge", .{});
+        should_stop.store(true, .seq_cst);
+        return error.InitSqlOutdated;
+    }
     if (preflight_summary.enroll_permits) |n| http_srv.enroll_permits.store(n, .monotonic);
 
     // === Start thread: WAL lag monitor

@@ -11,6 +11,7 @@ not seen.
      and a new replica (libzb, zb-client-ts) and one that was away equal PostgreSQL
   B  a late write alone gives its tenant a new generation, and the other tenant none
   C  a chain from before the column may miss one already: it gets a full, once
+  D  a database without the column: the bridge says so and stops, instead of running without snapshots
 
 A private stack; needs a PostgreSQL superuser at 127.0.0.1, nats-server and a built bridge.
 ZB_BRIDGE_BIN runs another bridge: one from before the change fails A and C.
@@ -30,6 +31,7 @@ async def run(s):
     s.sql(f"UPDATE {T} SET updated_at = now() - interval '1 hour'")
     label = s.bridge_up()
     js = await Js().open(s)
+    text = lambda name: open(s.log(name), errors="replace").read()
 
     def gens(tenant, above=0):
         """[(generation, is it a full)]"""
@@ -87,6 +89,17 @@ async def run(s):
     full = [g for g, f in gens("late", last) if f]
     check(f"C: once {full}", len(full) == 1)
     await js.close()
+
+    s.bridge_down(label)
+    s.sql("ALTER TABLE zebridge_generations DROP COLUMN IF EXISTS snap_xmin")
+    said = "FATAL: zebridge_generations has no snap_xmin"
+    try: s.bridge_up(said)
+    except RuntimeError: pass       # it may be gone before the line is read: the log says
+    label = f"bridge{s.bridges}"
+    for _ in range(40):
+        if s.procs[label].poll() is not None: break
+        await asyncio.sleep(.5)
+    check(f"D: without the column the bridge says so and stops (exit {s.procs[label].poll()})", s.procs[label].poll() == 1 and said in text(label))
 
 
 def main():

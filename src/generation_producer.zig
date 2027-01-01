@@ -3677,6 +3677,19 @@ pub fn deltaLowerBound(alloc: std.mem.Allocator, cut: []const u8, floor: ?[]cons
     return std.fmt.allocPrint(alloc, "LEAST('{s}'::timestamptz - interval '{s}', '{s}'::timestamptz)", .{ cut_lit, tol, floor_lit });
 }
 
+/// The database's init SQL is from before this build: `zebridge_generations` is there without
+/// `snap_xmin`, so every build would fail. False when PostgreSQL cannot say: not this check's to refuse.
+pub fn initSqlMissing(alloc: std.mem.Allocator, pg_config: *const pg_conn.PgConf) bool {
+    var cfg = pg_config.*;
+    cfg.replication = false;
+    const conn = pg_conn.connect(alloc, cfg) catch return false;
+    defer c.PQfinish(conn);
+    const res = GenerationProducer.queryOnePub(conn, "SELECT to_regclass('public.zebridge_generations') IS NOT NULL AND NOT EXISTS (SELECT 1 FROM pg_attribute " ++
+        "WHERE attrelid = to_regclass('public.zebridge_generations') AND attname = 'snap_xmin' AND NOT attisdropped)", &.{}) catch return false;
+    defer c.PQclear(res);
+    return c.PQgetvalue(res, 0, 0)[0] == 't';
+}
+
 /// The rows a delta carries: a version at or above `bound`, or written by a transaction the
 /// previous snapshot had not seen (`seen`: its oldest running one). The version alone misses a
 /// client's write that waited, in its outbox or in NATS, past a cut: it keeps the time it was
