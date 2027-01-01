@@ -81,6 +81,7 @@ async def main():
     ap.add_argument("--offset", type=int, default=0, help="the first identity of this process")
     ap.add_argument("--count", type=int, default=25)
     ap.add_argument("--tenants", type=int, default=1, help="the identities' tenants, dealt out as ramp.py does: <tenant>-0000, …")
+    ap.add_argument("--ordered", action="store_true", help="with --identities: a parent and its child at once, each naming the device's newest unanswered write, as the client libraries do; storm_items needs a column `parent` referencing its id")
     a = ap.parse_args()
     if not a.identities and not (a.url and a.creds):
         ap.error("--url and --creds, or --identities")
@@ -90,6 +91,7 @@ async def main():
     logging.getLogger("asyncio").setLevel(logging.ERROR)  # a TLS warning per connection closed
     phases = [Phase(), Phase()]
     sent_at, answered, last = {}, {}, [0.0]
+    tails, chained = {}, [0]
 
     async def on_verdict(m):
         mid = m.subject.rsplit(".", 1)[-1]  # an ID never holds a dot
@@ -100,6 +102,9 @@ async def main():
             return  # another process's write
         t, ph = entry
         last[0] = time.monotonic()
+        who = m.subject.split(".", 1)[1].rsplit(".", 1)[0]
+        if tails.get(who) == mid:
+            del tails[who]  # settled: the next write has nobody to wait for
         phases[ph].ack_ms.append((time.monotonic() - t) * 1000)
         try:
             status = json.loads(m.data).get("status", "?")
@@ -122,7 +127,7 @@ async def main():
         nc = await nats.connect(url, user_credentials=creds, inbox_prefix=f"_INBOX.{name}".encode())
         await nc.subscribe(f"mutation_ack.{name}.*", cb=on_verdict)
         conns.append((name, nc, nc.jetstream()))
-    period = a.workers / a.rate
+    period = a.workers / a.rate * (2 if a.ordered else 1)  # a turn is two writes, a parent and its child
     sent_log = []  # (msg_id, body) for the dup variant's phase 2
 
     async def publish(ph, mid, body, w=0):
@@ -153,9 +158,20 @@ async def main():
             if a.identities:
                 who = w % len(conns)
                 client, t = conns[who][0], a.tenant if a.tenants == 1 else f"{a.tenant}-{(a.offset + who) % a.tenants:04d}"
-                row = {"id": f"s-{eid}", "tenant_id": t, "note": "light", "updated_at": iso(now)}
-                body = msgpack.packb({"key": {"id": row["id"]}, "data": row, "version": row["updated_at"], "client_id": client})
-                await publish(0, zb1_id(int(now * 1000), client, row["id"], row["updated_at"], table), body, w)
+                pair = []
+                for rid, parent in ((f"s-{eid}", None), (f"s-{eid}-c", f"s-{eid}")) if a.ordered else ((f"s-{eid}", None),):
+                    row = {"id": rid, "tenant_id": t, "note": "light", "updated_at": iso(now)} | ({"parent": parent} if parent else {})
+                    write, ms = {"key": {"id": rid}, "data": row, "version": row["updated_at"], "client_id": client}, int(now * 1000)
+                    if a.ordered:
+                        before = tails.get(client)
+                        chained[0] += before is not None
+                        write |= {"ordering": 1, "predecessor": before}
+                        ms = max(ms, int(before.split("-")[1][1:]) if before else 0)  # never dated before the write it follows
+                    mid = zb1_id(ms, client, rid, row["updated_at"], table)
+                    if a.ordered:
+                        tails[client] = mid
+                    pair.append(publish(0, mid, msgpack.packb(write), w))
+                await asyncio.gather(*pair)  # started in order: the parent is on the wire first
                 continue
             body = msgpack.packb({"key": {"event_id": row["event_id"]}, "data": row, "version": row["updated_at"], "client_id": client})
             mid = eid.hex if a.variant == "legacy" else zb1_id(int(now * 1000), client, row["event_id"], row["updated_at"])
@@ -192,7 +208,7 @@ async def main():
     sent_s = time.monotonic() - start
     await settle(0)
     result = {"variant": a.variant, "offered_per_s": a.rate, "seconds": a.seconds, "phase1": phases[0].summary(),
-              "sent_s": round(sent_s, 2), "answered_s": round(last[0] - start, 2)}
+              "sent_s": round(sent_s, 2), "answered_s": round(last[0] - start, 2), "chained": chained[0]}
     if a.variant == "dup":
         await asyncio.sleep(a.dup_wait_s)  # past the duplicate window: only the bridge can tell
         resend_start = time.monotonic()
