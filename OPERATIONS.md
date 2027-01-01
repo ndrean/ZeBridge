@@ -960,7 +960,7 @@ A table reaches a client by two paths. The **stream** carries every change as it
 
 #### What the producer builds
 
-Every `GENERATION_CADENCE_SECONDS` the bridge walks the published tables and, for each tenant of each table that moved, cuts a **delta**: the rows whose version moved since the last cut, tombstoned rows included, because a tombstone is how a delete travels.
+Every `GENERATION_CADENCE_SECONDS` the bridge walks the published tables and, for each tenant of each table that moved, cuts a **delta**: the rows whose version moved since the last cut, tombstoned rows included, because a tombstone is how a delete travels. Which tenants moved is one question per table, whatever their number: a tenant where nothing moved costs PostgreSQL nothing and NATS a few requests. A table that allows physical deletes is the exception: each of its tenants is visited every time (about 34 round trips to PostgreSQL), since a deleted row leaves nothing behind but a smaller count.
 
 Every `GENERATION_CHECKPOINT_SECONDS` a background lane cuts a **checkpoint**: every row that moved since the previous checkpoint, tombstones included. It is the middle level — one object that covers a whole window of deltas, so a client that was away for hours walks a handful of checkpoints instead of hundreds of deltas, and never reloads the table for being away.
 
