@@ -26,6 +26,7 @@ def total(parts, rate, max_verdict):
          "answered_s": round(answered / max(max(p["answered_s"] for p in parts), 0.01)),
          # across processes the percentiles cannot be merged: the median one's median, the worst one's tail
          "p50_ms": sorted(p["ack_p50_ms"] or 0 for p in one)[len(one) // 2], "p99_ms": max(p["ack_p99_ms"] or 0 for p in one),
+         "max_ms": max(p.get("ack_max_ms") or 0 for p in one), "resent": sum(p.get("resent", 0) for p in parts),
          "errors": sum(p["publish_errors"] for p in one), "unanswered": sum(p["unverdicted"] for p in parts)}
     why = [w for bad, w in (
         (r["sent_s"] < 0.95 * rate, "the senders did not reach the rate"), (r["answered_s"] < 0.95 * r["sent_s"], "answered slower than sent"),
@@ -43,15 +44,17 @@ def main():
     ap.add_argument("--processes", type=int, default=16)
     ap.add_argument("--max-verdict", type=float, default=2, help="seconds")
     ap.add_argument("--ordered", action="store_true")
+    ap.add_argument("--resend", type=float, default=0, help="for a run in which services are killed: ingress_load.py's")
+    ap.add_argument("--devices", type=int, default=0, help="only the first ones: the others are left to follow.py")
     ap.add_argument("--keep-on", action="store_true", help="try the higher rates all the same")
     a = ap.parse_args()
-    per = len(list(a.ids.glob("*.identity"))) // a.processes
+    per = (a.devices or len(list(a.ids.glob("*.identity")))) // a.processes
     if not per:
         ap.error("fewer identities than processes")
     for rate in map(float, a.rate.split(",")):
         ps = [subprocess.Popen([sys.executable, str(HERE / "ingress_load.py"), "--identities", str(a.ids), "--variant", "zb1",
                                 "--offset", str(k * per), "--count", str(per), "--tenant", a.tenant, "--tenants", str(a.tenants),
-                                "--rate", str(rate / a.processes), "--seconds", str(a.seconds), *(["--ordered"] if a.ordered else [])], stdout=subprocess.PIPE, text=True) for k in range(a.processes)]
+                                "--rate", str(rate / a.processes), "--seconds", str(a.seconds), "--resend", str(a.resend), *(["--ordered"] if a.ordered else [])], stdout=subprocess.PIPE, text=True) for k in range(a.processes)]
         outs = [p.communicate()[0] for p in ps]
         if any(p.returncode for p in ps):
             sys.exit("a sender failed: its error is above")

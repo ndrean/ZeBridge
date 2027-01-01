@@ -59,7 +59,7 @@ class Phase:
         ms = sorted(self.ack_ms)
         p = lambda q: round(ms[min(len(ms) - 1, int(q * len(ms)))], 2) if ms else None
         return {"sent": self.sent, "publish_errors": self.errors, "verdicts": self.verdicts,
-                "ack_p50_ms": p(.5), "ack_p90_ms": p(.9), "ack_p99_ms": p(.99), "acks": len(ms)}
+                "ack_p50_ms": p(.5), "ack_p90_ms": p(.9), "ack_p99_ms": p(.99), "ack_max_ms": p(1), "acks": len(ms)}
 
 
 async def main():
@@ -82,6 +82,7 @@ async def main():
     ap.add_argument("--count", type=int, default=25)
     ap.add_argument("--tenants", type=int, default=1, help="the identities' tenants, dealt out as ramp.py does: <tenant>-0000, …")
     ap.add_argument("--ordered", action="store_true", help="with --identities: a parent and its child at once, each naming the device's newest unanswered write, as the client libraries do; storm_items needs a column `parent` referencing its id")
+    ap.add_argument("--resend", type=float, default=0, help="seconds without a verdict after which a write is sent again, the same message, until it has one (an outbox's job): for a run in which services are killed")
     a = ap.parse_args()
     if not a.identities and not (a.url and a.creds):
         ap.error("--url and --creds, or --identities")
@@ -92,11 +93,13 @@ async def main():
     phases = [Phase(), Phase()]
     sent_at, answered, last = {}, {}, [0.0]
     tails, chained = {}, [0]
+    owed, resent = {}, [0]  # --resend: message ID → when last sent, and what
 
     async def on_verdict(m):
         mid = m.subject.rsplit(".", 1)[-1]  # an ID never holds a dot
         if mid in answered:
             answered[mid].set()
+        owed.pop(mid, None)
         entry = sent_at.pop(mid, None)
         if entry is None:
             return  # another process's write
@@ -122,9 +125,13 @@ async def main():
     else:
         names = [x for x in a.principals.split(",") if x] or [a.principal]
         devices = [(name, a.url, f"{a.creds_dir}/{name}.creds" if a.principals else a.creds) for name in names]
+    async def quiet(_e):
+        pass  # a server that is being killed: the connection comes back by itself
+
     conns = []
     for name, url, creds in devices:
-        nc = await nats.connect(url, user_credentials=creds, inbox_prefix=f"_INBOX.{name}".encode())
+        keep = {"max_reconnect_attempts": -1, "error_cb": quiet} if a.resend else {}
+        nc = await nats.connect(url, **keep, user_credentials=creds, inbox_prefix=f"_INBOX.{name}".encode())
         await nc.subscribe(f"mutation_ack.{name}.*", cb=on_verdict)
         conns.append((name, nc, nc.jetstream()))
     period = a.workers / a.rate * (2 if a.ordered else 1)  # a turn is two writes, a parent and its child
@@ -133,12 +140,31 @@ async def main():
     async def publish(ph, mid, body, w=0):
         name, _, js = conns[w % len(conns)]
         sent_at[mid] = (time.monotonic(), ph)
+        if a.resend:
+            owed[mid] = (time.monotonic(), body, w)
+            phases[ph].sent += 1
         try:
             await js.publish(f"mutation.{name}.{table}.insert", body, headers={"Nats-Msg-Id": mid})
-            phases[ph].sent += 1
+            phases[ph].sent += not a.resend
         except Exception:
             phases[ph].errors += 1
-            sent_at.pop(mid, None)
+            if not a.resend:
+                sent_at.pop(mid, None)
+
+    async def resender():
+        while True:
+            await asyncio.sleep(1)
+            late = [(mid, *o) for mid, o in owed.items() if time.monotonic() - o[0] > a.resend][:2000]  # oldest first
+            for mid, _, body, w in late:
+                name, nc, js = conns[w % len(conns)]
+                if mid not in owed or not nc.is_connected:
+                    continue
+                owed[mid] = (time.monotonic(), body, w)
+                resent[0] += 1
+                try:
+                    await js.publish(f"mutation.{name}.{table}.insert", body, headers={"Nats-Msg-Id": mid})
+                except Exception:
+                    pass  # still owed
 
     async def worker(w, until):
         sid = a.first_id + w
@@ -201,14 +227,17 @@ async def main():
             answered.pop(mid, None)
 
     start = time.monotonic()
+    again = asyncio.create_task(resender()) if a.resend else None
     if a.variant == "single":
         await single(start + a.seconds)
     else:
         await asyncio.gather(*(worker(w, start + a.seconds) for w in range(a.workers)))
     sent_s = time.monotonic() - start
-    await settle(0)
+    await settle(0, 600 if a.resend else 30)
+    if again:
+        again.cancel()
     result = {"variant": a.variant, "offered_per_s": a.rate, "seconds": a.seconds, "phase1": phases[0].summary(),
-              "sent_s": round(sent_s, 2), "answered_s": round(last[0] - start, 2), "chained": chained[0]}
+              "sent_s": round(sent_s, 2), "answered_s": round(last[0] - start, 2), "chained": chained[0], "resent": resent[0]}
     if a.variant == "dup":
         await asyncio.sleep(a.dup_wait_s)  # past the duplicate window: only the bridge can tell
         resend_start = time.monotonic()

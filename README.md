@@ -505,11 +505,19 @@ Each figure is one run on the hardware named, not a capacity guarantee.
 
 | Ingress lanes | Ceiling, same machine | Held, verdict median / p99 | Ceiling, 30 ms away | Held, verdict median / p99 |
 | ------------- | --------------------- | -------------------------- | ------------------- | -------------------------- |
-| 1             | 3,300 writes/s        | (being measured again)     | 1,400 writes/s      | 1,000/s, 222 / 676 ms      |
+| 1             | 3,300 writes/s        | 3,000/s, 36 / 122 ms       | 1,400 writes/s      | 1,000/s, 222 / 676 ms      |
 | 4             | 12,400 writes/s       | 12,000/s, 81 / 179 ms      | 5,600 writes/s      | 4,000/s, 261 / 566 ms      |
 | 8             | 17,200 writes/s       | 16,000/s, 65 / 231 ms      | 7,400 writes/s      | 4,000/s, 215 / 334 ms      |
 
-On the same machine the work is PostgreSQL's (6.3 cores at 16,000/s, NATS 4.1, the bridge 0.9); 30 ms away the machine is mostly idle and the round trips are the limit. So a hosted PostgreSQL in the same region suits up to about 4,000 writes/s, and a busier hub wants PostgreSQL beside the bridge. Ordered writes (a child waiting for its parent, the SDKs' default) and a synchronous standby were not part of this measure: both add waiting.
+On the same machine the work is PostgreSQL's (6.3 cores at 16,000/s, NATS 4.1, the bridge 0.9); 30 ms away the machine is mostly idle and the round trips are the limit. So a hosted PostgreSQL in the same region suits up to about 4,000 to 6,000 writes/s, and a busier hub wants PostgreSQL beside the bridge. A synchronous standby was not part of this measure, and adds waiting.
+
+**The same with parents and children in order**, the SDKs' default: each device sends a parent and its child at once, the child naming its parent, and a foreign key refuses a child applied first. None was refused. 20 s at each rate.
+
+| Ingress lanes | Held, same machine, verdict median / p99 | Held, 30 ms away, verdict median / p99 |
+| ------------- | ---------------------------------------- | -------------------------------------- |
+| 1             | 3,000/s, 40 / 137 ms                     | 1,000/s, 221 / 412 ms                  |
+| 4             | 8,000/s, 10 / 35 ms                      | 4,000/s, 219 / 328 ms                  |
+| 8             | 16,000/s, 22 / 277 ms                    | 6,000/s, 199 / 292 ms                  |
 
 **The rate limit sets what one tenant gets.** By default there is none (`MUTATION_RATE_PER_PRINCIPAL=0`), and a tenant can use the whole ceiling. Set, it applies to each principal and to each tenant: at 100 per second (burst 200, this hub's setting) one tenant is held to about 100 writes/s, whatever the hub could take. The comparison's runs had it off. See [Write limits, as a client sees them](OPERATIONS.md#write-limits-as-a-client-sees-them).
 
