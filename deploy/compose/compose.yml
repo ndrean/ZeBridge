@@ -141,6 +141,7 @@ services:
       CONFIRM_HOLD_MS: ${CONFIRM_HOLD_MS:-15000}   # well above nats-server's sync_interval (5 s); at 40 s or more, raise postgres' stop_grace_period
       ENROLL_NATS_URL: tls://${NATS_HOST}:${NATS_PUBLIC_PORT:-4222}
       ENROLL_NATS_WS_URL: wss://${WS_HOST}:443
+      ZB_INGRESS_LANES: ${ZB_INGRESS_LANES:-1}   # 1 to 8: client writes applied in parallel (OPERATIONS, ZB_INGRESS_LANES)
       MUTATION_RATE_PER_PRINCIPAL: ${MUTATION_RATE_PER_PRINCIPAL:-100}
       MUTATION_RATE_BURST: ${MUTATION_RATE_BURST:-200}
     depends_on:

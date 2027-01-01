@@ -406,7 +406,7 @@ Depending on the change volume, the schema sizes of your published tables, and i
 
 Changing `BASE_BUF`, `RING_BUFFER_COUNT` or `MAX_COLUMNS` needs a restart: see [Restart rules](#restart-rules).
 
-**2. Mutations**: On the other side, for inserting client mutations into Postgres via NATS, you may need to raise `ZB_INGRESS_LANES` (1 to 8, default 1) with the write rate: one lane applies about 8,500 writes/s, and each lane adds a writer connection.
+**2. Mutations**: On the other side, for inserting client mutations into Postgres via NATS, you may need to raise `ZB_INGRESS_LANES` (1 to 8, default 1) with the write rate: one lane applies about 8,500 writes/s on a Mac and each lane adds a writer connection. On a 16-core Linux server with PostgreSQL on the same machine and 400 devices writing, one lane reached 3,300 writes/s, four 12,400 and eight 17,200. At a few hundred writes/s one lane is enough there, and costs PostgreSQL less.
 At boot the bridge checks the writer role's connection limit, and PostgreSQL's `max_connections`, against it.
 
 ### Write limits, as a client sees them
