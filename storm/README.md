@@ -166,8 +166,6 @@ storm/compose-hub.sh restart nats     # and bridge: how long a restart takes wit
 
 Then the crash, at about half the limit found: `GUARD=--allow-restart storm/ramp.sh run --tenants 2000 --steps 4000 --writers 2000 --rate 400 --period 300 --settle 300 --hold 2`, and `storm/compose-hub.sh crash` during a period.
 
-⚠️ `tenants` sets `BASE_BUF=15`. The bridge publishes the list of every tenant for the sweeper's account in one event, and stops when that list does not fit its event buffer.
-
 ### Losing PostgreSQL's machine
 
 [ha.sh](ha.sh) replaces the test hub's PostgreSQL by three, on three machines, under [Patroni](https://patroni.readthedocs.io): the hub (n1), the load machine (n2, a copy that never becomes the primary) and a third machine as strong as the hub (n3). The bridge reaches the primary through HAProxy, and the three talk over a private WireGuard network: open UDP port 51820 between them if the provider filters it.

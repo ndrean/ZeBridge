@@ -75,10 +75,8 @@ invites)
 tenants)
   T=${2:?how many} D=${3:-2}   # devices in each
   # NATS sets aside each tenant's caps in advance, 256 MiB by default: 500 GiB for 2,000. These two and the leaves'
-  # copy of its manifests (64, fixed) make 88 MiB: 172 GiB. BASE_BUF: up to 0.3.13, the bridge
-  # writes the sweeper's list of tenants, every one, in one event, and stops when it does not fit
-  # (about 680 names of 9 letters in 8 KB, 2,700 in 32 KB).
-  setting CDC_MAX_BYTES 16777216; setting READINGS_MAX_BYTES 8388608; setting BASE_BUF 15
+  # copy of its manifests (64, fixed) make 88 MiB: 172 GiB.
+  setting CDC_MAX_BYTES 16777216; setting READINGS_MAX_BYTES 8388608
   on "$dc up -d bridge 2>&1 | tail -1"
   echo "INSERT INTO storm_items (id, tenant_id, note) SELECT format('ramp-%s-%s', lpad(t::text, 4, '0'), i), 'ramp-' || lpad(t::text, 4, '0'), 'n' || i
     FROM generate_series(0, $T - 1) AS t, generate_series(1, 10) AS i ON CONFLICT (id) DO NOTHING" | sql
