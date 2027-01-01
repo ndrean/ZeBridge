@@ -1,3 +1,7 @@
+## 0.3.15
+
+- While NATS elects a new leader, it answers nobody for a moment. An idle device took that silence for a lost consumer and made another one, just when NATS was busiest. It now asks again, after 5 to 10 seconds, and makes another only when NATS says the first is gone, or stays silent three times in a row.
+
 ## 0.3.14
 
 - A write made on the device is on its disk when `mutate` returns: a power cut right after can no longer lose it (on iOS and macOS, a full flush of the drive's cache). Rows received from the hub are written as before, and sent again if lost.
