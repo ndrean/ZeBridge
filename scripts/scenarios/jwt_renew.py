@@ -44,7 +44,7 @@ import uuid
 
 import nkeys
 import zb
-from multi_bridge import BRIDGE, NATS_URL, lib, start_stack, take, wait_log
+from own_nats import BRIDGE, NATS_URL, lib, start_stack, take, wait_log
 
 T, PUB, SLOT, PORT = "jr_t", "zb_jr", "zb_jr", 9096
 BRIDGE_URL = f"http://127.0.0.1:{PORT}"
