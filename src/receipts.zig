@@ -298,48 +298,69 @@ fn resetIfPipelined(conn: ?*c.PGconn) void {
     if (c.PQpipelineStatus(conn) != c.PQ_PIPELINE_OFF) c.PQreset(conn);
 }
 
-/// The single path's first exchange: BEGIN, the lock, the lookup (which opens the guard
-/// when enabled) and SAVEPOINT zb_write in one pipeline round. The lock and the guard come
-/// before the savepoint, so rolling back to it keeps both. An unclaimed write rolls it all
-/// back. On success the transaction is open, out of pipeline mode. Any failure is the
-/// receipts' (the caller rolls back and retries).
-pub fn beginClaim(a: std.mem.Allocator, conn: ?*c.PGconn, principal: [:0]const u8, id: [:0]const u8, route: []const u8, payload: []const u8) !Claim {
-    if (c.PQenterPipelineMode(conn) != 1) return error.ReceiptInfrastructure;
-    errdefer resetIfPipelined(conn);
-    const values = [_]?[*]const u8{ principal.ptr, id.ptr, route.ptr, payload.ptr };
-    const lengths = [_]c_int{ 0, 0, @intCast(route.len), @intCast(payload.len) };
-    const formats = [_]c_int{ 0, 0, 1, 1 };
-    const lock_values = [_]?[*:0]const u8{ principal.ptr, id.ptr };
-    const sent = c.PQsendQueryParams(conn, "BEGIN", 0, null, null, null, null, 0) == 1 and
-        c.PQsendQueryParams(conn, lock_sql, 2, null, &lock_values, null, null, 0) == 1 and
-        c.PQsendQueryParams(conn, claim_sql, 4, null, @ptrCast(&values), &lengths, &formats, 0) == 1 and
-        c.PQsendQueryParams(conn, "SAVEPOINT zb_write", 0, null, null, null, null, 0) == 1 and
-        c.PQpipelineSync(conn) == 1;
-    if (!sent) return error.ReceiptInfrastructure;
-    var failed_at: usize = 0;
-    const rs = try collect(a, conn, 4, &failed_at);
-    defer clearAll(rs);
-    try leave(conn);
-    if (failed_at != 4) return error.ReceiptInfrastructure;
-    return readClaim(a, rs[2]);
-}
+/// The GC floor under the shared floor lock (see `MutationListener.readGcFloor`).
+pub const gc_floor_sql = "SELECT public.zebridge_gc_floor_acquire()";
+const incarnation_sql = "SELECT tbl, incarnation, live FROM zebridge_private.lock_incarnations(ARRAY[$1::text])";
 
-pub fn beginOrderedClaim(a: std.mem.Allocator, conn: ?*c.PGconn, principal: [:0]const u8, id: [:0]const u8, route: []const u8, payload: []const u8, predecessor: ?[:0]const u8, publication: [:0]const u8) !Claim {
+/// What the first exchange answers. `floor` and `incarnation` are results, good or failed:
+/// the caller reads them once the claim says the write is to run.
+pub const Begun = struct {
+    claim: Claim,
+    results: []?*c.PGresult,
+    floor: ?*c.PGresult,
+    /// null when the write names no incarnation.
+    incarnation: ?*c.PGresult,
+
+    pub fn deinit(self: *Begun) void {
+        clearAll(self.results);
+    }
+};
+
+/// The single path's first exchange, in one pipeline round: BEGIN, the lock, the lookup (which
+/// opens the guard when enabled), SAVEPOINT zb_write, the GC floor and, for a write that names an
+/// incarnation (`stamped_table`), its lock. The receipt's lock and the guard come before the
+/// savepoint, so rolling back to it keeps both. A floor or an incarnation that failed is rolled
+/// back to it here: a write that already committed is answered from its receipt even then. On
+/// success the transaction is open, out of pipeline mode. Any failure is the receipts' (the
+/// caller rolls back and retries).
+pub fn begin(
+    a: std.mem.Allocator,
+    conn: ?*c.PGconn,
+    principal: [:0]const u8,
+    id: [:0]const u8,
+    route: []const u8,
+    payload: []const u8,
+    ordered: ?struct { predecessor: ?[:0]const u8, publication: [:0]const u8 },
+    stamped_table: ?[:0]const u8,
+) !Begun {
     if (c.PQenterPipelineMode(conn) != 1) return error.ReceiptInfrastructure;
     errdefer resetIfPipelined(conn);
     const lock_values = [_]?[*:0]const u8{ principal.ptr, id.ptr };
-    const sent = c.PQsendQueryParams(conn, "BEGIN", 0, null, null, null, null, 0) == 1 and
-        c.PQsendQueryParams(conn, lock_sql, 2, null, &lock_values, null, null, 0) == 1 and
-        try sendOrderedClaims(a, conn, &.{principal}, &.{id}, &.{route}, &.{payload}, &.{true}, &.{predecessor}, publication) and
-        c.PQsendQueryParams(conn, "SAVEPOINT zb_write", 0, null, null, null, null, 0) == 1 and
-        c.PQpipelineSync(conn) == 1;
-    if (!sent) return error.ReceiptInfrastructure;
+    var sent = c.PQsendQueryParams(conn, "BEGIN", 0, null, null, null, null, 0) == 1 and
+        c.PQsendQueryParams(conn, lock_sql, 2, null, &lock_values, null, null, 0) == 1;
+    if (ordered) |o| {
+        sent = sent and try sendOrderedClaims(a, conn, &.{principal}, &.{id}, &.{route}, &.{payload}, &.{true}, &.{o.predecessor}, o.publication);
+    } else {
+        const values = [_]?[*]const u8{ principal.ptr, id.ptr, route.ptr, payload.ptr };
+        const lengths = [_]c_int{ 0, 0, @intCast(route.len), @intCast(payload.len) };
+        const formats = [_]c_int{ 0, 0, 1, 1 };
+        sent = sent and c.PQsendQueryParams(conn, claim_sql, 4, null, @ptrCast(&values), &lengths, &formats, 0) == 1;
+    }
+    sent = sent and c.PQsendQueryParams(conn, "SAVEPOINT zb_write", 0, null, null, null, null, 0) == 1 and
+        c.PQsendQueryParams(conn, gc_floor_sql, 0, null, null, null, null, 0) == 1;
+    if (stamped_table) |t| {
+        const values = [_]?[*:0]const u8{t.ptr};
+        sent = sent and c.PQsendQueryParams(conn, incarnation_sql, 1, null, &values, null, null, 0) == 1;
+    }
+    if (!sent or c.PQpipelineSync(conn) != 1) return error.ReceiptInfrastructure;
+    const n: usize = if (stamped_table != null) 6 else 5;
     var failed_at: usize = 0;
-    const rs = try collect(a, conn, 4, &failed_at);
-    defer clearAll(rs);
+    const rs = try collect(a, conn, n, &failed_at);
+    errdefer clearAll(rs);
     try leave(conn);
-    if (failed_at != 4) return error.ReceiptInfrastructure;
-    return readClaim(a, rs[2]);
+    if (failed_at < 4) return error.ReceiptInfrastructure;
+    if (failed_at < n) exec(conn, "ROLLBACK TO SAVEPOINT zb_write", null) catch return error.ReceiptInfrastructure;
+    return .{ .claim = try readClaim(a, rs[2]), .results = rs, .floor = rs[4], .incarnation = if (n == 6) rs[5] else null };
 }
 
 /// The single path's last exchange: the receipt (and close_guard when enabled), the
