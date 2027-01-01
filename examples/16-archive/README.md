@@ -39,7 +39,7 @@ Build the fetcher from the repository root:
 zig build readings-fetch -Doptimize=ReleaseFast
 ```
 
-The bridge creates `READINGS_<tenant>` and the `time_manifests` bucket when the tenant is registered. Create the S3 bucket separately. Mint an archiver credential and a responder credential for the tenant; see [deployment](../../DEPLOYMENT.md).
+The bridge creates `READINGS_<tenant>` when the tenant is declared to have sensors (`INSERT INTO zebridge_user_tenants (principal, tenant_id) VALUES ('zb_sensors', 'acme');`), and the `time_manifests` bucket at boot. Create the S3 bucket separately. Mint an archiver credential and a responder credential for the tenant; see [deployment](../../DEPLOYMENT.md).
 
 Set the connection details and start both processes:
 
