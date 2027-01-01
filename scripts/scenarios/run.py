@@ -156,8 +156,8 @@ GROUPS = {
         "pg_distance": ("none", "PostgreSQL 30 ms away (netem.py): how many round trips the replication loop, and every tenant's rows behind it, waits for each access opened or closed, column added, and first row of a tenant nobody is mapped to; private stack"),
         "enroll_pool": ("none", "/enroll and /renew on pooled writer connections: one connection for sequential renewals, at most 32 for a burst and none after a minute; a killed connection is not an error; revoked, purged, unmapped and unknown keys refused at the next request; a lock held too long is a 503 that leaves the invite unspent, not a 403; one code redeemed once by a burst; fewer permits under an old writer limit of 20; disposable PostgreSQL database and NATS"),
         "many_tenants": ("none", "600 tenants on 4 KB events: the bridge stays up and starts again, a new tenant costs no question about the others, a principal in too many is named, a readings stream lost with NATS away is made again; private stack"),
-        "producer_quiet": ("none", "the snapshot producer asks once per table which tenants changed: quiet tenants cost no round trip to a PostgreSQL 29 ms away, and every kind of change (a row, a lost manifest or object, a pruned stream, a reseed, a column, the open tenant, a TRUNCATE, a policy that hides rows) still reaches the tenants it concerns", []),
-        "producer_watch": ("none", "between two rounds the snapshot producer reads every stream from one list (308 streams, two pages), asks about none by itself, and still cuts again for the tenant whose stream was pruned past its cut", []),
+        "producer_quiet": ("none", "the snapshot producer asks once per table which tenants changed: quiet tenants cost no round trip to a PostgreSQL 29 ms away, and every kind of change (a row, a lost manifest or object, a pruned stream, a reseed, a column, the open tenant, a TRUNCATE, a policy that hides rows) still reaches the tenants it concerns"),
+        "producer_watch": ("none", "between two rounds the snapshot producer reads every stream from one list (308 streams, two pages), asks about none by itself, and still cuts again for the tenant whose stream was pruned past its cut"),
         "consumer_limit": ("none", "a snapshot stream at NATS's consumer limit: libzb and zb-client-ts ask a handful of times, leave a handful of consumers, and seed once there is room; private stack"),
         "leaf_fence": ("none", "a fence taken from a seeding leaf's chain, by libzb and zb-client-ts; a leaf whose objects are missing or whose manifest is stale sends the client to the hub's chain; private hub and leaf"),
         "delta_revalidate": ("none", "a reconnecting client checks the manifest it applies, not only the one it chose: a base published in between is refused and the CDC replayed (libzb, zb-client-ts); a bare nats-server"),
@@ -170,7 +170,7 @@ GROUPS = {
         "ingress_arrival": ("none", "ordered successor arrives before admission-refused parent; immutable resend releases it; single-lane rate-limit control; disposable stack"),
         "ingress_release": ("none", "ordered park/release across restart, duplicate window, batch rollback, rejected parent and unknown predecessor; --fault-bridge additionally tests commit-before-verdict crash"),
         "ingress_affinity": ("none", "the ingress dispatcher under a held lane: one client's chain fills its lane past the queue while an unrelated client commits elsewhere; a hold longer than the ack wait redelivers nothing; a clean stop with full queues and a kill -9 with queued writes both apply everything exactly once; disposable stack, 4 lanes"),
-        "ingress_refused": ("none", "PostgreSQL 50 ms away, 200 writes waiting: two refused ones (at once, or only at COMMIT) do not slow the 198 others, which stay in order and are written once; a write alone takes under four round trips", []),
+        "ingress_refused": ("none", "PostgreSQL 50 ms away, 200 writes waiting: two refused ones (at once, or only at COMMIT) do not slow the 198 others, which stay in order and are written once; a write alone takes under four round trips"),
         "ingress_ack_limit": ("none", "the mutation durable's explicit max_ack_pending 2048: created with it; an existing durable at the old default 1000, with unacked and undelivered writes, raised in place (same durable, other settings unchanged, every write settled once); a restart changes nothing; another value or a refused update stops the boot (exit 1) and leaves the durable as it was; disposable stack, 2 lanes"),
         "ratelimit":     ("bridge", "the ingress rate limit: bob floods 200 writes, the excess is served at the rate (NAK'd and redelivered, one verdict each), alice in another tenant is answered within 2 s during the flood, libzb holds its outbox and loses nothing; starts its own probe with the limit set, so it OWNS the only bridge (§10fk)"),
         "sizing":        ("bridge", "BASE_BUF / ring sizing refusals"),
@@ -338,6 +338,10 @@ def env_for(role: str) -> dict:
 
 
 def main() -> int:
+    # now, not at the malformed entry: one ended a battery two hours in, 66 scenarios not run
+    bad = [f"{g}/{n}" for g, d in GROUPS.items() for n, v in d.items() if len(v) != 2]
+    if bad:
+        sys.exit(f"GROUPS: not (role, note): {', '.join(bad)}")
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("group", nargs="?", choices=[*GROUPS, "all"], default="offline")
     ap.add_argument("-k", action="append", default=[], help="only scenarios whose name contains this")
