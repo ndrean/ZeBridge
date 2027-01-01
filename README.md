@@ -505,7 +505,7 @@ Each figure is one run on the hardware named, not a capacity guarantee.
 
 | Ingress lanes | Ceiling, same machine | Held, verdict median / p99 | Ceiling, 30 ms away | Held, verdict median / p99 |
 | ------------- | --------------------- | -------------------------- | ------------------- | -------------------------- |
-| 1             | 3,300 writes/s        | 2,000/s, 6 / 11 ms         | 1,400 writes/s      | 1,000/s, 222 / 676 ms      |
+| 1             | 3,300 writes/s        | (being measured again)     | 1,400 writes/s      | 1,000/s, 222 / 676 ms      |
 | 4             | 12,400 writes/s       | 12,000/s, 81 / 179 ms      | 5,600 writes/s      | 4,000/s, 261 / 566 ms      |
 | 8             | 17,200 writes/s       | 16,000/s, 65 / 231 ms      | 7,400 writes/s      | 4,000/s, 215 / 334 ms      |
 
