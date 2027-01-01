@@ -547,6 +547,22 @@ class Suite:
         self.check('candidate scan does not steal another publication work',self.w.run("SELECT count(*) FROM zebridge_private.parked_mutations_ready('other_pub',256)")=='0')
         self.balanced('candidate scanning changes no quota')
         self.reset()
+        # What a crash leaves (2027-01-01, a rented hub): thousands of chains parked behind writes answered since. The full
+        # check ran on every parked row, 45 s for 67,000, for 256 released, and a lane's writes waited behind it.
+        # 18,000 rows here: 5 s before, and now the check runs on the 300 heads only.
+        self.db.run("""BEGIN;
+            INSERT INTO zebridge_private.mutation_parked(principal,message_id,id_month,predecessor,route,payload,headers,fingerprint,charged_bytes)
+            SELECT w, id, zebridge_private.receipt_month(id), pred, r, 'body', '{}', sha256(int4send(octet_length(r))||r||'body'::bytea), 1
+            FROM generate_series(1,300) c, generate_series(1,60) n, LATERAL (SELECT 'crowd'||c AS w, '%s-crowd'||n||'-v' AS id,
+                 '%s-crowd'||(n-1)||'-v' AS pred, convert_to('mutation.crowd'||c||'.gate_scope.insert','UTF8') AS r) x;
+            INSERT INTO zebridge_private.receipts(principal,message_id,id_month,fingerprint,outcome)
+            SELECT 'crowd'||c, id, zebridge_private.receipt_month(id), sha256('x'), '{"status":"accepted"}' FROM generate_series(1,300) c, (SELECT '%s-crowd0-v' AS id) x;
+            """ % ((f'zb1-t{self.clock}-INSERT-client-tab-k1',)*3))
+        t=time.monotonic()
+        depths=self.db.run("SELECT string_agg(DISTINCT split_part(message_id,'-',7),','), count(*) FROM zebridge_private.parked_mutations_ready('gate_pub',256)")
+        took=time.monotonic()-t
+        self.check(f'a crowd of parked chains is searched from its heads ({took:.2f}s, {depths})',took<2 and depths=='crowd1|256')
+        self.db.run('ROLLBACK;')
 
     def batch_and_cycles(self):
         parent,child = self.mid('batch_parent'),self.mid('batch_child')

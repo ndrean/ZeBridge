@@ -2046,26 +2046,43 @@ $$;
 -- Scope to this bridge's publication, and don't let permanently absent predecessors
 -- occupy the bounded candidate window ahead of ready work. The sweep also handles
 -- own expiry and exhausted execution budgets without waiting for the predecessor.
+-- The queue can hold every write a crash left behind, and a lane waits for this answer:
+--   heads   a write whose predecessor is itself parked can only wait, so the full check
+--           (ordered_mutation_state) is for the others; two that name each other are heads too;
+--   picked  the walk down the chains goes level by level and stops at p_limit rows;
+--   OFFSET 0 keeps each step of it an index lookup.
 CREATE OR REPLACE FUNCTION zebridge_private.parked_mutations_ready(p_publication text, p_limit integer DEFAULT 256)
 RETURNS TABLE(principal text, message_id text, route bytea, payload bytea, headers jsonb)
 LANGUAGE sql SECURITY DEFINER SET jit = off SET search_path = pg_catalog AS $$
-    WITH RECURSIVE candidates AS (
-        SELECT p.principal,p.message_id,p.id_month,1 AS depth FROM zebridge_private.mutation_parked p
+    WITH RECURSIVE published AS MATERIALIZED (
+        SELECT t.tablename::text AS name FROM pg_publication_tables t WHERE t.pubname=p_publication AND t.schemaname='public'
+    ), heads AS MATERIALIZED (
+        SELECT p.* FROM zebridge_private.mutation_parked p
+        WHERE NOT EXISTS (SELECT 1 FROM zebridge_private.mutation_parked q WHERE q.principal=p.principal
+                          AND q.message_id=p.predecessor AND q.predecessor<>p.message_id)
+    ), first AS (
+        SELECT p.principal,p.message_id,p.id_month,p.parked_at FROM zebridge_private.mutation_parked p
         CROSS JOIN zebridge_private.receipt_policy pol CROSS JOIN zebridge_private.mutation_park_policy budget
-        WHERE zebridge_private.receipt_created_ms(p.message_id)<pol.min_accepted_ms OR p.attempts>=budget.max_attempts
-          OR (EXISTS (SELECT 1 FROM pg_publication_tables t WHERE t.pubname=p_publication AND t.schemaname='public'
-                      AND t.tablename=split_part(convert_from(p.route,'UTF8'),'.',-2))
-              AND (SELECT status FROM zebridge_private.ordered_mutation_state(p.principal,p.message_id,p.route,p.payload,p.predecessor))
-                  IN ('ready','predecessor_unknown','invalid_predecessor','duplicate','expired'))
+        WHERE p.attempts>=budget.max_attempts OR zebridge_private.receipt_created_ms(p.message_id)<pol.min_accepted_ms
+        UNION
+        SELECT p.principal,p.message_id,p.id_month,p.parked_at FROM heads p
+        WHERE split_part(convert_from(p.route,'UTF8'),'.',-2) IN (SELECT name FROM published)
+          AND (SELECT status FROM zebridge_private.ordered_mutation_state(p.principal,p.message_id,p.route,p.payload,p.predecessor))
+              IN ('ready','predecessor_unknown','invalid_predecessor','duplicate','expired')
+        ORDER BY parked_at,principal,message_id LIMIT greatest(0,least(p_limit,256))
+    ), candidates AS (
+        SELECT f.principal,f.message_id,f.id_month,1 AS depth FROM first f
         UNION ALL
-        SELECT p.principal,p.message_id,p.id_month,c.depth+1 FROM zebridge_private.mutation_parked p JOIN candidates c
-          ON p.principal=c.principal AND p.predecessor=c.message_id
-        WHERE c.depth<256 AND EXISTS (SELECT 1 FROM pg_publication_tables t WHERE t.pubname=p_publication AND t.schemaname='public'
-                      AND t.tablename=split_part(convert_from(p.route,'UTF8'),'.',-2))
-    ), ranked AS (SELECT principal,message_id,id_month,min(depth) AS depth FROM candidates GROUP BY principal,message_id,id_month)
+        SELECT n.principal,n.message_id,n.id_month,c.depth+1 FROM candidates c CROSS JOIN LATERAL (
+            SELECT p.principal,p.message_id,p.id_month FROM zebridge_private.mutation_parked p
+            WHERE p.principal=c.principal AND p.predecessor=c.message_id
+              AND split_part(convert_from(p.route,'UTF8'),'.',-2) IN (SELECT name FROM published) OFFSET 0) n
+        WHERE c.depth<256
+    ), picked AS (SELECT * FROM candidates LIMIT greatest(0,least(p_limit,256))
+    ), ranked AS (SELECT principal,message_id,id_month,min(depth) AS depth FROM picked GROUP BY principal,message_id,id_month)
     SELECT p.principal,p.message_id,p.route,p.payload,p.headers FROM ranked c
       JOIN zebridge_private.mutation_parked p USING(principal,message_id,id_month)
-    ORDER BY c.depth,p.parked_at,p.principal,p.message_id LIMIT greatest(0,least(p_limit,256))
+    ORDER BY c.depth,p.parked_at,p.principal,p.message_id
 $$;
 
 CREATE OR REPLACE FUNCTION zebridge_private.pending_park_verdicts(p_publication text)
