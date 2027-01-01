@@ -8281,7 +8281,9 @@ fn reserveOutboxLocked(st: *storage.Storage, a: std.mem.Allocator, now_ms: i64) 
     }
     // A backwards wall-clock adjustment cannot park a reservation indefinitely.
     _ = try st.query(a, "UPDATE _zebridge_outbox SET retry_at = ? WHERE retry_at > ?", &.{ .{ .integer = now_ms + 61_000 }, .{ .integer = now_ms + 61_000 } });
-    return try st.query(a, "SELECT msg_id, subject, payload, tbl, row_id, before, published, attempts FROM _zebridge_outbox WHERE retry_at > 0 AND retry_at <= ? ORDER BY retry_at, attempts, created_at, msg_id LIMIT " ++ outbox_window_text, &.{.{ .integer = now_ms }});
+    // In the order they were made: a reconnection makes them all due at once, and a write sent before
+    // the one it names waits in PostgreSQL, released one at a time. All of them fit in one pass.
+    return try st.query(a, "SELECT msg_id, subject, payload, tbl, row_id, before, published, attempts FROM _zebridge_outbox WHERE retry_at > 0 AND retry_at <= ? ORDER BY retry_at, created_at, msg_id LIMIT " ++ outbox_window_text, &.{.{ .integer = now_ms }});
 }
 
 /// One required string from grammar.json, by path. The error names the key, because
@@ -10214,6 +10216,12 @@ test "outbox window: reservations survive reopening and only definitive removal 
     const retry = try reserveOutbox(&st, a, 1003);
     try std.testing.expectEqual(@as(usize, 2), retry.len); // id<window> is still reserved, unsent
     try std.testing.expectEqualStrings("id7", retry[0][0].text);
+    // A reconnection: the older write was tried more often than the newer, and still goes first.
+    _ = try st.query(a, "UPDATE _zebridge_outbox SET retry_at=1, attempts=CASE WHEN msg_id='id1' THEN 3 ELSE 0 END WHERE retry_at>0", &.{});
+    const again = try reserveOutbox(&st, a, 1004);
+    try std.testing.expectEqual(outbox_window, again.len);
+    try std.testing.expectEqualStrings("id1", again[0][0].text);
+    try std.testing.expectEqualStrings("id2", again[1][0].text);
 }
 
 test "floorMargin: the oldest waiting write against the GC floor, read again after 10 s, warned once an hour" {
