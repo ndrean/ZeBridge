@@ -18,7 +18,6 @@ import base64
 import json
 import os
 import pathlib
-import shlex
 import subprocess
 import sys
 
@@ -478,11 +477,10 @@ def another_bridge_running() -> bool:
     if processes.returncode != 0:
         return True  # cannot establish that every matching process is admission
     for command in processes.stdout.splitlines():
-        try:
-            args = shlex.split(command)
-        except ValueError:
-            return True
-        if args and "--mutation-ingress" not in args:
+        # Only a program NAMED bridge: a shell whose text mentions the path (somebody building or
+        # listing it) made 11 scenarios refuse to start (2026-12-31).
+        args = command.split()
+        if args and os.path.basename(args[0]) == "bridge" and "--mutation-ingress" not in args:
             return True
     return False
 

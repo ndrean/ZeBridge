@@ -97,7 +97,7 @@ function client(path: string, world: World, opts: { hook?: Hook; others?: string
   const streamCreated = new Map<string, string>(db.prepare('SELECT stream, created FROM _zebridge_stream_seq WHERE created IS NOT NULL').all().map((r) => [String(r.stream), String(r.created)]));
   const passes: number[] = [];
   Object.assign(c, {
-    nc: {}, tenantValue: 'acme', syncedTables, ondemandSet: new Set(), seedInFlight: new Map(),
+    nc: {}, tenantValue: 'acme', syncedTables, ondemandSet: new Set(), seedInFlight: new Map(), streamInfos: new Map(),
     globalSyncState: { seq }, tailGen: new Map(), tailStops: new Map(), tailFilters: new Map(), fenced: new Map(), replacing: new Map(), jointRestored: false,
     streamWork: Promise.resolve(), queuedPass: null, streamsSubscribed: true, restarted: new Set(), failed: new Set(), hubOnly: new Set(),
     applyingByChoice: new Set(), healedRoutes: new Set(), streamCreated, streamBornEmpty: new Set(), fkHeld: [], hlcFloor: '', frontiers: new Map(), frontierGated: 0,
@@ -896,7 +896,7 @@ for (const inPass of [false, true]) {
       consumers: { add: async () => { added++; return { name: 'x', num_pending: 0 }; } },
     });
     t.c.transport.deliverPolicy = { byStartSequence: 'by_start_sequence', all: 'all' };
-    t.c.transport.jetstream = () => ({ consumers: { get: async () => ({ consume: async () => ({ [Symbol.asyncIterator]() { return this; }, next: () => new Promise(() => {}), stop() {} }) }) } });
+    t.c.transport.jetstream = () => ({ consumers: { getConsumerFromInfo: () => ({ consume: async () => ({ [Symbol.asyncIterator]() { return this; }, next: () => new Promise(() => {}), stop() {} }) }) } });
     t.c.subscribeStreamsOnce = (ZeBridge.prototype as any).subscribeStreamsOnce;
     const done = t.c.subscribeStreamsOnce().then(async () => { for (const stream of [...t.c.tailStops.keys()]) await t.c.stopTail(stream); });
     return { opened: () => added, done };

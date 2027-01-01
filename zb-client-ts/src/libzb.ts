@@ -416,6 +416,24 @@ const WRITE_TIMEOUT_MS = 10_000;
 /// (libzb `reconnect_spread_ms`).
 const RECONNECT_SPREAD_MS = 10_000;
 
+/// An idle tail asks NATS about its consumer this often (libzb `tail_watch_ms`).
+const TAIL_WATCH_MS = 25_000;
+/// A check NATS did not answer: asked again after this, and up to as much again at random; at the last one
+/// in a row the consumer counts as gone (libzb `silent_recheck_ms`, `silent_checks_max`).
+const SILENT_RECHECK_MS = 5_000;
+const SILENT_CHECKS_MAX = 3;
+
+/// Did the server SAY that it does not know the consumer, or its stream? Anything else (a timeout, no
+/// responder, no leader) says nothing about it.
+export function saysGone(err: unknown): boolean {
+  const code = (err as { code?: unknown } | null)?.code;
+  return code === 10014 || code === 10059;
+}
+
+/// One answer to `STREAM.INFO` serves the questions asked within this time: opening or re-syncing asked up to
+/// three times per stream and twice per table, all at once (libzb shares one per pass, `streamFacts`).
+const STREAM_FACTS_MS = 2_000;
+
 /// Watch a KV bucket through a plain pull consumer instead of `kv.watch()` — the
 /// ordered-push consumer `kv.watch()` uses leaks a consumer per reset under this
 /// server's grant set (NOTES.md §1.14). Same semantics the callers rely on:
@@ -433,7 +451,7 @@ async function watchBucket(
     filter_subject: `${prefix}${filterKey}`,
     ack_policy: 'none',
   });
-  const consumer = await js.consumers.get(stream, ci.name);
+  const consumer = js.consumers.getConsumerFromInfo(ci);
   const iter = await consumer.consume();
   const entries = (async function* () {
     for await (const m of iter) {
@@ -4060,7 +4078,7 @@ export class ZeBridge {
     if (!GEN || !this.nc) return [];
     try {
       const stored = this.globalSyncState.seq[stream] ?? 0;
-      const info = await jsm.streams.info(stream);
+      const info = await this.streamFacts(jsm, stream);
       const created = String((info as { created?: unknown }).created ?? '');
       const whys: string[] = [];
       const deps: { table: string; man: any; watermark: string | null; src: JetStreamOpts | undefined }[] = [];
@@ -4166,6 +4184,19 @@ export class ZeBridge {
       run.lend = () => { void go(); };
       void this.changeStreams(go);
     });
+  }
+
+  /// `STREAM.INFO`, one answer for the questions of the same moment (`STREAM_FACTS_MS`). A proof that
+  /// must be fresh asks itself: a fence's commit (`routeFacts`, which replaces the shared answer), a
+  /// reconciliation's targets, a jump that may be a hole.
+  private streamInfos = new Map<string, { at: number; info: Promise<any> }>();
+  private streamFacts(jsm: any, stream: string): Promise<any> {
+    const held = this.streamInfos.get(stream);
+    if (held && performance.now() - held.at < STREAM_FACTS_MS) return held.info;
+    const mine = { at: performance.now(), info: Promise.resolve(jsm.streams.info(stream)) };
+    this.streamInfos.set(stream, mine);
+    mine.info.catch(() => { if (this.streamInfos.get(stream) === mine) this.streamInfos.delete(stream); });
+    return mine.info;
   }
 
   /// §10ja: is a jump in stream sequence past `pos` a hole? Only if the stream no longer
@@ -4305,7 +4336,7 @@ export class ZeBridge {
       if (!this.applyingByChoice.has(table)) return true;
       const route = this.cdcStreamForTenant(tenantForTable);
       let created = '';
-      try { created = String(((await (await this.transport.jetstreamManager(this.nc!, this.jsOpts())).streams.info(route)) as { created?: unknown }).created ?? ''); } catch { /* unknown: not compared */ }
+      try { created = String(((await this.streamFacts(await this.transport.jetstreamManager(this.nc!, this.jsOpts()), route)) as { created?: unknown }).created ?? ''); } catch { /* unknown: not compared */ }
       const same = man?.cdc_stream === route && (!man.cdc_stream_created || !created || man.cdc_stream_created === created);
       const cut = same && typeof man.cutoff_seq === 'number' ? man.cutoff_seq : null;
       const e = deltaEligible({ manifest: man, watermark: wm, stored: this.globalSyncState.seq[route] ?? 0, cut });
@@ -4993,7 +5024,7 @@ export class ZeBridge {
       if (typeof man.cutoff_seq === 'number' && man.cutoff_seq >= 0 && man.cdc_stream) {
         try {
           const jsm = await this.transport.jetstreamManager(this.nc!, this.jsOpts());
-          const [info, rewritten] = await Promise.all([jsm.streams.info(man.cdc_stream), this.cutRewritten(jsm, man.cdc_stream, man.cutoff_seq, man.cutoff_id)]);
+          const [info, rewritten] = await Promise.all([this.streamFacts(jsm, man.cdc_stream), this.cutRewritten(jsm, man.cdc_stream, man.cutoff_seq, man.cutoff_id)]);
           const st = info.state;
           const first = st.first_seq;
           ownLast = st.last_seq;
@@ -5035,7 +5066,7 @@ export class ZeBridge {
         try {
           await this.fault('shared_lookup');
           const jsm = await this.transport.jetstreamManager(this.nc!, this.jsOpts());
-          const [info, rewritten] = await Promise.all([jsm.streams.info(man.shared_cdc_stream), this.cutRewritten(jsm, man.shared_cdc_stream, man.shared_cutoff_seq, man.shared_cutoff_id)]);
+          const [info, rewritten] = await Promise.all([this.streamFacts(jsm, man.shared_cdc_stream), this.cutRewritten(jsm, man.shared_cdc_stream, man.shared_cutoff_seq, man.shared_cutoff_id)]);
           const nowCreated = String((info as { created?: unknown }).created ?? '');
           if (!(man.shared_cdc_stream_created && nowCreated && man.shared_cdc_stream_created !== nowCreated)) {
             if (man.shared_cutoff_seq + 1 < info.state.first_seq) {
@@ -5145,7 +5176,8 @@ export class ZeBridge {
       const jsm = await this.transport.jetstreamManager(this.nc!, this.jsOpts());
       for (const x of new Set(streams)) {
         try {
-          const info: any = await jsm.streams.info(x);
+          this.streamInfos.delete(x); // fresh, and what the next question is answered with
+          const info: any = await this.streamFacts(jsm, x);
           now.set(x, { created: String(info.created ?? ''), firstSeq: info.state.first_seq });
         } catch { now.set(x, null); }
       }
@@ -5317,6 +5349,13 @@ export class ZeBridge {
     try {
       js = this.transport.jetstream(this.nc, this.jsOpts());
       jsm = await this.transport.jetstreamManager(this.nc, this.jsOpts());
+      // The pass starts from the server's answers. The first one decides whether there is a pass at all: one
+      // that could not ask about gaps must not go on to open tails. A stream refused or not there is an answer.
+      this.streamInfos.clear();
+      const [first] = this.cdcStreams();
+      if (first) await this.streamFacts(jsm, first).catch((e: any) => {
+        if (typeof e?.code !== 'number' && !/permission/i.test(String(e))) throw e;
+      });
     } catch (e) {
       this.appendLog('SYS', `subscribeStreams: connection unavailable (${e}) — the next reconnect retries`, 'WARNING');
       return;
@@ -5328,7 +5367,7 @@ export class ZeBridge {
     try {
       const streamGaps: Record<string, { firstSeq: number; stored: number; lastSeq: number; bornEmpty?: boolean }> = {};
       for (const streamName of this.cdcStreams()) {
-        const info = await jsm.streams.info(streamName);
+        const info = await this.streamFacts(jsm, streamName);
         streamGaps[streamName] = {
           firstSeq: info.state.first_seq,
           lastSeq: info.state.last_seq,   // a position beyond it = the stream restarted (lost slot, NOTES §10bm)
@@ -5582,7 +5621,7 @@ export class ZeBridge {
           // the seed covered. Cheap (retention is short), and never lossy.
           const floor = seedFloors.length
             ? Math.min(...seedFloors)
-            : (seeded.length ? 0 : ((await jsm.streams.info(streamName))?.state?.last_seq ?? 0));
+            : (seeded.length ? 0 : ((await this.streamFacts(jsm, streamName))?.state?.last_seq ?? 0));
           const stored0 = this.globalSyncState.seq[streamName] ?? 0;
           // §10ei, §10go, §10lw: where the position goes is core.streamResume, from what
           // each chain PROVED on this stream — a table's own cut when this is its route,
@@ -5609,7 +5648,7 @@ export class ZeBridge {
             }
           }
           let firstSeq = 0;
-          try { firstSeq = (await jsm.streams.info(streamName))?.state?.first_seq ?? 0; } catch { /* keep the position */ }
+          try { firstSeq = (await this.streamFacts(jsm, streamName))?.state?.first_seq ?? 0; } catch { /* keep the position */ }
           // A stream no seeded table depends on takes the tail: the quiet-stream case.
           const decided = cuts.length && seeded.length ? streamResume(stored0, firstSeq, cuts) : { to: stored0 > 0 ? stored0 : floor, blocked: false };
           // A table reseeded in this pass now holds the chain's state as of its cut on this
@@ -5723,7 +5762,7 @@ export class ZeBridge {
           // a state file per device as it acknowledges (OPERATIONS "Consumers per stream").
           mem_storage: true,
         });
-        const consumer = await js.consumers.get(streamName, ci.name);
+        const consumer = js.consumers.getConsumerFromInfo(ci); // `get` would ask for what `add` just answered
         const setupMs = Math.round(performance.now() - setupStart);
         // ZB_MEASURE: a tail opening at or past its target has nothing to catch up.
         this.measure.positions(this.globalSyncState.seq);
@@ -5808,7 +5847,7 @@ export class ZeBridge {
                 mem_storage: true,
               });
               curName = ci2.name;
-              const consumer2 = await js.consumers.get(streamName, ci2.name);
+              const consumer2 = js.consumers.getConsumerFromInfo(ci2);
               curPending = ci2.num_pending ?? null;
               // A hub can lose its last writes with this connection up (behind a leaf only the consumers
               // vanish): a tail at the old position would skip what took the lost sequence numbers. Asked
@@ -5959,9 +5998,20 @@ export class ZeBridge {
           let lastMsgAt = Date.now();
           // The stream's end at the previous idle check: as far as this one may move the position.
           let endSeen = 0;
+          let nextCheckAt = 0;
+          let silent = 0;
           const itRef = curIter;
+          // The server says when it deletes a consumer that has a pull waiting: checked at the next tick, not
+          // at the next watch (libzb's pull ends on the same message).
+          let toldGone = false;
+          void (async () => {
+            for await (const st of itRef.status()) if (st.type === 'consumer_deleted' || st.type === 'consumer_not_found') toldGone = true;
+          })().catch(() => { /* the watch is enough */ });
           idleGuard = setInterval(() => {
-            if (superseded() || idleWork || Date.now() - lastMsgAt < 25_000) return;
+            const now = Date.now();
+            if (superseded() || idleWork || (!toldGone && (now - lastMsgAt < TAIL_WATCH_MS || now < nextCheckAt))) return;
+            toldGone = false;
+            nextCheckAt = now + TAIL_WATCH_MS;
             idleWork = (async () => {
               try {
                 // §10ja: ask the CONSUMER, not the stream. "The stream's last sequence is
@@ -5974,7 +6024,22 @@ export class ZeBridge {
                 const stored = this.globalSyncState.seq[streamName] ?? 0;
                 let pending = -1;
                 let ci: any = null;
-                try { ci = await jsm.consumers.info(streamName, curName); pending = ci?.num_pending ?? 0; } catch { /* gone */ }
+                try {
+                  ci = await jsm.consumers.info(streamName, curName);
+                  pending = ci?.num_pending ?? 0;
+                  silent = 0;
+                } catch (e) {
+                  // Silence is not "gone". During an election nobody answers, and a fleet that took it for
+                  // that created its consumers again while the leader was missing. Not for ever: a consumer
+                  // kept by one member of a cluster stays silent as long as that member is away.
+                  if (saysGone(e)) silent = 0;
+                  else if (++silent < SILENT_CHECKS_MAX) {
+                    const wait = SILENT_RECHECK_MS + Math.floor(Math.random() * SILENT_RECHECK_MS);
+                    nextCheckAt = Date.now() + wait;
+                    this.appendLog('SYS', `${streamName}: NATS did not answer for consumer ${curName} (${e}) — asking again in ${wait} ms`, 'INFO');
+                    return;
+                  }
+                }
                 if (streamName !== this.config.grammar.cdc_streams?.public) await this.fault('idle_check');
                 let lastSeq = 0;
                 let firstSeq = 0;
@@ -5990,7 +6055,7 @@ export class ZeBridge {
                 endSeen = lastSeq;
                 if (superseded()) return;
                 if (pending !== 0) {
-                  this.appendLog('SYS', `${streamName}: consumer idle 25s with ${pending < 0 ? 'no consumer on the server' : `${pending} message(s) waiting`} (stored ${stored}) — deaf; recreating`, 'WARNING');
+                  this.appendLog('SYS', `${streamName}: consumer idle 25s with ${pending < 0 ? (silent ? `no answer about its consumer, ${silent} times` : 'no consumer on the server') : `${pending} message(s) waiting`} (stored ${stored}) — deaf; recreating`, 'WARNING');
                   try { itRef.stop(); } catch { /* already ended */ }
                   return;
                 }
@@ -6036,7 +6101,7 @@ export class ZeBridge {
                 }
               } catch { /* stream info unavailable mid-outage — keep waiting */ }
             })().finally(() => { idleWork = null; });
-          }, 10_000);
+          }, 5_000);
           try {
           for await (const msg of curIter) {
             if (superseded()) {

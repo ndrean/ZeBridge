@@ -448,7 +448,7 @@ async def run_quiet(tmp):
         s.sql(f"INSERT INTO {T} (id, tenant_id, note) VALUES ('after', 't_a', 'after')")
         final = want_of(s, T)
         for name, c in back + online:
-            secs = await until(lambda: c.rows() == final, 15)
+            secs = await until(lambda: c.rows() == final, 5)   # NATS tells them: not at the next idle check, 25 s apart
             check(f"{name}: a row written after the quiet time arrives live ({secs} s)", secs is not None)
             n = c.text().count("rewritten")
             check(f"{name}: the expired message is not taken for a rewrite ({n} time(s))", n == 0)
