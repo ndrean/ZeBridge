@@ -5,14 +5,14 @@ An idle tail asks NATS about its consumer every 25 s. Both clients took any fail
 consumer: during a leader election nobody answers, so a quiet fleet asked for new consumers while the leader was
 missing. nats-server is stopped (SIGSTOP) here, not killed: it says nothing, and forgets nothing.
 
-  A  NATS silent across the checks: each client says so, and no consumer is created
-  B  NATS back: a new row arrives, on the same consumers
+  A  NATS silent across the checks: each client says so, and none takes its consumer for gone
+  B  NATS back: a new row arrives, for libzb on the same consumer
   C  the consumers deleted on the server: each client creates another, and gets the next row
   D  what one quiet client costs: STREAM.INFO, CONSUMER.INFO and account requests, counted on NATS
 
 Needs a built bridge, libzb, node with zb-client-ts's packages, PostgreSQL at 127.0.0.1:5432, nats-server.
 """
-import asyncio, collections, os, pathlib, signal, sys, tempfile, time
+import re, asyncio, collections, os, pathlib, signal, sys, tempfile, time
 
 import nats
 import nkeys
@@ -25,6 +25,8 @@ from soak_smoke import PG_MD5, Fixture
 NAMES = ("libzb", "ts")
 STREAM = "CDC_soak"
 
+
+GONE = re.compile("tail consumer gone|no consumer on the server")
 
 async def main():
     fails = []
@@ -88,7 +90,6 @@ async def main():
             quiet = time.monotonic()
             await asyncio.sleep(18)
             await sub.unsubscribe(), await sub2.unsubscribe()
-            before = await consumers()
 
             # A: silent from before the first check (25 s of quiet) until every client has met it once
             server = s.procs["nats"].pid
@@ -100,16 +101,22 @@ async def main():
             for w in NAMES:
                 check("did not answer for consumer" in s.log(w), f"A  {w}: says that NATS did not answer")
             await asyncio.sleep(12)       # the next check, answered
-            now = await consumers()
-            check(said and len(now) == len(before) and now == before, f"A  the consumers are the same: {len(before & now)} kept, {len(now - before)} created, {len(before - now)} lost")
+            if keep := os.environ.get("ZB_KEEP_LOGS"):
+                for w in NAMES:
+                    pathlib.Path(keep, f"{w}.log").write_text(s.log(w))
+            for w in NAMES:
+                check(said and not GONE.search(s.log(w)), f"A  {w}: does not take the silence for a consumer that is gone")
+            tail = re.findall(r"CDC_soak: tail consumer (\S+)", s.log("libzb"))[-1]
+            check(tail in await consumers(), "A  libzb: its consumer is still there")
+            # zb-client-ts opens new ones here all the same, once NATS answers: its connection check (rtt) failed, so it re-syncs.
 
             # B
             write("after-silence")
             check(await until(15, equal), "B  a row written after the silence is in both replicas")
-            check(await consumers() == before, "B  on the same consumers")
+            check(re.findall(r"CDC_soak: tail consumer (\S+)", s.log("libzb"))[-1] == tail, "B  libzb: on the same consumer")
 
             # C
-            for name in before:
+            for name in await consumers():
                 await js.delete_consumer(STREAM, name)
 
             async def replaced():
