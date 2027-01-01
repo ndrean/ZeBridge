@@ -20,10 +20,13 @@ pub const ConfirmGate = struct {
     head: usize = 0, // the oldest sample
     len: usize = 0,
     released: u64 = 0,
+    opened_ms: i64 = 0, // when the newest sample was made: it takes later offers for one slice of time only
 
     const capacity = 1024;
-    /// Offers this close together share one sample (1024 samples then cover 51 s).
-    const coalesce_ms = 50;
+    /// Offers within one such slice share a sample: 50 ms, more for a hold that 1024 of them would not cover.
+    fn sliceMs(self: *const ConfirmGate) i64 {
+        return @max(50, @divTrunc(self.hold_ms, capacity / 2));
+    }
     const Sample = struct { at_ms: i64, lsn: u64 };
 
     pub fn init(hold_ms: u64) ConfirmGate {
@@ -38,13 +41,17 @@ pub const ConfirmGate = struct {
             const last = &self.samples[(self.head + self.len - 1) % capacity];
             // Close to the newest sample, or no room: move the newest forward. Its time becomes later, so
             // the position it replaces is held a little longer, never less.
-            if (now_ms - last.at_ms < coalesce_ms or self.len == capacity) {
+            // Measured from when the sample was made, not from its last move: under a steady load, offers a few
+            // ms apart moved one sample forward for ever, nothing was confirmed, and the slot passed
+            // max_slot_wal_keep_size and was lost (8,000 writes/s for two minutes, 2027-01-01).
+            if (now_ms - self.opened_ms < self.sliceMs() or self.len == capacity) {
                 last.* = .{ .at_ms = now_ms, .lsn = lsn };
                 return;
             }
         }
         self.samples[(self.head + self.len) % capacity] = .{ .at_ms = now_ms, .lsn = lsn };
         self.len += 1;
+        self.opened_ms = now_ms;
     }
 
     /// Nothing offered so far counts any more: a new replication session starts from the slot.
@@ -101,7 +108,7 @@ test "confirm gate: hold 0 releases at once" {
 test "confirm gate: coalesced and overflowing offers are held from the later time, never less" {
     var g = ConfirmGate.init(1000);
     g.offer(10, 0);
-    g.offer(20, 30); // within coalesce_ms: replaces the sample, now dated 30
+    g.offer(20, 30); // within the same slice: replaces the sample, now dated 30
     try testing.expectEqual(@as(u64, 0), g.release(999));
     try testing.expectEqual(@as(u64, 20), g.release(1030));
 
@@ -116,4 +123,18 @@ test "confirm gate: coalesced and overflowing offers are held from the later tim
     // after `t - 1000` may be released at `t`.
     const at = t - 100;
     try testing.expect(full.release(at) <= @as(u64, @intCast(@divTrunc(at - 1000, 100) + 1)));
+}
+
+test "confirm gate: a steady load is confirmed all along, a hold behind" {
+    for ([_]u64{ 1000, 15_000, 600_000 }) |hold| {
+        var g = ConfirmGate.init(hold);
+        const h: i64 = @intCast(hold);
+        var t: i64 = 1;
+        while (t <= 4 * h) : (t += 7) { // an offer every 7 ms, without a pause; the position is the time
+            g.offer(@intCast(t), t);
+            const released: i64 = @intCast(g.release(t));
+            try testing.expect(released <= @max(0, t - h)); // never early
+            if (t > h + 2 * g.sliceMs()) try testing.expect(released >= t - h - 2 * g.sliceMs()); // never far behind
+        }
+    }
 }
