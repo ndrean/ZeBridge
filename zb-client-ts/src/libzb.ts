@@ -6981,8 +6981,10 @@ export class ZeBridge {
           (SELECT msg_id FROM _zebridge_outbox WHERE retry_at = 0 ORDER BY attempts, created_at, msg_id LIMIT ?)`, slots);
         const latest = Date.now() + 61_000;
         await exec(`UPDATE _zebridge_outbox SET retry_at = ? WHERE retry_at > ?`, latest, latest);
+        // In the order they were made: a reconnection makes them all due at once, and a write sent before
+        // the one it names waits in PostgreSQL, released one at a time. All of them fit in one pass.
         rows = await exec(`SELECT * FROM _zebridge_outbox WHERE retry_at > 0 AND retry_at <= ?
-          ORDER BY retry_at, attempts, created_at, msg_id LIMIT ?`, Date.now(), this.outboxWindow);
+          ORDER BY retry_at, created_at, msg_id LIMIT ?`, Date.now(), this.outboxWindow);
       });
       this.outboxRetryEpoch = epoch;
     } catch (err) {

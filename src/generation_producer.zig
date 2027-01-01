@@ -11,7 +11,9 @@
 //! Artifacts per generation N of table T in bucket `gen-<tenant>`:
 //!
 //!   `T-gN-delta`   msgpack `{columns, rows, gen, kind, cutoff, prev_cutoff}` — rows
-//!                  `WHERE version > prev_cutoff − margin`. The overlap is deliberate:
+//!                  `WHERE version > prev_cutoff − margin`, or written by a transaction the previous
+//!                  snapshot had not seen (`deltaFilter`: a client's write keeps the time it was
+//!                  made, and can be stored long after). The overlap is deliberate:
 //!                  duplicates are absorbed by the client's version-guarded upsert,
 //!                  gaps are unrecoverable. Tombstones ride as rows on tables whose
 //!                  deletes are soft.
@@ -561,21 +563,25 @@ pub const GenerationProducer = struct {
 
             // Catalogue first (live), boot-time maps as fallback (env overrides
             // were already merged into those maps at boot — env still wins there).
-            const env_tenant_cols = self.tenant_rules.get(table);
-            const tenant_col_eff: []const u8 =
-                if (env_tenant_cols) |cols| cols[0] else cat_tenant_col;
+            // Copied under the reload's lock: it frees a rule it replaces.
+            const rule_tenant_col: ?[]const u8, const rule_version_col: ?[]const u8, const public = copy: {
+                topology_mod.Topology.reload_lock.lock();
+                defer topology_mod.Topology.reload_lock.unlock();
+                const t: ?[]const u8 = if (self.tenant_rules.get(table)) |cols| try alloc.dupe(u8, cols[0]) else null;
+                const v: ?[]const u8 = if (self.sync_rules.get(table)) |cols| (if (cols.len > 0 and cols[0].len > 0) try alloc.dupe(u8, cols[0]) else null) else null;
+                break :copy .{ t, v, self.topo.isCdcRoutable(table, false) };
+            };
+            const tenant_col_eff = rule_tenant_col orelse cat_tenant_col;
             const tenant_scoped = tenant_col_eff.len > 0;
             // A table no client can follow over CDC gets no chain either: chains seed
             // what CDC then keeps current, and seeding the unfollowable is pure waste.
-            if (!tenant_scoped and !self.topo.isCdcRoutable(table, false)) continue;
+            if (!tenant_scoped and !public) continue;
 
             const allowed: ?[]const []const u8 = if (restricted) self.rules.get(table) else null;
             if (restricted and allowed == null) continue;
 
             const vcol = blk: {
-                if (self.sync_rules.get(table)) |cols| {
-                    if (cols.len > 0 and cols[0].len > 0) break :blk cols[0];
-                }
+                if (rule_version_col) |col| break :blk col;
                 break :blk if (cat_version_col.len > 0)
                     cat_version_col
                 else
@@ -1165,9 +1171,9 @@ pub const GenerationProducer = struct {
         // A fact missing from a generation's row is NULL, and equals nothing.
         const heads = try queryOne(cs.bkc, "WITH live AS (SELECT * FROM public.zebridge_generations WHERE tbl = $1 AND retired_at IS NULL), " ++
             "head AS (SELECT DISTINCT ON (tenant) * FROM live ORDER BY tenant, gen DESC) " ++
-            "SELECT tenant, gen, cutoff_version::text, open_xact_floor::text FROM head h " ++
+            "SELECT tenant, gen, cutoff_version::text, open_xact_floor::text, snap_xmin::text FROM head h " ++
             "WHERE relid::text = $2 AND filenode::text = $3 AND seed_epoch = $4::bigint AND incarnation = $5::bigint AND col_shape = $6 " ++
-            "AND del_count IS NOT NULL AND EXISTS (SELECT 1 FROM live f WHERE f.tenant = h.tenant AND f.has_full)", &.{
+            "AND del_count IS NOT NULL AND snap_xmin IS NOT NULL AND EXISTS (SELECT 1 FROM live f WHERE f.tenant = h.tenant AND f.has_full)", &.{
             table_z.ptr,                 c.PQgetvalue(facts, 0, 0), c.PQgetvalue(facts, 0, 1),
             c.PQgetvalue(facts, 0, 2), c.PQgetvalue(facts, 0, 3), c.PQgetvalue(facts, 0, 4),
         });
@@ -1179,18 +1185,19 @@ pub const GenerationProducer = struct {
         // next delta's own filter). A row of the open tenant is in everyone's snapshot, so it moves everyone.
         const edge_writable = if (self.writable) |w| (w.get(table) orelse true) else true;
         var sql: std.ArrayList(u8) = .empty;
-        try sql.appendSlice(alloc, "WITH b(t, lo) AS (VALUES ");
+        try sql.appendSlice(alloc, "WITH b(t, lo, seen) AS (VALUES ");
         for (0..n) |i| {
             const row: c_int = @intCast(i);
             const floor: ?[]const u8 = if (c.PQgetisnull(heads, row, 3) == 0) std.mem.span(c.PQgetvalue(heads, row, 3)) else null;
-            try sql.print(alloc, "{s}('{s}'::text, {s})", .{
+            try sql.print(alloc, "{s}('{s}'::text, {s}, age('{s}'::xid8::xid))", .{
                 if (i > 0) ", " else "",
                 try std.mem.replaceOwned(u8, alloc, std.mem.span(c.PQgetvalue(heads, row, 0)), "'", "''"),
                 try deltaLowerBound(alloc, std.mem.span(c.PQgetvalue(heads, row, 2)), floor, edge_writable),
+                std.mem.span(c.PQgetvalue(heads, row, 4)),
             });
         }
-        try sql.print(alloc, "), m AS (SELECT \"{s}\"::text AS t, max(\"{s}\") AS v FROM public.\"{s}\" WHERE \"{s}\" >= (SELECT min(lo) FROM b) GROUP BY 1) " ++
-            "SELECT b.t FROM b WHERE EXISTS (SELECT 1 FROM m WHERE m.v >= b.lo AND (m.t = b.t OR m.t = $1))", .{ tenant_col, vcol, table, vcol });
+        try sql.print(alloc, "), m AS (SELECT \"{s}\"::text AS t, max(\"{s}\") AS v, min(age(xmin)) AS written FROM public.\"{s}\" WHERE \"{s}\" >= (SELECT min(lo) FROM b) OR age(xmin) <= (SELECT max(seen) FROM b) GROUP BY 1) " ++
+            "SELECT b.t FROM b WHERE EXISTS (SELECT 1 FROM m WHERE (m.v >= b.lo OR m.written <= b.seen) AND (m.t = b.t OR m.t = $1))", .{ tenant_col, vcol, table, vcol });
         const open_z = try alloc.dupeSentinel(u8, self.topo.open_tenant, 0);
         const moved = try queryOne(cs.pgc, try alloc.dupeSentinel(u8, sql.items, 0), &.{open_z.ptr});
         defer c.PQclear(moved);
@@ -1343,11 +1350,13 @@ pub const GenerationProducer = struct {
         // tolerance applies once) and the table's relfilenode at the last cut.
         var last_floor: ?[]const u8 = null;
         var last_filenode: ?[]const u8 = null;
+        // The oldest transaction running at the last cut (`deltaFilter`).
+        var last_xmin: ?[]const u8 = null;
         // The incarnation the pair's last generation was built under (its objects' names).
         var last_inc: i64 = 0;
         {
             const params = [_]?[*:0]const u8{ tenant_z.ptr, table_z.ptr };
-            const res = try queryOne(bkc, "SELECT gen, cutoff_version::text, row_count, del_count, seed_epoch, col_shape, relid::text, open_xact_floor::text, filenode::text, incarnation FROM public.zebridge_generations WHERE tenant=$1 AND tbl=$2 AND retired_at IS NULL ORDER BY gen DESC LIMIT 1", &params);
+            const res = try queryOne(bkc, "SELECT gen, cutoff_version::text, row_count, del_count, seed_epoch, col_shape, relid::text, open_xact_floor::text, filenode::text, incarnation, snap_xmin::text FROM public.zebridge_generations WHERE tenant=$1 AND tbl=$2 AND retired_at IS NULL ORDER BY gen DESC LIMIT 1", &params);
             defer c.PQclear(res);
             if (c.PQntuples(res) > 0) {
                 last_gen = std.fmt.parseInt(i64, std.mem.span(c.PQgetvalue(res, 0, 0)), 10) catch 0;
@@ -1364,6 +1373,7 @@ pub const GenerationProducer = struct {
                 if (c.PQgetisnull(res, 0, 7) == 0) last_floor = try alloc.dupe(u8, std.mem.span(c.PQgetvalue(res, 0, 7)));
                 if (c.PQgetisnull(res, 0, 8) == 0) last_filenode = try alloc.dupe(u8, std.mem.span(c.PQgetvalue(res, 0, 8)));
                 last_inc = std.fmt.parseInt(i64, std.mem.span(c.PQgetvalue(res, 0, 9)), 10) catch 0;
+                if (c.PQgetisnull(res, 0, 10) == 0) last_xmin = try alloc.dupe(u8, std.mem.span(c.PQgetvalue(res, 0, 10)));
             }
         }
         // §10dl: the table's OID now. Different from this pair's last generation's → the
@@ -1440,6 +1450,7 @@ pub const GenerationProducer = struct {
             last_col_shape = null;
             last_floor = null;
             last_filenode = null;
+            last_xmin = null;
         }
         // §10df: the catalogue's seed_epoch now. Different from the one the last
         // generation was built under → zebridge_reseed() ran → a FULL, whatever the
@@ -1466,6 +1477,7 @@ pub const GenerationProducer = struct {
             last_col_shape = null;
             last_floor = null;
             last_filenode = null;
+            last_xmin = null;
         }
         {
             const params = [_]?[*:0]const u8{ tenant_z.ptr, table_z.ptr };
@@ -1489,22 +1501,22 @@ pub const GenerationProducer = struct {
         var unchanged_by_version = false;
         // §10gl: what the next delta reads, and what "a version moved" means here.
         const edge_writable = if (self.writable) |w| (w.get(table) orelse true) else true;
-        const lower_bound: ?[]const u8 = if (last_cutoff) |cut| try deltaLowerBound(alloc, cut, last_floor, edge_writable) else null;
-        if (lower_bound) |lb| {
+        const delta_filter: ?[]const u8 = if (last_cutoff) |cut| try deltaFilter(alloc, vcol, try deltaLowerBound(alloc, cut, last_floor, edge_writable), last_xmin) else null;
+        if (delta_filter) |moved| {
             // Scoped like the pair's own reads: this tenant's rows and the open tenant's,
             // the rows the read policy shows it (zebridge_scope_reads_by_tenant). This
             // runs before the build's transaction sets zb.tenant, and unscoped it saw
             // every tenant: one write in 'acme' cut an EMPTY delta, an upload each, for
             // every other tenant of the table (measured 2026-10-07, site_survey).
             if (tenant_col.len > 0) {
-                const check = try utils.allocPrintZ(alloc, "SELECT EXISTS(SELECT 1 FROM \"{s}\" WHERE \"{s}\" >= {s} AND (\"{s}\"::text = $1 OR \"{s}\"::text = $2))", .{ table, vcol, lb, tenant_col, tenant_col });
+                const check = try utils.allocPrintZ(alloc, "SELECT EXISTS(SELECT 1 FROM \"{s}\" WHERE {s} AND (\"{s}\"::text = $1 OR \"{s}\"::text = $2))", .{ table, moved, tenant_col, tenant_col });
                 const open_z = try alloc.dupeSentinel(u8, self.topo.open_tenant, 0);
                 const params = [_]?[*:0]const u8{ tenant_z.ptr, open_z.ptr };
                 const res = try queryOne(pgc, check, &params);
                 defer c.PQclear(res);
                 unchanged_by_version = std.mem.eql(u8, std.mem.span(c.PQgetvalue(res, 0, 0)), "f");
             } else {
-                const check = try utils.allocPrintZ(alloc, "SELECT EXISTS(SELECT 1 FROM \"{s}\" WHERE \"{s}\" >= {s})", .{ table, vcol, lb });
+                const check = try utils.allocPrintZ(alloc, "SELECT EXISTS(SELECT 1 FROM \"{s}\" WHERE {s})", .{ table, moved });
                 const res = try queryOne(pgc, check, &.{});
                 defer c.PQclear(res);
                 unchanged_by_version = std.mem.eql(u8, std.mem.span(c.PQgetvalue(res, 0, 0)), "f");
@@ -1860,6 +1872,14 @@ pub const GenerationProducer = struct {
             break :blk try alloc.dupe(u8, std.mem.span(c.PQgetvalue(res, 0, 0)));
         };
 
+        // The oldest transaction this snapshot may not see: the next delta takes every row it, or a
+        // later one, writes (`deltaFilter`).
+        const xmin_now: []const u8 = blk: {
+            const res = try queryOne(pgc, "SELECT pg_snapshot_xmin(pg_current_snapshot())::text", &.{});
+            defer c.PQclear(res);
+            break :blk try alloc.dupe(u8, std.mem.span(c.PQgetvalue(res, 0, 0)));
+        };
+
         // §10gt: the sweeper's watermark as it stands, carried in the manifest. A
         // returning client compares its own against it FIRST (§10gs): below it, a row it
         // holds may have been deleted AND reaped while it was away, and no delta or
@@ -1947,7 +1967,11 @@ pub const GenerationProducer = struct {
         const recorded = last_del_count != null and (if (guarded) last_filenode != null else last_row_count != null);
         // No row went without a version move since the last cut.
         const rows_held = if (guarded) !filenode_moved else (recorded and (last_row_count.? == row_count_now.? or shrink_explained));
-        if (unchanged_by_version) {
+        if (last_gen != 0 and last_xmin == null) {
+            // A chain from before the column may already miss a write stored after its cut.
+            log.info("🧬 '{s}'/'{s}': g{d} did not record which transactions it saw — forcing a full", .{ tenant, table, last_gen });
+            build_full = true;
+        } else if (unchanged_by_version) {
             if (!recorded) {
                 log.info("🧬 '{s}'/'{s}': nothing recorded to compare with at g{d} ({s}) — building once to record it", .{ tenant, table, last_gen, if (guarded) "relfilenode or delete count" else "row count or delete count" });
             } else if (rows_held and !deletes_moved and !epoch_moved and !shape_moved and !chain_absent) {
@@ -2108,7 +2132,7 @@ pub const GenerationProducer = struct {
         var delta_obj: ?FullObject = null;
         var delta_rows: usize = 0;
         if (build_delta) {
-            const sql = try utils.allocPrintZ(alloc, "SELECT {s} FROM \"{s}\" WHERE \"{s}\" >= {s}{s}", .{ cols_sel, table, vcol, lower_bound.?, order_by });
+            const sql = try utils.allocPrintZ(alloc, "SELECT {s} FROM \"{s}\" WHERE {s}{s}{s}", .{ cols_sel, table, delta_filter.?, try tenantScope(alloc, tenant_col, tenant, self.topo.open_tenant), order_by });
             const delta_name = try objName(alloc, table, inc, gen, "delta");
             const t_q = utils.unixMillis();
             delta_obj = try putChainObject(alloc, self.allocator, pgc, &store, delta_name, sql, gen, cutoff_version, vcol, "delta", last_cutoff);
@@ -2298,9 +2322,10 @@ pub const GenerationProducer = struct {
             const shape_z = try alloc.dupeSentinel(u8, col_shape, 0);
             const relid_z: ?[*:0]const u8 = if (cur_relid.len > 0) (try alloc.dupeSentinel(u8, cur_relid, 0)).ptr else null;
             const inc_z = try utils.allocPrintZ(alloc, "{d}", .{inc});
-            const params = [_]?[*:0]const u8{ tenant_z.ptr, table_z.ptr, gen_str.ptr, cut_z.ptr, lsn_z.ptr, prev_z, if (build_full) "t" else "f", count_z, del_z.ptr, epoch_z.ptr, shape_z.ptr, relid_z, floor_z, filenode_z, obj_bytes_z, inc_z.ptr };
-            const res = try queryOne(bkc, "INSERT INTO public.zebridge_generations (tenant, tbl, gen, cutoff_version, cutoff_lsn, prev_cutoff, has_full, row_count, del_count, seed_epoch, col_shape, relid, open_xact_floor, filenode, obj_bytes, delta_sorted, full_sorted, incarnation) " ++
-                "VALUES ($1, $2, $3, $4::timestamptz, $5::pg_lsn, $6::timestamptz, $7::boolean, $8::bigint, $9::bigint, $10::integer, $11, $12::oid, $13::timestamptz, $14::oid, $15::bigint, true, $7::boolean, $16::bigint) " ++
+            const xmin_z = try alloc.dupeSentinel(u8, xmin_now, 0);
+            const params = [_]?[*:0]const u8{ tenant_z.ptr, table_z.ptr, gen_str.ptr, cut_z.ptr, lsn_z.ptr, prev_z, if (build_full) "t" else "f", count_z, del_z.ptr, epoch_z.ptr, shape_z.ptr, relid_z, floor_z, filenode_z, obj_bytes_z, inc_z.ptr, xmin_z.ptr };
+            const res = try queryOne(bkc, "INSERT INTO public.zebridge_generations (tenant, tbl, gen, cutoff_version, cutoff_lsn, prev_cutoff, has_full, row_count, del_count, seed_epoch, col_shape, relid, open_xact_floor, filenode, obj_bytes, delta_sorted, full_sorted, incarnation, snap_xmin) " ++
+                "VALUES ($1, $2, $3, $4::timestamptz, $5::pg_lsn, $6::timestamptz, $7::boolean, $8::bigint, $9::bigint, $10::integer, $11, $12::oid, $13::timestamptz, $14::oid, $15::bigint, true, $7::boolean, $16::bigint, $17::xid8) " ++
                 "ON CONFLICT (tenant, tbl, gen) DO NOTHING", &params);
             c.PQclear(res);
         }
@@ -2691,11 +2716,14 @@ pub const GenerationProducer = struct {
         //     full, TOMBSTONES INCLUDED — that is the whole point, since a tombstoned row
         //     is how a returning client learns about a delete without reloading.
         var ckpt_lower: []const u8 = "";
+        var ckpt_xmin: []const u8 = "";
         if (j.kind == .checkpoint) {
-            const res = try queryOne(bkc, "SELECT COALESCE(max(cutoff_version)::text, '') FROM public.zebridge_generations " ++
-                "WHERE tenant=$1 AND tbl=$2 AND (has_checkpoint OR has_full) AND retired_at IS NULL", &pair);
+            const res = try queryOne(bkc, "SELECT COALESCE(max(cutoff_version)::text, ''), COALESCE(min(snap_xmin) FILTER (WHERE newest)::text, '') " ++
+                "FROM (SELECT cutoff_version, snap_xmin, cutoff_version = max(cutoff_version) OVER () AS newest FROM public.zebridge_generations " ++
+                "WHERE tenant=$1 AND tbl=$2 AND (has_checkpoint OR has_full) AND retired_at IS NULL AND snap_xmin IS NOT NULL) g", &pair);
             defer c.PQclear(res);
             ckpt_lower = try alloc.dupe(u8, std.mem.span(c.PQgetvalue(res, 0, 0)));
+            ckpt_xmin = try alloc.dupe(u8, std.mem.span(c.PQgetvalue(res, 0, 1)));
             if (ckpt_lower.len == 0) {
                 log.info("🧬 '{s}'/'{s}': no full to checkpoint against yet — the depth rotation owes one first", .{ tenant, table });
                 const rb = try queryOne(pgc, "ROLLBACK", &.{});
@@ -2733,7 +2761,8 @@ pub const GenerationProducer = struct {
         const obj_name = try objName(alloc, table, inc_l, gen_l, if (j.kind == .checkpoint) "ckpt" else "full");
         const sql = if (j.kind == .checkpoint) blk: {
             const lower_lit = try std.mem.replaceOwned(u8, alloc, ckpt_lower, "'", "''");
-            break :blk try utils.allocPrintZ(alloc, "SELECT {s} FROM \"{s}\" WHERE \"{s}\" >= '{s}'::timestamptz{s}", .{ cols_sel, table, j.vcol, lower_lit, order_by });
+            const bound = try std.fmt.allocPrint(alloc, "'{s}'::timestamptz", .{lower_lit});
+            break :blk try utils.allocPrintZ(alloc, "SELECT {s} FROM \"{s}\" WHERE {s}{s}{s}", .{ cols_sel, table, try deltaFilter(alloc, j.vcol, bound, ckpt_xmin), try tenantScope(alloc, j.tenant_col, tenant, self.topo.open_tenant), order_by });
         } else if (j.tcol.len > 0)
             try utils.allocPrintZ(alloc, "SELECT {s} FROM \"{s}\" WHERE \"{s}\" IS NULL{s}", .{ cols_sel, table, j.tcol, order_by })
         else
@@ -3648,6 +3677,38 @@ pub fn deltaLowerBound(alloc: std.mem.Allocator, cut: []const u8, floor: ?[]cons
     return std.fmt.allocPrint(alloc, "LEAST('{s}'::timestamptz - interval '{s}', '{s}'::timestamptz)", .{ cut_lit, tol, floor_lit });
 }
 
+/// The database's init SQL is from before this build: `zebridge_generations` is there without
+/// `snap_xmin`, so every build would fail. False when PostgreSQL cannot say: not this check's to refuse.
+pub fn initSqlMissing(alloc: std.mem.Allocator, pg_config: *const pg_conn.PgConf) bool {
+    var cfg = pg_config.*;
+    cfg.replication = false;
+    const conn = pg_conn.connect(alloc, cfg) catch return false;
+    defer c.PQfinish(conn);
+    const res = GenerationProducer.queryOnePub(conn, "SELECT to_regclass('public.zebridge_generations') IS NOT NULL AND NOT EXISTS (SELECT 1 FROM pg_attribute " ++
+        "WHERE attrelid = to_regclass('public.zebridge_generations') AND attname = 'snap_xmin' AND NOT attisdropped)", &.{}) catch return false;
+    defer c.PQclear(res);
+    return c.PQgetvalue(res, 0, 0)[0] == 't';
+}
+
+/// The rows a delta carries: a version at or above `bound`, or written by a transaction the
+/// previous snapshot had not seen (`seen`: its oldest running one). The version alone misses a
+/// client's write that waited, in its outbox or in NATS, past a cut: it keeps the time it was
+/// made. `age` compares across the 32-bit wrap; at worst it takes a row twice.
+pub fn deltaFilter(alloc: std.mem.Allocator, vcol: []const u8, bound: []const u8, seen: ?[]const u8) ![]const u8 {
+    const x = seen orelse return std.fmt.allocPrint(alloc, "\"{s}\" >= {s}", .{ vcol, bound });
+    return std.fmt.allocPrint(alloc, "(\"{s}\" >= {s} OR age(xmin) <= age('{s}'::xid8::xid))", .{ vcol, bound, x });
+}
+
+/// The pair's own rows, said where an index can serve it: the read policy selects the same ones,
+/// with an OR that none can (153 ms against 3 on 3M rows, for each of 3,500 tenants).
+fn tenantScope(alloc: std.mem.Allocator, tenant_col: []const u8, tenant: []const u8, open: []const u8) ![]const u8 {
+    if (tenant_col.len == 0) return "";
+    return std.fmt.allocPrint(alloc, " AND (\"{s}\"::text = '{s}' OR \"{s}\"::text = '{s}')", .{
+        tenant_col, try std.mem.replaceOwned(u8, alloc, tenant, "'", "''"),
+        tenant_col, try std.mem.replaceOwned(u8, alloc, open, "'", "''"),
+    });
+}
+
 pub fn fullDecision(enabled: bool, since: i64, limit: i64, margin_s: f64, age_ms: i64, read: bool, full_ms: i64, scan_s: u64) FullDecision {
     if (!enabled or !read or full_ms <= 0) return .build;
     if (age_ms > @as(i64, @intCast(scan_s)) * 1000 + 2000) return .build;
@@ -3750,6 +3811,16 @@ test "FullStreamOf: one zstd frame with no content size, the document intact, in
     try std.testing.expectEqual(@as(u8, 0xdd), doc[rows_at]);
     try std.testing.expectEqual(@as(u32, total), std.mem.readInt(u32, doc[rows_at + 1 ..][0..4], .big));
     try std.testing.expect(std.mem.endsWith(u8, doc, "\xaeversion_column\xaaupdated_at"));
+}
+
+test "deltaFilter: a late write is taken by its transaction, and a chain without one keeps the bound alone" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expectEqualStrings("(\"v\" >= 'x' OR age(xmin) <= age('7336222'::xid8::xid))", try deltaFilter(a, "v", "'x'", "7336222"));
+    try std.testing.expectEqualStrings("\"v\" >= 'x'", try deltaFilter(a, "v", "'x'", null));
+    try std.testing.expectEqualStrings(" AND (\"t\"::text = 'o''x' OR \"t\"::text = '_default')", try tenantScope(a, "t", "o'x", "_default"));
+    try std.testing.expectEqualStrings("", try tenantScope(a, "", "o'x", "_default"));
 }
 
 test "deltaLowerBound: the floor alone, the tolerance only where the edge writes or nothing was recorded (§10gl)" {

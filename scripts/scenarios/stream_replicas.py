@@ -246,6 +246,7 @@ def main():
     s = ClusterStack(tmp, "repl", 3600, {})
     try:
         s.start(tenants)
+        s.sql("INSERT INTO zebridge_user_tenants (principal, tenant_id) VALUES ('zb_sensors', 'acme')")
         b = s.bridge_up()
         r = asyncio.run(replicas(s))
         for want in ("CDC_PUBLIC", "CDC_acme", "MUTATIONS", "VERDICTS", "KV_generations", "READINGS_acme"):

@@ -23,6 +23,7 @@ const config = @import("config.zig");
 const pg_conn = @import("pg_conn.zig");
 const c_imports = @import("c_imports.zig");
 const c = c_imports.c;
+const topology_mod = @import("topology.zig");
 
 const log = std.log.scoped(.catalogue);
 
@@ -46,6 +47,9 @@ pub const Load = struct {
     publics: []const []const u8 = &.{},
     /// DISTINCT tenants from `zebridge_user_tenants` — whose streams boot ensures.
     tenants: []const []const u8 = &.{},
+    /// Those of `tenants` declared to have sensors (a `sensors_principal` row): the only ones given a readings
+    /// stream besides the open tenant. Borrows the names of `tenants`.
+    readings: []const []const u8 = &.{},
     /// Tables whose rules were added, replaced or removed by THIS read — what a live
     /// reload must (re)publish a schema for or lift a refusal on. Empty at boot.
     changed: []const []const u8 = &.{},
@@ -89,11 +93,16 @@ pub const Load = struct {
         if (self.publics.len > 0) allocator.free(self.publics);
         for (self.tenants) |name| allocator.free(name);
         if (self.tenants.len > 0) allocator.free(self.tenants);
+        if (self.readings.len > 0) allocator.free(self.readings);
         for (self.changed) |name| allocator.free(name);
         if (self.changed.len > 0) allocator.free(self.changed);
         self.* = .{};
     }
 };
+
+/// A tenant with a row for this principal has sensors, and gets a readings stream. Like the sweeper's, the name is
+/// no NATS client: no tenant list is published for it and it is no member of the tenant.
+pub const sensors_principal = "zb_sensors";
 
 fn freeCols(allocator: std.mem.Allocator, cols: []const []const u8) void {
     for (cols) |col| allocator.free(col);
@@ -172,8 +181,8 @@ fn pruneRules(
 /// collect the scope lists. Never fails:
 /// every degraded shape logs and returns what it could get. Called at boot and again
 /// on every `zebridge_catalogue` row the WAL delivers (§10bj), from the same thread
-/// that reads the maps for CDC — the mutation listener never reads them (it reads the
-/// catalogue itself).
+/// that reads the maps for CDC. The snapshot producer reads them under `Topology.reload_lock`;
+/// the mutation listener never does (it reads the catalogue itself).
 pub fn loadRules(
     allocator: std.mem.Allocator,
     pg_config: *const pg_conn.PgConf,
@@ -222,6 +231,9 @@ pub fn loadRules(
 
     const n: usize = @intCast(c.PQntuples(res));
     out.rows = n;
+    // The snapshot producer reads both maps on its own thread, and values replaced here are freed.
+    // Memory only under this lock: every query of this part has been answered.
+    topology_mod.Topology.reload_lock.lock();
     for (0..n) |i| {
         const tbl = std.mem.span(c.PQgetvalue(res, @intCast(i), 0));
         const tenant_col = std.mem.span(c.PQgetvalue(res, @intCast(i), 1));
@@ -285,14 +297,16 @@ pub fn loadRules(
     // Tables gone from the catalogue: their rules go with them.
     pruneRules(allocator, tenant_rules, &seen, &changed);
     pruneRules(allocator, sync_rules, &seen, &changed);
+    topology_mod.Topology.reload_lock.unlock();
     out.changed = changed.toOwnedSlice(allocator) catch &.{};
 
     // Tenants are data, not config: whoever is mapped today is whose streams boot
     // must ensure. RLS does not hide this from the bridge role (the boot KV backfill
     // reads the same table on the same kind of connection).
     var tenants: std.ArrayList([]const u8) = .empty;
-    const tres = c.PQexec(conn,
-        "SELECT DISTINCT tenant_id::text FROM public.zebridge_user_tenants ORDER BY 1");
+    var readings: std.ArrayList([]const u8) = .empty;
+    const tres = c.PQexec(conn, "SELECT tenant_id::text, bool_or(principal = '" ++ sensors_principal ++
+        "') FROM public.zebridge_user_tenants GROUP BY 1 ORDER BY 1");
     defer c.PQclear(tres);
     if (c.PQresultStatus(tres) == c.PGRES_TUPLES_OK) {
         const tn: usize = @intCast(c.PQntuples(tres));
@@ -301,11 +315,13 @@ pub fn loadRules(
             if (t.len == 0) continue;
             const name = allocator.dupe(u8, t) catch continue;
             tenants.append(allocator, name) catch continue;
+            if (c.PQgetvalue(tres, @intCast(i), 1)[0] == 't') readings.append(allocator, name) catch continue;
         }
     } else {
         log.warn("🗂️ catalogue: could not read zebridge_user_tenants for the tenant list ({s})", .{c.PQerrorMessage(conn)});
     }
     out.tenants = tenants.toOwnedSlice(allocator) catch &.{};
+    out.readings = readings.toOwnedSlice(allocator) catch &.{};
 
     log.info("🗂️ catalogue: {d} row(s), {d} table(s) gained or changed rules, {d} public, {d} tenant(s), {d} changed", .{
         out.rows, out.merged, out.publics.len, out.tenants.len, out.changed.len,

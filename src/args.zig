@@ -127,7 +127,7 @@ const usage =
     \\  ZB_FEED_RESTART       1: this new slot replaces a lost one — restart the feed
     \\                        once, so clients re-seed instead of resuming past the hole
     \\  ZB_INGRESS_LANES      parallel mutation listeners, each with its own PG writer and
-    \\                        NATS connection (default: 1, max 8)
+    \\                        NATS connection (default and max: 8)
     \\  NATS_REPLICAS         copies JetStream keeps of every stream, bucket and object store
     \\                        (default: 1; 3 in a three-member cluster). Streams that exist are
     \\                        changed at boot; set it on admission too
@@ -168,7 +168,7 @@ const usage =
     \\  FLEET_TTL_SECONDS     the live bucket's TTL: a client silent this long drops
     \\                        off the fleet metrics (default: 90)
     \\  SLOT_INVENTORY_SECONDS  how often EVERY replication slot on the server is
-    \\                        read for /metrics, not only ours (default: 300)
+    \\                        read for /metrics, not only ours (default: 30)
     \\  GENERATION_CADENCE_SECONDS  tick interval (default: 600). A CORRECTNESS
     \\                        parameter: depth × cadence must stay under the
     \\                        sweeper's tombstone retention.
@@ -731,7 +731,7 @@ pub const Args = struct {
         runtime_config.mutation_rate_per_principal = envUint(u32, init, "MUTATION_RATE_PER_PRINCIPAL", 0, 0, 1_000_000);
         runtime_config.mutation_rate_burst = envUint(u32, init, "MUTATION_RATE_BURST", 0, 0, 1_000_000);
         // §10cs: parallel ingress lanes; 1 is the single listener, byte-identical to before.
-        runtime_config.ingress_lanes = envUint(u32, init, "ZB_INGRESS_LANES", 1, 1, config.Nats.max_ingress_lanes);
+        runtime_config.ingress_lanes = envUint(u32, init, "ZB_INGRESS_LANES", config.Nats.max_ingress_lanes, 1, config.Nats.max_ingress_lanes);
         // The CDC streams' retention (config.Nats.default_cdc_*, §10eg). The age is
         // the contract with the chain and defaults to three cadences — AFTER the
         // cadence is known; bytes and messages are disk valves.

@@ -76,7 +76,9 @@ pub fn residentBytes() u64 {
 test "residentBytes: a live process is resident, and within its peak" {
     const now = residentBytes();
     try std.testing.expect(now > 0);
-    try std.testing.expect(now <= maxRssBytes() + std.heap.pageSize());
+    // Linux sums both from per-CPU counters it does not keep exact (proc(5), statm): a small program can read a
+    // little over its peak. A wrong unit would be off by 1,024 or 4,096 times.
+    try std.testing.expect(now <= maxRssBytes() + 8 * 1024 * 1024);
 }
 
 /// The memory limit this process actually has, in bytes, or 0 when unknown.

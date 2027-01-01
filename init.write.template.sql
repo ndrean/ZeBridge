@@ -1925,6 +1925,9 @@ LANGUAGE plpgsql SECURITY DEFINER SET jit = off SET search_path = pg_catalog AS 
 DECLARE i integer; j integer; d record; claim record; prior text[] := '{}'; saved zebridge_private.mutation_parked%ROWTYPE;
     fast boolean;
     fast_fps bytea[];
+    parked boolean[];
+    gone bigint;
+    budget integer;
     guard_keys text[];
     guard_on boolean;
     floor_ms bigint;
@@ -1942,12 +1945,14 @@ BEGIN
     -- safe only when every candidate below can be claimed in this transaction.
     -- Any exception falls through WITHOUT changing guards, parks or counters to
     -- the full decision table below. In particular duplicates/conflicts/expiry,
-    -- unknown outcomes, parked releases and mixed legacy batches keep their paths.
+    -- unknown outcomes and mixed legacy batches keep their paths. A parked write is in:
+    -- what a crash left behind comes back in whole batches, and one at a time costs 1 ms each.
     IF cardinality(p_ids) > 0 AND NOT EXISTS (
         SELECT 1 FROM unnest(p_ordered) x WHERE x IS DISTINCT FROM true
     ) THEN
         SELECT min_accepted_ms, completion_guard INTO STRICT floor_ms, guard_on
           FROM zebridge_private.receipt_policy;
+        SELECT max_attempts INTO STRICT budget FROM zebridge_private.mutation_park_policy;
         WITH inputs AS MATERIALIZED (
             SELECT x.*, zebridge_private.receipt_created_ms(x.id) AS ms,
                    zebridge_private.receipt_created_ms(x.pred) AS pred_ms,
@@ -1964,7 +1969,9 @@ BEGIN
                    AND x.ms IS NOT NULL AND x.ms >= floor_ms AND x.ms <= now_ms + 60000
                    AND octet_length(x.id) BETWEEN 1 AND 512 AND x.id !~ '[.*>\x01-\x20\x7f]'
                    AND own_pos.copies = 1
-                   AND own_receipt.message_id IS NULL AND own_park.message_id IS NULL
+                   AND own_receipt.message_id IS NULL
+                   AND (own_park.message_id IS NULL OR (own_park.fingerprint = x.fp
+                        AND own_park.predecessor IS NOT DISTINCT FROM x.pred AND own_park.attempts < budget))
                    AND (x.pred IS NULL OR (
                        x.pred_ms IS NOT NULL AND x.pred_ms <= x.ms AND x.pred <> x.id
                        AND octet_length(x.pred) BETWEEN 1 AND 512 AND x.pred !~ '[.*>\x01-\x20\x7f]'
@@ -1975,8 +1982,9 @@ BEGIN
                            AND pred_receipt.outcome->>'status' IN ('accepted','stale','row_deleted','rejected')
                          ELSE pred_pos.first_n < x.n END)
                    )),false)),false),
-               array_agg(x.fp ORDER BY x.n), array_agg(x.pr || chr(31) || x.id ORDER BY x.n)
-          INTO fast, fast_fps, guard_keys
+               array_agg(x.fp ORDER BY x.n), array_agg(x.pr || chr(31) || x.id ORDER BY x.n),
+               array_agg(own_park.message_id IS NOT NULL ORDER BY x.n)
+          INTO fast, fast_fps, guard_keys, parked
           FROM inputs x
           JOIN positions own_pos ON own_pos.pr=x.pr AND own_pos.id=x.id
           LEFT JOIN positions pred_pos ON pred_pos.pr=x.pr AND pred_pos.id=x.pred
@@ -1990,14 +1998,29 @@ BEGIN
                AND pred_park.message_id=x.pred AND pred_park.id_month=x.pred_month;
         -- The joins must not accidentally discard an invalid/null identity.
         IF fast AND cardinality(fast_fps)=cardinality(p_ids) THEN
+            IF true = ANY(parked) THEN
+                -- Each row is under its own receipt lock, which the caller holds.
+                WITH taken AS (
+                    DELETE FROM zebridge_private.mutation_parked p
+                     USING unnest(p_principals,p_ids,parked) WITH ORDINALITY x(pr,id,was,n)
+                     WHERE x.was AND p.principal=x.pr AND p.message_id=x.id AND p.id_month=zebridge_private.receipt_month(x.id)
+                    RETURNING p.principal,p.message_id,p.charged_bytes,x.n
+                )
+                INSERT INTO zebridge_private.mutation_park_credit(principal,message_id,charged_bytes,verdict_pending,publication)
+                SELECT t.principal,t.message_id,t.charged_bytes,true,p_publication FROM taken t ORDER BY t.n;
+                GET DIAGNOSTICS gone = ROW_COUNT;
+                IF gone <> cardinality(array_positions(parked,true)) THEN
+                    RAISE EXCEPTION 'a parked write changed under its receipt lock' USING ERRCODE = 'ZBG01';
+                END IF;
+            END IF;
             IF guard_on THEN
                 INSERT INTO zebridge_private.receipt_guards AS g(txid,expected_keys,expected_fps)
                 VALUES(pg_current_xact_id(),guard_keys,fast_fps)
                 ON CONFLICT(txid) DO UPDATE SET expected_keys=g.expected_keys || EXCLUDED.expected_keys,
                                                 expected_fps=g.expected_fps || EXCLUDED.expected_fps;
             END IF;
-            RETURN QUERY SELECT n::integer,'claimed'::text,NULL::jsonb,fp,false
-                FROM unnest(fast_fps) WITH ORDINALITY x(fp,n) ORDER BY n;
+            RETURN QUERY SELECT n::integer,'claimed'::text,NULL::jsonb,fp,was
+                FROM unnest(fast_fps,parked) WITH ORDINALITY x(fp,was,n) ORDER BY n;
             RETURN;
         END IF;
     END IF;
@@ -2046,29 +2069,74 @@ $$;
 -- Scope to this bridge's publication, and don't let permanently absent predecessors
 -- occupy the bounded candidate window ahead of ready work. The sweep also handles
 -- own expiry and exhausted execution budgets without waiting for the predecessor.
+-- The queue can hold every write a crash left behind, and a lane waits for this answer:
+--   heads   a write whose predecessor is itself parked can only wait, so the full check
+--           (ordered_mutation_state) is for the others; two that name each other are heads too;
+--   chosen  whole chains, one principal after the other, the longest parked first. A few writes of
+--           each would leave every chain standing: a client that gets a verdict sends its next
+--           write, which names a parked one and parks too, and the queue never empties;
+--   OFFSET 0 keeps each step down a chain an index lookup.
+-- At most p_limit rows (4096) and 16 MB.
+-- Each ingress lane releases its own share of the principals: one's writes stay with one lane,
+-- and no verdict is sent by two.
+CREATE OR REPLACE FUNCTION zebridge_private.parked_mutations_ready(p_publication text, p_limit integer, p_share integer, p_shares integer)
+RETURNS TABLE(principal text, message_id text, route bytea, payload bytea, headers jsonb)
+LANGUAGE sql SECURITY DEFINER SET jit = off SET search_path = pg_catalog AS $$
+    WITH RECURSIVE published AS MATERIALIZED (
+        SELECT t.tablename::text AS name FROM pg_publication_tables t WHERE t.pubname=p_publication AND t.schemaname='public'
+    ), policy AS MATERIALIZED (
+        SELECT pol.min_accepted_ms, zebridge_private.month_of_ms(pol.min_accepted_ms) AS floor_month, budget.max_attempts,
+               greatest(0,least(p_limit,4096)) AS room
+          FROM zebridge_private.receipt_policy pol CROSS JOIN zebridge_private.mutation_park_policy budget
+    ), heads AS MATERIALIZED (
+        SELECT p.* FROM zebridge_private.mutation_parked p
+        WHERE (hashtext(p.principal)::bigint & 2147483647) % p_shares = p_share
+          AND NOT EXISTS (SELECT 1 FROM zebridge_private.mutation_parked q WHERE q.principal=p.principal
+                          AND q.message_id=p.predecessor AND q.predecessor<>p.message_id)
+    ), ready AS MATERIALIZED (
+        SELECT p.principal,p.message_id,p.id_month,p.parked_at FROM zebridge_private.mutation_parked p CROSS JOIN policy
+        WHERE (hashtext(p.principal)::bigint & 2147483647) % p_shares = p_share
+          AND (p.attempts>=policy.max_attempts
+           OR (p.id_month<=policy.floor_month AND zebridge_private.receipt_created_ms(p.message_id)<policy.min_accepted_ms))
+        UNION
+        SELECT p.principal,p.message_id,p.id_month,p.parked_at FROM heads p
+        WHERE split_part(convert_from(p.route,'UTF8'),'.',-2) IN (SELECT name FROM published)
+          AND (SELECT status FROM zebridge_private.ordered_mutation_state(p.principal,p.message_id,p.route,p.payload,p.predecessor))
+              IN ('ready','predecessor_unknown','invalid_predecessor','duplicate','expired')
+    ), turns AS (
+        SELECT r.principal, row_number() OVER w AS turn, sum(r.rows) OVER w - r.rows AS before
+          FROM (SELECT r.principal, min(r.parked_at) AS since, coalesce(max(q.rows),1) AS rows FROM ready r
+                  LEFT JOIN zebridge_private.mutation_park_quota q ON q.principal=r.principal GROUP BY r.principal) r
+        WINDOW w AS (ORDER BY r.since, r.principal)
+    ), chosen AS (
+        SELECT r.principal,r.message_id,r.id_month,t.turn FROM ready r JOIN turns t ON t.principal=r.principal
+         WHERE t.before < (SELECT room FROM policy)
+    ), candidates AS (
+        SELECT c.principal,c.message_id,c.id_month,c.turn,1 AS depth FROM chosen c
+        UNION ALL
+        SELECT n.principal,n.message_id,n.id_month,c.turn,c.depth+1 FROM candidates c CROSS JOIN LATERAL (
+            SELECT p.principal,p.message_id,p.id_month FROM zebridge_private.mutation_parked p
+            WHERE p.principal=c.principal AND p.predecessor=c.message_id
+              AND split_part(convert_from(p.route,'UTF8'),'.',-2) IN (SELECT name FROM published) OFFSET 0) n
+        WHERE c.depth<4096
+    ), ranked AS (
+        SELECT c.principal,c.message_id,c.id_month,c.turn,min(c.depth) AS depth FROM candidates c GROUP BY 1,2,3,4
+    ), picked AS (
+        SELECT p.*, r.turn, r.depth, sum(p.charged_bytes) OVER (ORDER BY r.turn,r.depth,p.parked_at,p.message_id) - p.charged_bytes AS bytes_before
+          FROM ranked r JOIN zebridge_private.mutation_parked p USING(principal,message_id,id_month)
+         ORDER BY r.turn,r.depth,p.parked_at,p.message_id LIMIT (SELECT room FROM policy)
+    )
+    SELECT p.principal,p.message_id,p.route,p.payload,p.headers FROM picked p WHERE p.bytes_before < 16777216
+    ORDER BY p.turn,p.depth,p.parked_at,p.message_id
+$$;
+-- The whole queue as one share. Also what a bridge before 0.3.15 calls.
 CREATE OR REPLACE FUNCTION zebridge_private.parked_mutations_ready(p_publication text, p_limit integer DEFAULT 256)
 RETURNS TABLE(principal text, message_id text, route bytea, payload bytea, headers jsonb)
 LANGUAGE sql SECURITY DEFINER SET jit = off SET search_path = pg_catalog AS $$
-    WITH RECURSIVE candidates AS (
-        SELECT p.principal,p.message_id,p.id_month,1 AS depth FROM zebridge_private.mutation_parked p
-        CROSS JOIN zebridge_private.receipt_policy pol CROSS JOIN zebridge_private.mutation_park_policy budget
-        WHERE zebridge_private.receipt_created_ms(p.message_id)<pol.min_accepted_ms OR p.attempts>=budget.max_attempts
-          OR (EXISTS (SELECT 1 FROM pg_publication_tables t WHERE t.pubname=p_publication AND t.schemaname='public'
-                      AND t.tablename=split_part(convert_from(p.route,'UTF8'),'.',-2))
-              AND (SELECT status FROM zebridge_private.ordered_mutation_state(p.principal,p.message_id,p.route,p.payload,p.predecessor))
-                  IN ('ready','predecessor_unknown','invalid_predecessor','duplicate','expired'))
-        UNION ALL
-        SELECT p.principal,p.message_id,p.id_month,c.depth+1 FROM zebridge_private.mutation_parked p JOIN candidates c
-          ON p.principal=c.principal AND p.predecessor=c.message_id
-        WHERE c.depth<256 AND EXISTS (SELECT 1 FROM pg_publication_tables t WHERE t.pubname=p_publication AND t.schemaname='public'
-                      AND t.tablename=split_part(convert_from(p.route,'UTF8'),'.',-2))
-    ), ranked AS (SELECT principal,message_id,id_month,min(depth) AS depth FROM candidates GROUP BY principal,message_id,id_month)
-    SELECT p.principal,p.message_id,p.route,p.payload,p.headers FROM ranked c
-      JOIN zebridge_private.mutation_parked p USING(principal,message_id,id_month)
-    ORDER BY c.depth,p.parked_at,p.principal,p.message_id LIMIT greatest(0,least(p_limit,256))
+    SELECT * FROM zebridge_private.parked_mutations_ready(p_publication, p_limit, 0, 1)
 $$;
 
-CREATE OR REPLACE FUNCTION zebridge_private.pending_park_verdicts(p_publication text)
+CREATE OR REPLACE FUNCTION zebridge_private.pending_park_verdicts(p_publication text, p_share integer, p_shares integer)
 RETURNS TABLE(credit_id bigint, principal text, message_id text, outcome jsonb)
 LANGUAGE sql SECURITY DEFINER SET jit = off SET search_path=pg_catalog AS $$
     SELECT c.credit_id,c.principal,c.message_id,
@@ -2076,9 +2144,14 @@ LANGUAGE sql SECURITY DEFINER SET jit = off SET search_path=pg_catalog AS $$
       FROM zebridge_private.mutation_park_credit c
       LEFT JOIN zebridge_private.receipts r ON r.principal=c.principal AND r.message_id=c.message_id
         AND r.id_month=zebridge_private.receipt_month(c.message_id)
-      WHERE c.verdict_pending AND c.publication=p_publication
+      WHERE c.verdict_pending AND c.publication=p_publication AND (hashtext(c.principal)::bigint & 2147483647) % p_shares = p_share
         AND (r.message_id IS NOT NULL OR zebridge_private.receipt_created_ms(c.message_id)<(SELECT min_accepted_ms FROM zebridge_private.receipt_policy))
       ORDER BY c.credit_id LIMIT 256
+$$;
+CREATE OR REPLACE FUNCTION zebridge_private.pending_park_verdicts(p_publication text)
+RETURNS TABLE(credit_id bigint, principal text, message_id text, outcome jsonb)
+LANGUAGE sql SECURITY DEFINER SET jit = off SET search_path=pg_catalog AS $$
+    SELECT * FROM zebridge_private.pending_park_verdicts(p_publication, 0, 1)
 $$;
 CREATE OR REPLACE FUNCTION zebridge_private.park_verdict_delivered(p_credit bigint)
 RETURNS void LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $$
@@ -2088,8 +2161,9 @@ $$;
 -- A cheap R1 hint: no extra client/database round trip on the ordered fast path.
 CREATE OR REPLACE FUNCTION zebridge_private.park_work()
 RETURNS boolean LANGUAGE sql STABLE SECURITY DEFINER SET jit=off SET search_path=pg_catalog AS $$
-    SELECT EXISTS(SELECT 1 FROM zebridge_private.mutation_parked)
-        OR EXISTS(SELECT 1 FROM zebridge_private.mutation_park_credit)
+    -- The counter charges parked rows plus unsettled credits. An EXISTS on the two tables reads
+    -- every dead row a storm left behind: 27 ms a batch after 33,000 parked writes, measured.
+    SELECT rows > 0 FROM zebridge_private.mutation_park_total
 $$;
 -- A session lock is necessary: release commits several short transactions.
 -- An xact lock would expire at candidate selection and elect every lane again.
@@ -2186,6 +2260,7 @@ GRANT EXECUTE ON FUNCTION zebridge_private.fail_parked_mutation(text, text) TO $
 GRANT EXECUTE ON FUNCTION zebridge_private.settle_park_credits(integer) TO ${POSTGRES_WRITER_USER};
 GRANT EXECUTE ON FUNCTION zebridge_private.lookup_ordered_receipts(text[],text[],bytea[],bytea[],boolean[],text[],text) TO ${POSTGRES_WRITER_USER};
 GRANT EXECUTE ON FUNCTION zebridge_private.parked_mutations_ready(text,integer) TO ${POSTGRES_WRITER_USER};
+GRANT EXECUTE ON FUNCTION zebridge_private.parked_mutations_ready(text,integer,integer,integer) TO ${POSTGRES_WRITER_USER};
 GRANT EXECUTE ON FUNCTION zebridge_private.lock_incarnations(text[]) TO ${POSTGRES_WRITER_USER};
 -- No partition is created here: the bridge runs maintain_receipts at startup. A recovery
 -- applies this file before `pg_restore --clean`, which cannot drop a partition's
@@ -2281,6 +2356,7 @@ BEGIN
 END $$;
 
 GRANT EXECUTE ON FUNCTION zebridge_private.pending_park_verdicts(text) TO ${POSTGRES_WRITER_USER};
+GRANT EXECUTE ON FUNCTION zebridge_private.pending_park_verdicts(text,integer,integer) TO ${POSTGRES_WRITER_USER};
 GRANT EXECUTE ON FUNCTION zebridge_private.park_verdict_delivered(bigint) TO ${POSTGRES_WRITER_USER};
 
 GRANT EXECUTE ON FUNCTION zebridge_private.park_work() TO ${POSTGRES_WRITER_USER};

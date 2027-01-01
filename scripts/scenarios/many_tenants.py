@@ -9,6 +9,10 @@
   D  a tenant leaving the sweeper's list revokes nobody
   E  a readings stream lost while NATS was away is made again when it is back (nobody else would notice: the
      sensors publish to it)
+  F  tenants made one by one while the fleet monitor walks the tenant list: each reload frees the list it
+     replaces, and the monitor read the freed one (`panic: integer overflow`)
+  G  only a tenant declared to have sensors (a `zb_sensors` row) gets a readings stream, live, whether the tenant
+     is known already or born with that row
 
 Needs a built bridge, PostgreSQL at 127.0.0.1:5432, nats-server.
 """
@@ -30,7 +34,7 @@ async def main():
         if not ok:
             fails.append(label)
 
-    os.environ.update(CDC_MAX_BYTES="4194304", READINGS_MAX_BYTES="4194304")
+    os.environ.update(CDC_MAX_BYTES="4194304", READINGS_MAX_BYTES="4194304", FLEET_POLL_SECONDS="1")
     with tempfile.TemporaryDirectory(prefix="zb-many-") as d:
         tmp = pathlib.Path(d)
         s = Fixture(tmp)
@@ -71,7 +75,7 @@ async def main():
             # A
             s.sql(f"INSERT INTO zebridge_user_tenants (principal, tenant_id) SELECT 'p-' || i, 't-' || lpad(i::text, 4, '0') FROM generate_series(1, {N}) AS i")
             mapped = s.sql("SELECT count(*) FROM zebridge_user_tenants WHERE principal = 'zb_sweeper'")
-            made = await until(lambda: there(f"READINGS_t-{N:04d}"), 90)
+            made = await until(lambda: there(f"CDC_t-{N:04d}"), 90)
             check(made and up() and int(mapped) == N, f"A  {N} tenants, the sweeper in {mapped}: the bridge is up (streams made: {made}, exit {s.procs['bridge'].poll()})")
             if up():
                 await quiet()
@@ -99,10 +103,22 @@ async def main():
                 return (await js.stream_info("CDC_t-0001")).state.last_seq > before
             arrived = await until(came, 30)
             took = time.monotonic() - t
-            made = await until(lambda: there("READINGS_newborn")) and await there("CDC_newborn")
+            made = await until(lambda: there("CDC_newborn"))
             await quiet()
             asked = log()[mark:].count("→ stream CDC_t-")
             check(arrived and made and asked == 0, f"B  a new tenant has its streams, {asked} others were asked about; another tenant's change after {took:.2f} s")
+
+            # F, before C: from C on every tenant counts as mapped, and a replay then stops at the unmapped 'soak' tenant
+            mark = len(log())
+            for i in range(300):
+                s.sql(f"INSERT INTO zebridge_user_tenants (principal, tenant_id) VALUES ('one-{i}', 'single-{i:04d}')")
+                if not up():
+                    break
+            made = up() and await until(lambda: there("CDC_single-0299"), 90)
+            reloads = log()[mark:].count("catalogue reloaded live")
+            if not (made and up()):
+                print("\n".join(log().splitlines()[-25:])); pathlib.Path("/tmp/zb_many_tenants_bridge.log").write_text(log())
+            check(made and up() and "panic" not in log(), f"F  300 tenants one by one, {reloads} reloads under the fleet monitor: the bridge is up (exit {s.procs['bridge'].poll()})")
 
             # C
             s.sql(f"INSERT INTO zebridge_user_tenants (principal, tenant_id) SELECT 'everywhere', 't-' || lpad(i::text, 4, '0') FROM generate_series(1, {N}) AS i")
@@ -121,6 +137,25 @@ async def main():
             async def revoked():
                 return "p-3 purged" in log()[mark:]
             check(await until(revoked, 20) and "zb_sweeper" not in log()[mark:], "D  a device's last mapping is a revocation, the sweeper's is nothing")
+
+            # G
+            async def readings():
+                return sorted([i.config.name async for i in streams() if i.config.name.startswith("READINGS_")])
+
+            async def streams():
+                offset = 0
+                while page := await js.streams_info(offset=offset):
+                    for i in page:
+                        yield i
+                    offset += len(page)
+            none = await readings()
+            s.sql("INSERT INTO zebridge_user_tenants (principal, tenant_id) VALUES ('zb_sensors', 't-0005'), ('zb_sensors', 'sensors-only')")
+            await until(lambda: there("READINGS_sensors-only"))
+            some = await readings()
+            await quiet()
+            keys = await (await js.key_value("tenants")).keys()
+            check(none == ["READINGS__default"] and some == ["READINGS__default", "READINGS_sensors-only", "READINGS_t-0005"] and await there("CDC_sensors-only") and "zb_sensors" not in keys,
+                  f"G  readings streams: {none}, then with two tenants declared {some}; no tenant list for zb_sensors")
 
             # E
             await js.delete_stream("READINGS_t-0005")

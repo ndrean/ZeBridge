@@ -60,6 +60,14 @@ function fixture(count = 300) {
     hold: (v: boolean) => {holding=v;}, held: () => held.length, release: () => {for (const r of held.splice(0)) r();}};
 }
 
+test('after a reconnection the writes go in the order they were made, however often each was tried', async () => {
+  const f = fixture(4), c = f.make();
+  f.db.exec("UPDATE _zebridge_outbox SET retry_at = 9000000000000, attempts = 3 - created_at");
+  c.outboxReconnect++;
+  await c.recoverOutbox();
+  assert.deepEqual(f.sends, ['id0', 'id1', 'id2', 'id3']);
+});
+
 test('binary outbox payloads survive durable JSON storage and publish as MessagePack bin after restart', async () => {
   const f = fixture(0), c = f.make();
   c.dialect = sqliteDialect;

@@ -229,6 +229,13 @@ class Suite:
         self.check('empty sweep stays below 50 ms, including cold execution',max(times)<50)
         self.w.run('RESET jit; RESET jit_above_cost; RESET jit_inline_above_cost; RESET jit_optimize_above_cost;')
         self.check('empty table does not elect a sweeper',self.w.run("SELECT zebridge_private.try_park_sweeper('pub')")=='f')
+        # Every batch asks whether anything is parked. Dead rows stay until a vacuum: 27 ms a batch after a storm (2027-01-01).
+        self.db.run('''BEGIN; INSERT INTO zebridge_private.mutation_parked(principal,message_id,id_month,predecessor,route,payload,headers,fingerprint,charged_bytes)
+            SELECT 'dead', id, zebridge_private.receipt_month(id), id, 'r', 'body', '{}', sha256('x'), 1
+            FROM generate_series(1,5000) n, LATERAL (SELECT 'zb1-t%s-INSERT-client-tab-k1-dead'||n||'-v' AS id) x; ROLLBACK;''' % self.clock)
+        plan=json.loads(self.w.run('EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) SELECT zebridge_private.park_work()'))[0]['Plan']
+        pages=plan['Shared Hit Blocks']+plan['Shared Read Blocks']
+        self.check(f'asking for parked work does not read the dead rows of an emptied table ({pages} pages)',pages<20)
         self.w.run(self.park(self.mid('election'),self.mid('election_pred')))
         one=self.session(name='elected',writer=True); two=self.session(name='contender',writer=True)
         self.check('first lane wins sweeper election',one.run("SELECT zebridge_private.try_park_sweeper('pub')")=='t')
@@ -341,6 +348,7 @@ class Suite:
         self.check('one credit per released successor survives commit',self.db.run('SELECT count(*) FROM zebridge_private.mutation_park_credit')=='2')
         self.check('settlement cannot discard an unpublished terminal verdict',self.w.run('SELECT zebridge_private.settle_park_credits();')=='0')
         self.check('verdict delivery is publication scoped',self.w.run("SELECT count(*) FROM zebridge_private.pending_park_verdicts('different')")=='0')
+        self.check('one share of eight owes them, the others nothing',sorted(self.w.run("SELECT string_agg(n::text,',' ORDER BY n) FROM (SELECT (SELECT count(*) FROM zebridge_private.pending_park_verdicts('',k,8)) n FROM generate_series(0,7) k) x").split(','))==['0']*7+['2'])
         self.check('released verdicts are durable',self.w.run("SELECT count(*) FROM zebridge_private.pending_park_verdicts('')")=='2')
         self.w.run("SELECT zebridge_private.park_verdict_delivered(credit_id) FROM zebridge_private.pending_park_verdicts(''); SELECT zebridge_private.settle_park_credits();")
         self.check('acknowledged verdict credits settle exactly once',self.w.run('SELECT zebridge_private.settle_park_credits();')=='0')
@@ -453,13 +461,15 @@ class Suite:
                 return 'ARRAY['+','.join('NULL' if x is None else lit(x) for x in xs)+']::'+typ+'[]'
             prs=principals or ['alice']*len(ids)
             return (f"SELECT zebridge_private.lock_receipts({arr(prs)},{arr(ids)});"
-                f"SELECT jsonb_agg(jsonb_build_array(status,encode(fingerprint,'hex'),outcome) ORDER BY ord) FROM zebridge_private.lookup_ordered_receipts("
+                f"SELECT jsonb_agg(jsonb_build_array(status,encode(fingerprint,'hex'),outcome,released) ORDER BY ord) FROM zebridge_private.lookup_ordered_receipts("
                 f"{arr(prs)},{arr(ids)},{arr(['route']*len(ids),'bytea')},{arr(payloads or ['body']*len(ids),'bytea')},"
                 f"ARRAY[{','.join('true' if fast else 'NULL::boolean' for _ in ids)}],{arr(preds)});")
         def compare(label,ids,preds,**kw):
             answers=[]
             for fast in [True,False]:
-                answers.append(self.w.run('BEGIN;'+gate(ids,preds,fast,**kw)).splitlines()[-1])
+                # What it answers, and what it did: the rows still parked and the credits owed.
+                answers.append(self.w.run('BEGIN;'+gate(ids,preds,fast,**kw)+f'''RESET ROLE; SELECT (SELECT coalesce(jsonb_agg(message_id ORDER BY principal,message_id),'[]') FROM zebridge_private.mutation_parked)
+                    ||(SELECT coalesce(jsonb_agg(jsonb_build_array(principal,message_id,charged_bytes,verdict_pending,publication) ORDER BY credit_id),'[]') FROM zebridge_private.mutation_park_credit); SET ROLE "{self.writer}";''').splitlines()[-2:])
                 self.w.run('ROLLBACK;')
             self.check(label,answers[0]==answers[1])
         a,b,c=[self.mid('set_'+x) for x in 'abc']
@@ -482,6 +492,13 @@ class Suite:
         self.w.run(self.park(b,a))
         compare('bulk preserves park release and credit path',[a,b,c],[None,a,b])
         compare('bulk preserves conflicting parked fingerprint',[b],[a],payloads=['changed'])
+        compare('bulk preserves a parked write resent with another predecessor',[b],[c])
+        self.w.run(self.park(c,b)); self.w.run(self.park(b,a,principal='bob'))
+        compare('bulk releases a whole parked chain with its parent',[a,b,c],[None,a,b])
+        compare('bulk releases one principal and not its namesake',[a,b],[None,a],principals=['bob','bob'])
+        compare('bulk keeps a parked chain whose parent is absent',[b,c],[a,b])
+        self.db.run(f"UPDATE zebridge_private.mutation_parked SET attempts=(SELECT max_attempts FROM zebridge_private.mutation_park_policy) WHERE principal='alice' AND message_id={lit(b)}")
+        compare('bulk ends a parked write whose attempts are spent',[a,b,c],[None,a,b])
         self.balanced('bulk differential rollbacks leave park accounting intact')
         self.reset()
         # Prove the common path does not hide scalar calls behind a batch wrapper.
@@ -496,8 +513,20 @@ class Suite:
             self.check('256-write ordered batch never calls scalar gates',len(result)==256 and all(r[0]=='claimed' for r in result))
             self.check('bulk registers all 256 guarded fingerprints once',self.w.run(f'RESET ROLE; SELECT cardinality(expected_keys)=256 AND cardinality(expected_fps)=256 FROM zebridge_private.receipt_guards WHERE txid=pg_current_xact_id(); SET ROLE "{self.writer}";')=='t')
             self.w.run('ROLLBACK;')
+            for definition in definitions:self.db.run(definition)
+            for i in range(1,256):self.w.run(self.park(ids[i],ids[i-1]))
+            for definition in definitions:
+                self.db.run(definition.split('AS $function$')[0]+"AS $function$ BEGIN RAISE EXCEPTION 'scalar gate called'; END; $function$;")
+            # A queue left by a crash comes back in such batches: one write at a time, it took 1 ms each.
+            result=json.loads(self.w.run('BEGIN;'+gate(ids,[None]+ids[:-1])).splitlines()[-1])
+            self.check('256 writes, 255 of them parked, never call scalar gates',[r[0] for r in result]==['claimed']*256 and [r[3] for r in result]==[False]+[True]*255)
+            self.check('each parked write left one credit',self.w.run(f'RESET ROLE; SELECT (SELECT count(*) FROM zebridge_private.mutation_parked)=0 AND (SELECT count(DISTINCT message_id)=255 AND count(*)=255 FROM zebridge_private.mutation_park_credit); SET ROLE "{self.writer}";').splitlines()[-1]=='t')
+            self.w.run('ROLLBACK;')
+            self.check('a rollback parks them again',self.db.run('SELECT (SELECT count(*) FROM zebridge_private.mutation_parked)=255 AND NOT EXISTS (SELECT 1 FROM zebridge_private.mutation_park_credit)')=='t')
+            self.balanced('255 parked writes released and rolled back: counters exact')
         finally:
             for definition in definitions:self.db.run(definition)
+        self.reset()
         doomed=self.session(name='bulk_missing_receipt',writer=True)
         try:
             doomed.run('BEGIN;'+gate([a,b],[None,a])+"INSERT INTO park_effect VALUES ('bulk_orphan'); COMMIT;")
@@ -547,6 +576,34 @@ class Suite:
         self.check('candidate scan does not steal another publication work',self.w.run("SELECT count(*) FROM zebridge_private.parked_mutations_ready('other_pub',256)")=='0')
         self.balanced('candidate scanning changes no quota')
         self.reset()
+        # What a crash leaves (2027-01-01, a rented hub): thousands of chains parked behind writes answered since. The full
+        # check ran on every parked row, 45 s for 67,000, for 256 released, and a lane's writes waited behind it.
+        # 18,000 rows here: 5 s before, and now the check runs on the 300 heads only.
+        self.db.run("""BEGIN;
+            INSERT INTO zebridge_private.mutation_parked(principal,message_id,id_month,predecessor,route,payload,headers,fingerprint,charged_bytes)
+            SELECT w, id, zebridge_private.receipt_month(id), pred, r, 'body', '{}', sha256(int4send(octet_length(r))||r||'body'::bytea), 1
+            FROM generate_series(1,300) c, generate_series(1,60) n, LATERAL (SELECT 'crowd'||c AS w, '%s-crowd'||n||'-v' AS id,
+                 '%s-crowd'||(n-1)||'-v' AS pred, convert_to('mutation.crowd'||c||'.gate_scope.insert','UTF8') AS r) x;
+            INSERT INTO zebridge_private.mutation_park_quota(principal,rows,bytes) SELECT 'crowd'||c, 60, 60 FROM generate_series(1,300) c;
+            INSERT INTO zebridge_private.receipts(principal,message_id,id_month,fingerprint,outcome)
+            SELECT 'crowd'||c, id, zebridge_private.receipt_month(id), sha256('x'), '{"status":"accepted"}' FROM generate_series(1,300) c, (SELECT '%s-crowd0-v' AS id) x;
+            """ % ((f'zb1-t{self.clock}-INSERT-client-tab-k1',)*3))
+        t=time.monotonic()
+        depths=self.db.run("SELECT min(split_part(message_id,'-',7)), count(*) FROM zebridge_private.parked_mutations_ready('gate_pub',256)")
+        took=time.monotonic()-t
+        self.check(f'a crowd of parked chains is searched from its heads ({took:.2f}s, {depths})',took<2 and depths=='crowd1|256')
+        # Whole chains: 256 rows are 5 clients' (60 each), not one write of each of 256. A client that gets a verdict sends
+        # its next write, which parks behind what is left of its chain: one of each kept the queue full for ever.
+        chains=self.db.run("SELECT count(DISTINCT principal), count(*) FROM zebridge_private.parked_mutations_ready('gate_pub',256)")
+        self.check(f'whole chains are released, one client after the other ({chains})',chains=='5|256')
+        # Each lane takes its share of the principals: together everything, nothing twice.
+        shares=[set(self.db.run(f"SELECT principal FROM zebridge_private.parked_mutations_ready('gate_pub',4096,{k},8)").split()) for k in range(8)]
+        everyone=set(self.db.run('SELECT DISTINCT principal FROM zebridge_private.mutation_parked').split())
+        listed=[p for x in shares for p in x]
+        self.check(f'eight shares of the parked writes: every principal once ({[len(x) for x in shares]})',len(listed)==len(set(listed)) and set(listed)==everyone and all(shares))
+        whole=self.db.run("SELECT bool_and(n=60), sum(n) FROM (SELECT count(*) n FROM zebridge_private.parked_mutations_ready('gate_pub',4096) GROUP BY principal ORDER BY count(*) DESC LIMIT 68) x")
+        self.check(f'a large window holds complete chains ({whole})',whole=='t|4080')
+        self.db.run('ROLLBACK;')
 
     def batch_and_cycles(self):
         parent,child = self.mid('batch_parent'),self.mid('batch_child')

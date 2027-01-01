@@ -19,7 +19,7 @@ Docker Engine, the standard (rootful) daemon, with the compose plugin. Rootless 
 2. The two files, on the server:
 
    ```sh
-   V=0.3.14
+   V=0.3.15
    mkdir zebridge && cd zebridge
    curl -fsSLO https://raw.githubusercontent.com/ndrean/ZeBridge/v$V/deploy/compose/compose.yml
    curl -fsSL -o .env https://raw.githubusercontent.com/ndrean/ZeBridge/v$V/deploy/compose/.env.example
@@ -31,7 +31,7 @@ Docker Engine, the standard (rootful) daemon, with the compose plugin. Rootless 
    ```txt
    # .env
    COMPOSE_PROFILES=postgres  # <-- local Postgres server on
-   ZB_VERSION=0.3.14
+   ZB_VERSION=0.3.15
    BRIDGE_HOST=               #<-- bridge.example.com
    WS_HOST=                   #<-- ws.example.com
    NATS_HOST=                 #<-- nats.example.com
@@ -140,7 +140,7 @@ sudo chown 10001:10001 creds/*.creds && sudo chmod 600 creds/*.creds
 chmod 600 readings-*.env
 ```
 
-`docker compose up -d` starts them. The tenant's stream appears with its first row in `zebridge_user_tenants`, and both services wait for it.
+`docker compose up -d` starts them. The tenant's stream appears once the tenant is declared to have sensors (`INSERT INTO zebridge_user_tenants (principal, tenant_id) VALUES ('zb_sensors', 'acme');`), and both services wait for it.
 
 ## External PostgreSQL
 

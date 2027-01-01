@@ -65,6 +65,8 @@ tests:
     input_series:
       - {series: 'bridge_replication_slot_retained_wal_bytes{slot="zb_slot",self="true"}', values: '56x30'}
       - {series: 'bridge_replication_slot_retained_wal_bytes{slot="zb_crash",self="false"}', values: '5000000000x30'}
+      - {series: 'bridge_replication_slot_room_bytes{slot="zb_slot",self="true"}', values: '2147483648x30'}
+      - {series: 'bridge_replication_slot_room_bytes{slot="zb_crash",self="false"}', values: '1073741824x30'}
       - {series: 'bridge_replication_slot_active{slot="zb_slot",self="true"}', values: '1x90'}
       - {series: 'bridge_replication_slot_active{slot="zb_crash",self="false"}', values: '0x90'}
       - {series: 'bridge_replication_slot_active{slot="standby",self="false"}', values: '0x30 1x60'}
@@ -77,6 +79,14 @@ tests:
               description: "Past max_slot_wal_keep_size PostgreSQL invalidates the slot, and every client reseeds. A disk with no such limit fills instead."
               fix: "an inactive slot left by a test or an old bridge is dropped with pg_drop_replication_slot; our own slot means the bridge is behind."
               summary: "Slot zb_crash retains 4.657GiB of WAL"
+      - eval_time: 5m
+        alertname: ZeBridgeSlotNearlyLost
+        exp_alerts:
+          - exp_labels: {severity: critical, slot: zb_crash, self: "false"}
+            exp_annotations:
+              summary: "PostgreSQL may drop slot zb_crash after 1GiB more of WAL"
+              description: "The slot has used more than half of max_slot_wal_keep_size. Past it PostgreSQL discards the WAL, the bridge refuses to start, and every client reseeds."
+              fix: "raise max_slot_wal_keep_size if the disk has room (with Compose PG_MAX_SLOT_WAL_KEEP_SIZE, which restarts PostgreSQL; elsewhere a reload), then find why the bridge does not confirm (NATS away, a bridge stopped)."
       - eval_time: 75m
         alertname: ZeBridgeInactiveSlot
         exp_alerts:
@@ -99,7 +109,7 @@ tests:
         exp_alerts:
           - exp_labels: {severity: warning, instance: old}
             exp_annotations:
-              description: "It runs every SLOT_INVENTORY_SECONDS (300 s by default); the PostgreSQL metrics on the dashboards are stale."
+              description: "It runs every SLOT_INVENTORY_SECONDS (30 s by default); the PostgreSQL metrics on the dashboards are stale."
               fix: "the bridge log for the health pass's error; PostgreSQL reachable with the reader's login?"
               summary: "The bridge's PostgreSQL health pass has not run for 15 minutes"
 

@@ -311,32 +311,43 @@ pub const Registry = struct {
     /// like the mirror: a failure is logged as a WARNING naming the manual call,
     /// because the dropped rows are the operator's problem then.
     pub fn reseedAfterLift(self: *Registry, table: []const u8, dropped: ?u64) void {
-        const cfg = self.pg_config orelse return;
-        const conninfo = cfg.connInfo(self.allocator, false) catch return;
+        var why_buf: [64]u8 = undefined;
+        const why: []const u8 = if (dropped) |n| (std.fmt.bufPrint(&why_buf, "{d} event(s) were dropped while suspended", .{n}) catch "events were dropped while suspended") else "events were dropped while suspended";
+        _ = self.reseed(&.{table}, why);
+    }
+
+    /// `zebridge_reseed` for each table, in one transaction: it bumps a table once there, a
+    /// child reached by several parents included. False when PostgreSQL did not do it.
+    pub fn reseed(self: *Registry, tables: []const []const u8, why: []const u8) bool {
+        const cfg = self.pg_config orelse return false;
+        const conninfo = cfg.connInfo(self.allocator, false) catch return false;
         defer self.allocator.free(conninfo);
-        const conn = c.PQconnectdb(conninfo.ptr) orelse return;
+        const names = std.mem.join(self.allocator, ", ", tables) catch return false;
+        defer self.allocator.free(names);
+        const json = std.json.Stringify.valueAlloc(self.allocator, tables, .{}) catch return false;
+        defer self.allocator.free(json);
+        const json_z = self.allocator.dupeSentinel(u8, json, 0) catch return false;
+        defer self.allocator.free(json_z);
+        const conn = c.PQconnectdb(conninfo.ptr) orelse return false;
         defer c.PQfinish(conn);
         if (c.PQstatus(conn) != c.CONNECTION_OK) {
-            log.warn("⚠️  '{s}': events were dropped while suspended, and the re-seed could not be asked for (no connection) — run SELECT zebridge_reseed('{s}')", .{ table, table });
-            return;
+            log.warn("⚠️  '{s}': {s}, and the re-seed could not be asked for (no connection) — run SELECT zebridge_reseed(…) for each", .{ names, why });
+            return false;
         }
-        var why_buf: [64]u8 = undefined;
-        const why: []const u8 = if (dropped) |n| (std.fmt.bufPrint(&why_buf, "{d} event(s) were dropped while suspended", .{n}) catch "events were dropped while suspended") else "events were dropped while it was suspended across a restart (count unknown)";
-        var tbl_buf: [256]u8 = undefined;
-        const tbl_z = std.fmt.bufPrintSentinel(&tbl_buf, "{s}", .{table}, 0) catch return;
-        const params = [_]?[*:0]const u8{tbl_z.ptr};
-        const res = c.PQexecParams(conn, "SELECT string_agg(tbl || '=' || seed_epoch, ',') FROM public.zebridge_reseed(to_regclass('public.' || quote_ident($1)))", 1, null, &params[0], null, null, 0);
+        const params = [_]?[*:0]const u8{json_z.ptr};
+        const res = c.PQexecParams(conn, "SELECT string_agg(r.tbl || '=' || r.seed_epoch, ',') FROM jsonb_array_elements_text($1::jsonb) AS t(name), LATERAL public.zebridge_reseed(to_regclass('public.' || quote_ident(t.name))) AS r", 1, null, &params[0], null, null, 0);
         defer c.PQclear(res);
         if (c.PQresultStatus(res) != c.PGRES_TUPLES_OK) {
-            log.warn("⚠️  '{s}': {s}, and the re-seed was refused ({s}) — run SELECT zebridge_reseed('{s}')", .{ table, why, c.PQerrorMessage(conn), table });
-            return;
+            log.warn("⚠️  '{s}': {s}, and the re-seed was refused ({s}) — run SELECT zebridge_reseed(…) for each", .{ names, why, c.PQerrorMessage(conn) });
+            return false;
         }
         const bumped: []const u8 = if (c.PQgetisnull(res, 0, 0) == 0) std.mem.span(c.PQgetvalue(res, 0, 0)) else "";
         if (bumped.len == 0) {
-            log.info("🧬 '{s}': {s}, but it has no catalogue row — nothing to re-seed", .{ table, why });
+            log.info("🧬 '{s}': {s}, but it has no catalogue row — nothing to re-seed", .{ names, why });
         } else {
-            log.info("🧬 '{s}': {s} — seed epoch bumped ({s}); the producer's next build is a full and every replica re-seeds", .{ table, why, bumped });
+            log.info("🧬 '{s}': {s} — seed epoch bumped ({s}); the producer's next build is a full and every replica re-seeds", .{ names, why, bumped });
         }
+        return true;
     }
 
     /// Why this table is refused, or null if it is not.

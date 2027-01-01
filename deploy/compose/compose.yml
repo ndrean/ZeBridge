@@ -16,7 +16,7 @@ x-logging: &logging
   driver: ${ZB_LOG_DRIVER:-journald}
 
 x-zebridge: &zebridge
-  image: ghcr.io/ndrean/zebridge:${ZB_VERSION:-0.3.14}
+  image: ghcr.io/ndrean/zebridge:${ZB_VERSION:-0.3.15}
   restart: unless-stopped
   init: true   # a small init as PID 1 passes SIGTERM on: a stop takes ms, not Docker's 10 s
   logging: *logging
@@ -141,6 +141,8 @@ services:
       CONFIRM_HOLD_MS: ${CONFIRM_HOLD_MS:-15000}   # well above nats-server's sync_interval (5 s); at 40 s or more, raise postgres' stop_grace_period
       ENROLL_NATS_URL: tls://${NATS_HOST}:${NATS_PUBLIC_PORT:-4222}
       ENROLL_NATS_WS_URL: wss://${WS_HOST}:443
+      ZB_FEED_RESTART: ${ZB_FEED_RESTART:-}   # 1 for one start only, after a lost slot (OPERATIONS, "When the slot is lost")
+      ZB_INGRESS_LANES: ${ZB_INGRESS_LANES:-8}   # 1 to 8: client writes applied in parallel (OPERATIONS, ZB_INGRESS_LANES)
       MUTATION_RATE_PER_PRINCIPAL: ${MUTATION_RATE_PER_PRINCIPAL:-100}
       MUTATION_RATE_BURST: ${MUTATION_RATE_BURST:-200}
     depends_on:
@@ -233,7 +235,7 @@ services:
       - -c
       - max_connections=200   # the bridge's roles may take 55 (OPERATIONS, the connection budget)
       - -c
-      - max_slot_wal_keep_size=2GB   # a slot left behind cannot fill the disk
+      - max_slot_wal_keep_size=${PG_MAX_SLOT_WAL_KEEP_SIZE:-8GB}   # a slot left behind cannot fill the disk; past it the slot is lost and every client reseeds
     environment:
       POSTGRES_DB: zebridge
       # No ${…:?} here: compose interpolates every service, profile or not, so a required

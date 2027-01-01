@@ -180,8 +180,7 @@ a publication that does not exist fails hard: the `ALTER PUBLICATION … ADD TAB
 `zebridge_enable()` raises, and the transaction rolls back **everything** the call did —
 grants, guards, RLS included — so `mix ecto.migrate` stops with nothing half-applied.
 
-**A dedicated publication** (to pair with its own slot and bridge — e.g. partitioning
-tables across walsenders) is created in the same migration that populates it, atomically
+**A dedicated publication** (the bridge's, under another name than the default) is created in the same migration that populates it, atomically
 and with no env var anywhere:
 
 ```sql
@@ -197,8 +196,8 @@ it, `publication => 'pub_odrers'` would manufacture a second publication, silent
 the typo would show up as a bridge that replicates one table and nothing else. Unknown
 name + no opt-in = a raise naming both ways out.
 
-The matching bridge runs `--pub pub_orders --slot slot_orders`. Two bridges on one database and one NATS
-work, but are not recommended yet ([DEPLOYMENT, Running the Bridge](DEPLOYMENT.md#running-the-bridge)).
+The bridge then runs `--pub pub_orders --slot slot_orders`. One bridge per database: a second one is not a
+supported setup ([DEPLOYMENT](DEPLOYMENT.md#one-bridge-per-database)).
 
 ### 1.3 PostgreSQL: what the schema must satisfy
 
@@ -290,8 +289,7 @@ configuration that gets around them.
 
 1. **A tenant cannot be assigned to a bridge.** A bridge discovers its tenants from the
    rows it sees and creates a stream per tenant it meets, and `zebridge_user_tenants` is
-   database-wide, not per bridge. Two bridges on one NATS each serve their own tables, for
-   every tenant.
+   database-wide, not per bridge.
 2. **A table is published by at most one bridge.** A publication column list is the
    only way to leave columns out, and PostgreSQL refuses one slot that follows two
    publications naming the same table with different lists (`cannot use different
@@ -313,8 +311,8 @@ configuration that gets around them.
    and, for a tenant-scoped table, the tenant column — or PostgreSQL refuses every
    UPDATE on the table, for everyone.
 
-Publishing a table into a second publication for another NATS deployment or a
-staged migration is still legitimate, and it has one sharp edge. The row-width
+Two bridges on one database are not a supported setup ([DEPLOYMENT](DEPLOYMENT.md#one-bridge-per-database)).
+A table in two publications, during a staged migration for instance, has one sharp edge. The row-width
 guard bakes `MIN(max_row_bytes)` across **every instance whose publication carries
 that table**, so the bridge with the smallest `BASE_BUF` sets the write ceiling for
 all writers of that table, including those who only talk to the wider feed. It is

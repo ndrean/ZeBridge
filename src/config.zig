@@ -477,7 +477,7 @@ pub const WalMonitor = struct {
     pub const default_check_interval_seconds = 30;
     /// The slot INVENTORY (§10db): every replication slot on the server, not just ours,
     /// with its retained WAL — an operator signal on a slow cadence, never the hot loop.
-    pub const default_slot_inventory_seconds: u64 = 300;
+    pub const default_slot_inventory_seconds: u64 = 30; // a busy hub can use up max_slot_wal_keep_size in two minutes
     pub const min_slot_inventory_seconds: u64 = 5;
     pub const max_slot_inventory_seconds: u64 = 86_400;
 };
@@ -847,7 +847,7 @@ pub const RuntimeConfig = struct {
     /// §10cs: ZB_INGRESS_LANES, parallel mutation listeners on the one durable (1 to
     /// Nats.max_ingress_lanes). Each holds one PostgreSQL writer connection and one NATS
     /// connection; the writer role's CONNECTION LIMIT must fit them (preflight warns).
-    ingress_lanes: u32 = 1,
+    ingress_lanes: u32 = Nats.max_ingress_lanes,
     /// CDC stream retention (StreamLimits, §10eg); the age defaults to three cadences.
     cdc_max_age_seconds: u64 = Nats.default_cdc_max_age_cadences * Generations.default_cadence_seconds,
     cdc_max_bytes: i64 = @intCast(Nats.default_cdc_max_bytes),
