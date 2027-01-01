@@ -65,7 +65,7 @@ groups:
         annotations:
           summary: PostgreSQL may drop slot {{ $labels.slot }} after {{ $value | humanize1024 }}B more of WAL
           description: The slot has used more than half of max_slot_wal_keep_size. Past it PostgreSQL discards the WAL, the bridge refuses to start, and every client reseeds.
-          fix: raise max_slot_wal_keep_size (a reload is enough) if the disk has room, then find why the bridge does not confirm (NATS away, a bridge stopped).
+          fix: raise max_slot_wal_keep_size if the disk has room (with Compose PG_MAX_SLOT_WAL_KEEP_SIZE, which restarts PostgreSQL; elsewhere a reload), then find why the bridge does not confirm (NATS away, a bridge stopped).
 
       - alert: ZeBridgeSlotRetainsWal
         expr: bridge_replication_slot_retained_wal_bytes > 4 * 1024 * 1024 * 1024

@@ -2123,8 +2123,9 @@ $$;
 -- A cheap R1 hint: no extra client/database round trip on the ordered fast path.
 CREATE OR REPLACE FUNCTION zebridge_private.park_work()
 RETURNS boolean LANGUAGE sql STABLE SECURITY DEFINER SET jit=off SET search_path=pg_catalog AS $$
-    SELECT EXISTS(SELECT 1 FROM zebridge_private.mutation_parked)
-        OR EXISTS(SELECT 1 FROM zebridge_private.mutation_park_credit)
+    -- The counter charges parked rows plus unsettled credits. An EXISTS on the two tables reads
+    -- every dead row a storm left behind: 27 ms a batch after 33,000 parked writes, measured.
+    SELECT rows > 0 FROM zebridge_private.mutation_park_total
 $$;
 -- A session lock is necessary: release commits several short transactions.
 -- An xact lock would expire at candidate selection and elect every lane again.

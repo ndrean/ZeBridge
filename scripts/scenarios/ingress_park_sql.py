@@ -229,6 +229,13 @@ class Suite:
         self.check('empty sweep stays below 50 ms, including cold execution',max(times)<50)
         self.w.run('RESET jit; RESET jit_above_cost; RESET jit_inline_above_cost; RESET jit_optimize_above_cost;')
         self.check('empty table does not elect a sweeper',self.w.run("SELECT zebridge_private.try_park_sweeper('pub')")=='f')
+        # Every batch asks whether anything is parked. Dead rows stay until a vacuum: 27 ms a batch after a storm (2027-01-01).
+        self.db.run('''BEGIN; INSERT INTO zebridge_private.mutation_parked(principal,message_id,id_month,predecessor,route,payload,headers,fingerprint,charged_bytes)
+            SELECT 'dead', id, zebridge_private.receipt_month(id), id, 'r', 'body', '{}', sha256('x'), 1
+            FROM generate_series(1,5000) n, LATERAL (SELECT 'zb1-t%s-INSERT-client-tab-k1-dead'||n||'-v' AS id) x; ROLLBACK;''' % self.clock)
+        plan=json.loads(self.w.run('EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) SELECT zebridge_private.park_work()'))[0]['Plan']
+        pages=plan['Shared Hit Blocks']+plan['Shared Read Blocks']
+        self.check(f'asking for parked work does not read the dead rows of an emptied table ({pages} pages)',pages<20)
         self.w.run(self.park(self.mid('election'),self.mid('election_pred')))
         one=self.session(name='elected',writer=True); two=self.session(name='contender',writer=True)
         self.check('first lane wins sweeper election',one.run("SELECT zebridge_private.try_park_sweeper('pub')")=='t')

@@ -168,7 +168,7 @@ const usage =
     \\  FLEET_TTL_SECONDS     the live bucket's TTL: a client silent this long drops
     \\                        off the fleet metrics (default: 90)
     \\  SLOT_INVENTORY_SECONDS  how often EVERY replication slot on the server is
-    \\                        read for /metrics, not only ours (default: 300)
+    \\                        read for /metrics, not only ours (default: 30)
     \\  GENERATION_CADENCE_SECONDS  tick interval (default: 600). A CORRECTNESS
     \\                        parameter: depth × cadence must stay under the
     \\                        sweeper's tombstone retention.

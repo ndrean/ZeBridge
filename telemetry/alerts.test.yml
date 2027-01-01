@@ -86,7 +86,7 @@ tests:
             exp_annotations:
               summary: "PostgreSQL may drop slot zb_crash after 1GiB more of WAL"
               description: "The slot has used more than half of max_slot_wal_keep_size. Past it PostgreSQL discards the WAL, the bridge refuses to start, and every client reseeds."
-              fix: "raise max_slot_wal_keep_size (a reload is enough) if the disk has room, then find why the bridge does not confirm (NATS away, a bridge stopped)."
+              fix: "raise max_slot_wal_keep_size if the disk has room (with Compose PG_MAX_SLOT_WAL_KEEP_SIZE, which restarts PostgreSQL; elsewhere a reload), then find why the bridge does not confirm (NATS away, a bridge stopped)."
       - eval_time: 75m
         alertname: ZeBridgeInactiveSlot
         exp_alerts:
