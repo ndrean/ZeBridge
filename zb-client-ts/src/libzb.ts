@@ -6001,9 +6001,16 @@ export class ZeBridge {
           let nextCheckAt = 0;
           let silent = 0;
           const itRef = curIter;
+          // The server says when it deletes a consumer that has a pull waiting: checked at the next tick, not
+          // at the next watch (libzb's pull ends on the same message).
+          let toldGone = false;
+          void (async () => {
+            for await (const st of itRef.status()) if (st.type === 'consumer_deleted' || st.type === 'consumer_not_found') toldGone = true;
+          })().catch(() => { /* the watch is enough */ });
           idleGuard = setInterval(() => {
             const now = Date.now();
-            if (superseded() || idleWork || now - lastMsgAt < TAIL_WATCH_MS || now < nextCheckAt) return;
+            if (superseded() || idleWork || (!toldGone && (now - lastMsgAt < TAIL_WATCH_MS || now < nextCheckAt))) return;
+            toldGone = false;
             nextCheckAt = now + TAIL_WATCH_MS;
             idleWork = (async () => {
               try {

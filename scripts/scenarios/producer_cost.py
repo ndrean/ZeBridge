@@ -76,9 +76,10 @@ async def main():
                 print(f"{A} tenants, {B} rows each: {chains()} chains")
             if MODE == "round":
                 # Quiet once a round leaves no new generation behind
-                gens = -1
-                while (n := int(s.sql("SELECT count(*) FROM zebridge_generations"))) != gens:
-                    gens = n
+                gens, same = -1, 0
+                while same < 2:
+                    n = int(s.sql("SELECT count(*) FROM zebridge_generations"))
+                    gens, same = n, same + 1 if n == gens else 0
                     await next_round()
                 asked = collections.Counter()
 
@@ -109,6 +110,9 @@ async def main():
                         await asyncio.sleep(.05)
                 print(f"  its chain after {time.monotonic() - t:.2f} s")
             else:
+                # a tenant nobody belongs to has no stream, and no chain
+                s.sql("INSERT INTO zebridge_user_tenants (principal, tenant_id) VALUES ('soak-1', 'soak')")
+                await next_round()
                 s.sql(f"INSERT INTO storm_items (id, tenant_id, note, updated_at) SELECT 'live-' || r, 'soak', md5(r::text), now() - interval '3 days' FROM generate_series(1, {A}) r; ANALYZE storm_items")
                 for dead in (0, B):
                     if dead:
@@ -116,10 +120,10 @@ async def main():
                     await next_round(), await next_round()
                     mark = len(log())
                     s.sql("SELECT zebridge_reseed('storm_items')")
-                    await next_round(), await next_round()
+                    await next_round(), await next_round(), await next_round()
                     print(f"{A} live rows, {dead} deleted:")
                     for line in log()[mark:].splitlines():
-                        if "'soak'/'storm_items'" in line and "bytes" in line:
+                        if "storm_items" in line and "bytes" in line:
                             print("  ", line[:400])
             await nc.close()
         finally:
