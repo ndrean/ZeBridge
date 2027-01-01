@@ -114,7 +114,7 @@ ZB_TELEMETRY_ENVIRONMENT=production   # the `environment` label, so several hubs
 
 The services log through Docker's journald driver, so the lines also land in the server's journal, and `docker compose logs` reads them back as usual. On a server without systemd-journald, set `ZB_LOG_DRIVER=json-file`: the services then log as Docker does by default, and Alloy reads no logs.
 
-The two dashboards in [telemetry/](../../telemetry) (the bridge's and NATS's) import into Grafana. Metrics are labelled `service` (`cdc-bridge`, `nats-server`) and `environment`; logs carry `service`, `container` and, for the bridge and NATS, `level` (and `scope` for the bridge).
+The dashboards in [telemetry/](../../telemetry) (the bridge's, NATS's and the sensor readings') go to Grafana with `python3 scripts/grafana_dashboards.py`: it needs the stack's URL and a service account token with the Editor role (its header says where to put them), and it updates the copies already there. Metrics are labelled `service` (`cdc-bridge`, `nats-server`) and `environment`; logs carry `service`, `container` and, for the bridge and NATS, `level` (and `scope` for the bridge).
 
 ## Sensor readings and their archive
 
