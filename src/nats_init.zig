@@ -1899,6 +1899,8 @@ fn mintScoped(io: std.Io, init: *const std.process.Init, kind: MintKind) u8 {
     const creds = credsFile(a, jwt, user.seed()) catch return 1;
     std.Io.File.stdout().writeStreamingAll(io, creds) catch return 1;
     out("✅ {s} '{s}' minted ({d} tenant tag(s), {d} days) — keep the creds file like any secret\n", .{ @tagName(kind), who, tenants.items.len, ttl_days });
+    if (kind != .responder and !std.mem.eql(u8, tenants.items[0], names.topology.open_tenant))
+        out("   its readings are stored once the tenant has a readings stream: INSERT INTO zebridge_user_tenants (principal, tenant_id) VALUES ('zb_sensors', '{s}') ON CONFLICT DO NOTHING;\n", .{tenants.items[0]});
     if (kind == .sensor) out("   over MQTT: the JWT (the creds file's first block) is the password, any user name\n", .{});
     out("   user key {s} — file it with the creds: `bridge --revoke --key` revokes this identity\n", .{user.public()});
     return 0;

@@ -86,8 +86,8 @@ def s3(endpoint: str | None = None):
 
 
 async def stream_when_there(js, tenant: str, every_s: float = 10, say=print, stop: asyncio.Event | None = None):
-    """The tenant's stream, waited for: the bridge makes it when the tenant has its first row
-    in zebridge_user_tenants. Said once, then checked every `every_s` seconds. None when
+    """The tenant's stream, waited for: the bridge makes it when the tenant is declared to have
+    sensors (a 'zb_sensors' row in zebridge_user_tenants). Said once, then checked every `every_s` seconds. None when
     `stop` is set while it waits: a stopped archiver returns, it does not wait for a stream
     that may never come."""
     from nats.js.errors import NotFoundError
@@ -97,9 +97,9 @@ async def stream_when_there(js, tenant: str, every_s: float = 10, say=print, sto
             return await js.stream_info(stream)
         except NotFoundError:
             if not said:
-                say(f"⏳ waiting for the stream {stream}: the bridge makes it when the tenant has a row in "
-                    f"zebridge_user_tenants (INSERT INTO zebridge_user_tenants (principal, tenant_id) "
-                    f"VALUES ('<principal>', '{tenant}')). Checking every {every_s:g} s.", flush=True)
+                say(f"⏳ waiting for the stream {stream}: the bridge makes it when the tenant is declared to have "
+                    f"sensors (INSERT INTO zebridge_user_tenants (principal, tenant_id) "
+                    f"VALUES ('zb_sensors', '{tenant}')). Checking every {every_s:g} s.", flush=True)
                 said = True
             if stop is None:
                 await asyncio.sleep(every_s)

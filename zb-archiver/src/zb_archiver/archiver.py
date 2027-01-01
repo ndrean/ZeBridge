@@ -81,8 +81,8 @@ async def run(cfg: ArchiverConfig, stop: asyncio.Event | None = None) -> ExitCod
         js = nc.jetstream()
         stream = layout.stream_for(cfg.tenant)
 
-        # The stream may not exist yet: the bridge makes it when the tenant has its first row in
-        # zebridge_user_tenants. Waiting, rather than exiting, starts the archive the moment it
+        # The stream may not exist yet: the bridge makes it when the tenant is declared to
+        # have sensors (a 'zb_sensors' row in zebridge_user_tenants). Waiting, rather than exiting, starts the archive the moment it
         # does, under Docker or systemd alike, with one line said instead of a restart loop.
         info = await env.stream_when_there(js, cfg.tenant, say=say, stop=stop)
         if info is None:   # stopped while the stream did not exist yet

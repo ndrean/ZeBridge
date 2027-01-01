@@ -1394,7 +1394,7 @@ pub fn main(init: std.process.Init) !void {
     // Not fatal: readings are beside the bridge's job, and a deployment without sensors
     // must not stop over them.
     var readings_made = true;
-    reconcileReadingsStreams(allocator, &publisher, &runtime_config.topology, readingsLimits(&runtime_config)) catch |err| {
+    reconcileReadingsStreams(allocator, &publisher, &runtime_config.topology, cat.readings, readingsLimits(&runtime_config)) catch |err| {
         readings_made = false;
         log.err("📟 the readings streams could not be reconciled ({s}) — sensors' readings are not stored until the next boot", .{@errorName(err)});
     };
@@ -2109,7 +2109,7 @@ pub fn main(init: std.process.Init) !void {
             // A CDC stream lost there refuses its next publish, and the restart that follows checks everything.
             // Nobody would notice a readings stream: the sensors publish to it, not the bridge.
             event_proc.forgetStreams();
-            reconcileReadingsStreams(allocator, &publisher, &runtime_config.topology, readingsLimits(&runtime_config)) catch |err|
+            reconcileReadingsStreams(allocator, &publisher, &runtime_config.topology, cat.readings, readingsLimits(&runtime_config)) catch |err|
                 log.err("📟 the readings streams could not be checked after NATS came back ({s}) — one it lost stores nothing until the next mapping or restart", .{@errorName(err)});
         }
 
@@ -2833,6 +2833,7 @@ const LiveCatalogue = struct {
         if (fresh.tenants.len == 0) {
             fresh.tenants = old.tenants;
             old.tenants = &.{};
+            std.mem.swap([]const []const u8, &fresh.readings, &old.readings); // borrows the names just kept
         }
         self.topo.replaceLists(fresh.publics, if (fresh.tenants.len > 0) fresh.tenants else self.topo.tenants);
         self.cat.* = fresh;
@@ -2849,7 +2850,8 @@ const LiveCatalogue = struct {
             made = false;
             log.err("🗂️ catalogue reloaded but the streams could not be reconciled ({s}) — a new public table stays unrouted until the next row", .{@errorName(err)});
         };
-        reconcileReadingsStreams(self.allocator, publisher, &scope, self.readings_limits) catch |err| {
+        const sensed = among(arena.allocator(), self.cat.readings, scope.tenants) catch self.cat.readings;
+        reconcileReadingsStreams(self.allocator, publisher, &scope, sensed, self.readings_limits) catch |err| {
             made = false;
             log.err("📟 a new tenant's readings stream could not be made ({s}) — its sensors' readings are not stored until the next reload", .{@errorName(err)});
         };
@@ -3073,41 +3075,53 @@ fn readingsLimits(rc: anytype) Config.StreamLimits {
     return .{ .max_age_seconds = rc.readings_max_age_seconds, .max_bytes = rc.readings_max_bytes, .max_msgs = -1 };
 }
 
-/// The tenants that get a readings stream: every tenant, and the open one exactly once
-/// (sensors minted without a tenant publish there). Unlike CDC there is no PUBLIC
-/// stream to fold it into: `READINGS_<open>` is a stream like the others.
-fn readingsTenants(a: std.mem.Allocator, topo: *const topology_mod.Topology) ![]const []const u8 {
+/// Those of `names` that are in `set`, in order.
+fn among(a: std.mem.Allocator, names: []const []const u8, set: []const []const u8) ![]const []const u8 {
     var list: std.ArrayList([]const u8) = .empty;
-    try list.append(a, topo.open_tenant);
-    for (topo.tenants) |t| {
-        if (std.mem.eql(u8, t, topo.open_tenant)) continue;
+    for (names) |n| for (set) |s| {
+        if (std.mem.eql(u8, n, s)) break try list.append(a, n);
+    };
+    return list.toOwnedSlice(a);
+}
+
+/// The tenants that get a readings stream: those declared to have sensors, and the open one
+/// exactly once (sensors minted without a tenant publish there). Unlike CDC there is no PUBLIC
+/// stream to fold it into: `READINGS_<open>` is a stream like the others.
+fn readingsTenants(a: std.mem.Allocator, open_tenant: []const u8, declared: []const []const u8) ![]const []const u8 {
+    var list: std.ArrayList([]const u8) = .empty;
+    try list.append(a, open_tenant);
+    for (declared) |t| {
+        if (std.mem.eql(u8, t, open_tenant)) continue;
         try list.append(a, t);
     }
     return list.toOwnedSlice(a);
 }
 
-test "readings: one stream per tenant, the open tenant once" {
+test "readings: one stream per declared tenant, the open tenant once" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    var topo = topology_mod.Topology.for_tests;
-    topo.tenants = &.{ "acme", "_default", "beta" };
-    const got = try readingsTenants(arena.allocator(), &topo);
+    const a = arena.allocator();
+    const got = try readingsTenants(a, "_default", &.{ "acme", "_default", "beta" });
     try std.testing.expectEqual(@as(usize, 3), got.len);
     try std.testing.expectEqualStrings("_default", got[0]);
     try std.testing.expectEqualStrings("acme", got[1]);
     try std.testing.expectEqualStrings("beta", got[2]);
-    topo.tenants = &.{};
-    try std.testing.expectEqual(@as(usize, 1), (try readingsTenants(arena.allocator(), &topo)).len);
+    try std.testing.expectEqual(@as(usize, 1), (try readingsTenants(a, "_default", &.{})).len);
+    const new = try among(a, &.{ "acme", "beta" }, &.{ "aardvark", "beta" });
+    try std.testing.expectEqual(@as(usize, 1), new.len);
+    try std.testing.expectEqualStrings("beta", new[0]);
 }
 
 /// Readings (examples/16-archive): `READINGS_<tenant>` on `sensors.<tenant>.>`, made
-/// for every tenant whether or not it has sensors — like `query.>`, a deployment uses
-/// it or not, and an empty stream costs a few KB. Bounded by age and bytes, discard old.
+/// for the tenants declared to have sensors: an empty stream still costs memory, a raft group
+/// in a cluster, and its whole byte cap of reserved disk. A stream that exists is never
+/// deleted, declared or not. Bounded by age and bytes, discard old.
 /// One stream per tenant, never a shared one: the stream name is what a grant can see.
 fn reconcileReadingsStreams(
     allocator: std.mem.Allocator,
     publisher: anytype,
     topo: *const topology_mod.Topology,
+    declared: []const []const u8,
     limits: Config.StreamLimits,
 ) !void {
     // Also called by a catalogue reload, while other threads publish (Publisher.borrow).
@@ -3118,7 +3132,7 @@ fn reconcileReadingsStreams(
     defer arena.deinit();
     const a = arena.allocator();
     var made: usize = 0;
-    for (try readingsTenants(a, topo)) |tenant| {
+    for (try readingsTenants(a, topo.open_tenant, declared)) |tenant| {
         const name = try std.fmt.allocPrint(a, "{s}{s}", .{ topo.readings_stream_prefix, tenant });
         if (js.getStreamInfo(name)) |info_const| {
             var info = info_const;

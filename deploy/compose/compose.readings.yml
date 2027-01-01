@@ -12,8 +12,9 @@
 #   readings-acme-read.env      the same names: a key that can only read it
 #                               (both read by compose itself, as whoever runs it)
 # The mints read operator.store, off the server: run them where it is, copy the .creds here.
-# The tenant's stream READINGS_acme comes from the bridge, with the tenant's first row in
-# zebridge_user_tenants; both services wait for it.
+# The bridge makes the tenant's stream READINGS_acme once the tenant is declared to have sensors:
+#   INSERT INTO zebridge_user_tenants (principal, tenant_id) VALUES ('zb_sensors', 'acme');
+# Both services wait for it.
 
 x-readings: &readings
   restart: unless-stopped

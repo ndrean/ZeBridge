@@ -246,8 +246,8 @@ pub const Archiver = struct {
 
         const stream = try std.fmt.allocPrint(arena, "{s}{s}", .{ reader.stream_prefix, cfg.tenant });
 
-        // The stream may not exist yet: the bridge makes it when the tenant has its first row
-        // in zebridge_user_tenants. Waiting, rather than exiting, starts the archive the moment
+        // The stream may not exist yet: the bridge makes it when the tenant is declared to have
+        // sensors (a 'zb_sensors' row in zebridge_user_tenants). Waiting, rather than exiting, starts the archive the moment
         // it does, with one line said instead of a restart loop.
         var said = false;
         var info = while (true) {
@@ -255,8 +255,8 @@ pub const Archiver = struct {
             break js.getStreamInfo(stream) catch |err| switch (err) {
                 error.StreamNotFound => {
                     if (!said) {
-                        a.say(.info, "⏳ waiting for the stream {s}: the bridge makes it when the tenant has a row in zebridge_user_tenants " ++
-                            "(INSERT INTO zebridge_user_tenants (principal, tenant_id) VALUES ('<principal>', '{s}')). Checking every 10 s.", .{ stream, cfg.tenant });
+                        a.say(.info, "⏳ waiting for the stream {s}: the bridge makes it when the tenant is declared to have sensors " ++
+                            "(INSERT INTO zebridge_user_tenants (principal, tenant_id) VALUES ('zb_sensors', '{s}')). Checking every 10 s.", .{ stream, cfg.tenant });
                         said = true;
                     }
                     a.nap(10_000);

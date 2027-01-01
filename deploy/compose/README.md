@@ -140,7 +140,7 @@ sudo chown 10001:10001 creds/*.creds && sudo chmod 600 creds/*.creds
 chmod 600 readings-*.env
 ```
 
-`docker compose up -d` starts them. The tenant's stream appears with its first row in `zebridge_user_tenants`, and both services wait for it.
+`docker compose up -d` starts them. The tenant's stream appears once the tenant is declared to have sensors (`INSERT INTO zebridge_user_tenants (principal, tenant_id) VALUES ('zb_sensors', 'acme');`), and both services wait for it.
 
 ## External PostgreSQL
 

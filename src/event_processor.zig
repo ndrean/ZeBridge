@@ -2318,6 +2318,13 @@ pub const EventProcessor = struct {
         wal_end: u64,
     ) !?u32 {
         const row = try rosterRow(arena, rel, tuple_data, self.types) orelse return null;
+        if (std.mem.eql(u8, row.principal, catalogue.sensors_principal)) {
+            // Known or not, the tenant's streams are asked about again: it has no readings stream yet.
+            self.forgetStream(row.tenant);
+            self.new_tenant_seen = true;
+            log.info("📟 tenant '{s}' has sensors — reconciling its readings stream", .{row.tenant});
+            return null;
+        }
         // §10js: a tenant not known to have its streams is born with this row — its
         // CDC_<tenant> stream may not exist. The caller turns this into a catalogue
         // reload, which re-reads the tenants from the data and reconciles the streams.
@@ -2359,7 +2366,7 @@ pub const EventProcessor = struct {
         revoke_when_empty: bool,
     ) !?u32 {
         const row = try rosterRow(arena, rel, tuple_data, self.types) orelse return null;
-        if (std.mem.eql(u8, row.principal, sweeper_principal)) return null; // no key to purge, no ban to publish
+        if (std.mem.eql(u8, row.principal, sweeper_principal) or std.mem.eql(u8, row.principal, catalogue.sensors_principal)) return null; // no key to purge, no ban to publish
         self.rosterRemove(row.principal, row.tenant);
         if (self.rosterLen(row.principal) > 0) {
             const slot_idx = try self.packRosterSet(arena, row.principal, rel.relation_id, wal_end);
@@ -2514,7 +2521,7 @@ pub const EventProcessor = struct {
             return;
         }
 
-        const result = c.PQexec(conn, "SELECT principal, tenant_id FROM public.zebridge_user_tenants WHERE principal <> '" ++ sweeper_principal ++ "' ORDER BY principal");
+        const result = c.PQexec(conn, "SELECT principal, tenant_id FROM public.zebridge_user_tenants WHERE principal NOT IN ('" ++ sweeper_principal ++ "', '" ++ catalogue.sensors_principal ++ "') ORDER BY principal");
         defer c.PQclear(result);
         if (c.PQresultStatus(result) != c.PGRES_TUPLES_OK) {
             log.warn("⚠️ Failed to query zebridge_user_tenants for boot backfill: {s}", .{c.PQerrorMessage(conn)});
