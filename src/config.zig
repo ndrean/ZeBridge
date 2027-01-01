@@ -847,7 +847,7 @@ pub const RuntimeConfig = struct {
     /// §10cs: ZB_INGRESS_LANES, parallel mutation listeners on the one durable (1 to
     /// Nats.max_ingress_lanes). Each holds one PostgreSQL writer connection and one NATS
     /// connection; the writer role's CONNECTION LIMIT must fit them (preflight warns).
-    ingress_lanes: u32 = 1,
+    ingress_lanes: u32 = Nats.max_ingress_lanes,
     /// CDC stream retention (StreamLimits, §10eg); the age defaults to three cadences.
     cdc_max_age_seconds: u64 = Nats.default_cdc_max_age_cadences * Generations.default_cadence_seconds,
     cdc_max_bytes: i64 = @intCast(Nats.default_cdc_max_bytes),

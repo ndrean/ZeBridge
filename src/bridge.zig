@@ -1788,6 +1788,7 @@ pub fn main(init: std.process.Init) !void {
                 parsed_args.publication_name,
             );
             lane_ptr.queue.index = mut_listeners.items.len;
+            lane_ptr.lanes = ingress_lanes;
             try mut_listeners.append(allocator, lane_ptr);
             try lane_ptr.start();
         }

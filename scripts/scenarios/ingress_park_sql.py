@@ -348,6 +348,7 @@ class Suite:
         self.check('one credit per released successor survives commit',self.db.run('SELECT count(*) FROM zebridge_private.mutation_park_credit')=='2')
         self.check('settlement cannot discard an unpublished terminal verdict',self.w.run('SELECT zebridge_private.settle_park_credits();')=='0')
         self.check('verdict delivery is publication scoped',self.w.run("SELECT count(*) FROM zebridge_private.pending_park_verdicts('different')")=='0')
+        self.check('one share of eight owes them, the others nothing',sorted(self.w.run("SELECT string_agg(n::text,',' ORDER BY n) FROM (SELECT (SELECT count(*) FROM zebridge_private.pending_park_verdicts('',k,8)) n FROM generate_series(0,7) k) x").split(','))==['0']*7+['2'])
         self.check('released verdicts are durable',self.w.run("SELECT count(*) FROM zebridge_private.pending_park_verdicts('')")=='2')
         self.w.run("SELECT zebridge_private.park_verdict_delivered(credit_id) FROM zebridge_private.pending_park_verdicts(''); SELECT zebridge_private.settle_park_credits();")
         self.check('acknowledged verdict credits settle exactly once',self.w.run('SELECT zebridge_private.settle_park_credits();')=='0')
@@ -595,6 +596,11 @@ class Suite:
         # its next write, which parks behind what is left of its chain: one of each kept the queue full for ever.
         chains=self.db.run("SELECT count(DISTINCT principal), count(*) FROM zebridge_private.parked_mutations_ready('gate_pub',256)")
         self.check(f'whole chains are released, one client after the other ({chains})',chains=='5|256')
+        # Each lane takes its share of the principals: together everything, nothing twice.
+        shares=[set(self.db.run(f"SELECT principal FROM zebridge_private.parked_mutations_ready('gate_pub',4096,{k},8)").split()) for k in range(8)]
+        everyone=set(self.db.run('SELECT DISTINCT principal FROM zebridge_private.mutation_parked').split())
+        listed=[p for x in shares for p in x]
+        self.check(f'eight shares of the parked writes: every principal once ({[len(x) for x in shares]})',len(listed)==len(set(listed)) and set(listed)==everyone and all(shares))
         whole=self.db.run("SELECT bool_and(n=60), sum(n) FROM (SELECT count(*) n FROM zebridge_private.parked_mutations_ready('gate_pub',4096) GROUP BY principal ORDER BY count(*) DESC LIMIT 68) x")
         self.check(f'a large window holds complete chains ({whole})',whole=='t|4080')
         self.db.run('ROLLBACK;')

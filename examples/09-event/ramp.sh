@@ -10,7 +10,7 @@
 # processes), the newest reading's age, and the largest backlog seen.
 #
 # Needs the dev stack, the table (provision.py) and event_service.py running. The bridge's
-# ingress lanes are set where it starts: ZB_INGRESS_LANES=1..8 (default 1).
+# ingress lanes are set where it starts: ZB_INGRESS_LANES=1..8 (default 8).
 #
 # PRINCIPALS spreads the sensor processes round-robin over writers, principal:tenant pairs
 # (default bob:globex). With several, each principal has its own MUTATIONS subject — its own

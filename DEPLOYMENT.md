@@ -486,7 +486,7 @@ The bridge accepts runtime env var configuration:
 
 ⚠️ Two bridges on the same publication are worse: each publishes every change, and both write the same snapshot manifests.
 
-For more write speed, raise `ZB_INGRESS_LANES` (1 to 8) and keep the bridge next to PostgreSQL.
+For write speed, keep the bridge next to PostgreSQL. It applies writes on 8 lanes (`ZB_INGRESS_LANES`), its maximum; a small database can take fewer.
 
 Two setups fit the rule:
 
