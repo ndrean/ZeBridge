@@ -59,6 +59,10 @@ zb_mutation_burst: 200
 # of memory: 32,768 × 8 KB = 256 MB.
 zb_base_buf: 13
 
+# How many events the bridge holds while NATS is away (1,024 to 1,048,576): full, it waits 30 s
+# and restarts, and the slot replays. Can be lowered again. At zb_base_buf 13, 262,144 is 2.3 GB.
+zb_ring_buffer_count: 32768
+
 # The enrollment JWT lifetime handed to clients.
 enroll_jwt_ttl_seconds: 86400
 

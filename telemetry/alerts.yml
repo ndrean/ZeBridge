@@ -46,7 +46,7 @@ groups:
         annotations:
           summary: The bridge's event ring is {{ $value }}% full
           description: At 100% for 30 s the bridge exits (FATAL ring full) and systemd restarts it; the slot replays what was not acknowledged.
-          fix: NATS slow or away (bridge_connected, JetStream storage). Raising BASE_BUF only delays it.
+          fix: NATS slow or away (bridge_connected, JetStream storage). Raising RING_BUFFER_COUNT only delays it.
 
       - alert: ZeBridgeSilent
         expr: bridge_wal_confirmed_lag_bytes > 64 * 1024 * 1024

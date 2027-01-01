@@ -159,7 +159,7 @@
         "y": 0
       },
       "id": 3,
-      "title": "Postgres WAL Lag (MB)",
+      "title": "Postgres WAL Lag (Bytes)",
       "type": "stat",
       "datasource": {
         "type": "prometheus",
@@ -173,8 +173,8 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "bridge_wal_lag_bytes / 1024 / 1024",
-          "legendFormat": "WAL Lag MB",
+          "expr": "bridge_wal_lag_bytes",
+          "legendFormat": "WAL Lag",
           "range": false,
           "refId": "A"
         }
@@ -194,11 +194,11 @@
               },
               {
                 "color": "yellow",
-                "value": 50
+                "value": 52428800
               },
               {
                 "color": "red",
-                "value": 200
+                "value": 209715200
               }
             ]
           }
@@ -215,7 +215,7 @@
         "y": 0
       },
       "id": 4,
-      "title": "NATS JetStream CDC Buffer (MB)",
+      "title": "NATS JetStream CDC Buffer (Bytes)",
       "type": "stat",
       "datasource": {
         "type": "prometheus",
@@ -229,7 +229,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "bridge_cdc_stream_bytes / 1024 / 1024",
+          "expr": "bridge_cdc_stream_bytes",
           "legendFormat": "{{stream}}",
           "refId": "A"
         }
@@ -249,11 +249,11 @@
               },
               {
                 "color": "yellow",
-                "value": 200
+                "value": 209715200
               },
               {
                 "color": "red",
-                "value": 800
+                "value": 838860800
               }
             ]
           }

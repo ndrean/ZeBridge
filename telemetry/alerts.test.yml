@@ -43,7 +43,7 @@ tests:
           - exp_labels: {severity: critical}
             exp_annotations:
               description: "At 100% for 30 s the bridge exits (FATAL ring full) and systemd restarts it; the slot replays what was not acknowledged."
-              fix: "NATS slow or away (bridge_connected, JetStream storage). Raising BASE_BUF only delays it."
+              fix: "NATS slow or away (bridge_connected, JetStream storage). Raising RING_BUFFER_COUNT only delays it."
               summary: "The bridge's event ring is 85% full"
 
   # received but not confirmed: 100 MiB for 10 minutes; a burst of 2 minutes is not
