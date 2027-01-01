@@ -107,13 +107,13 @@ async def main(args):
         check(f'the released, rejected successor gets exactly one verdict (got {n})',n==1)
         check('both releases ran in the sweeper, and their verdicts came from the credit',credit_path('sweep')>=2)
         await empty()
-        # Batch rollback/fallback: reverse arrival; both root and child are in one fetched batch.
+        # A refused write leaves its batch: reverse arrival; both root and child are in one fetched batch.
         s.bridge_down(label)
         p=await make(P,valid=False); c=await make(C,p['id'],p['row'])
         await send(c); await send(p); label=s.bridge_up()
         po,co=await outcome(p),await outcome(c)
-        check('batch rollback and single-write fallback retain predecessor semantics',po['status']=='rejected' and co['status']=='rejected' and co['sqlstate']=='23503')
-        check('failure really exercised batch fallback','batch(es) replayed' in Path(s.log(label)).read_text())
+        check('a write refused in a batch and judged alone retains predecessor semantics',po['status']=='rejected' and co['status']=='rejected' and co['sqlstate']=='23503')
+        check('the refused write left its batch','judged alone, the others stay in batches' in Path(s.log(label)).read_text())
         await empty()
         # Expired predecessor is durable non-execution and propagates to the suffix.
         old='zb1-t1-INSERT-one~2Dclient-io_parent-k1-old-v'
