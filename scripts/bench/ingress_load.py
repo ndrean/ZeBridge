@@ -18,7 +18,7 @@ storm/send.py runs several such processes against a hub.
 One JSON line on stdout at the end: sent, publish errors, verdicts by status, and verdict
 latency percentiles (phase 2 apart for `dup`).
 """
-import argparse, asyncio, datetime, json, logging, math, pathlib, random, time, uuid
+import argparse, asyncio, collections, datetime, json, logging, math, pathlib, random, time, uuid
 
 import msgpack
 import nats
@@ -93,13 +93,16 @@ async def main():
     phases = [Phase(), Phase()]
     sent_at, answered, last = {}, {}, [0.0]
     tails, chained = {}, [0]
-    owed, resent = {}, [0]  # --resend: message ID → when last sent, and what
+    # --resend: message ID → when it is due again, the delay after that one, what, whose. As libzb's outbox: at most 128
+    # unanswered writes a device (the others wait at home), and a delay that doubles up to a minute.
+    owed, resent, out, WINDOW = {}, [0], collections.Counter(), 128
 
     async def on_verdict(m):
         mid = m.subject.rsplit(".", 1)[-1]  # an ID never holds a dot
         if mid in answered:
             answered[mid].set()
-        owed.pop(mid, None)
+        if mid in owed:
+            out[owed.pop(mid)[3] % len(conns)] -= 1
         entry = sent_at.pop(mid, None)
         if entry is None:
             return  # another process's write
@@ -128,9 +131,15 @@ async def main():
     async def quiet(_e):
         pass  # a server that is being killed: the connection comes back by itself
 
-    conns = []
+    conns, held = [], {}
     for name, url, creds in devices:
-        keep = {"max_reconnect_attempts": -1, "error_cb": quiet} if a.resend else {}
+        async def back(who=len(conns)):  # as the library does: what has no verdict is sent again on reconnecting
+            held[who] = time.monotonic() + 5 * random.random()  # one moment for the whole device: its writes keep their order
+            for mid, (_, delay, body, w) in list(owed.items()):
+                if w % len(conns) == who:
+                    owed[mid] = (held[who], delay, body, w)
+
+        keep = {"max_reconnect_attempts": -1, "error_cb": quiet, "reconnected_cb": back} if a.resend else {}
         nc = await nats.connect(url, **keep, user_credentials=creds, inbox_prefix=f"_INBOX.{name}".encode())
         await nc.subscribe(f"mutation_ack.{name}.*", cb=on_verdict)
         conns.append((name, nc, nc.jetstream()))
@@ -138,10 +147,15 @@ async def main():
     sent_log = []  # (msg_id, body) for the dup variant's phase 2
 
     async def publish(ph, mid, body, w=0):
-        name, _, js = conns[w % len(conns)]
+        name, nc, js = conns[w % len(conns)]
         sent_at[mid] = (time.monotonic(), ph)
+        if a.resend and (not nc.is_connected or time.monotonic() < held.get(w % len(conns), 0) + 1.5):
+            # away, or not yet sent again: a new write waits behind the older ones, as in the library's outbox
+            owed[mid] = (held.get(w % len(conns), 0) if nc.is_connected else time.monotonic() + a.resend, a.resend * 2, body, w)
+            phases[ph].sent += 1
+            return
         if a.resend:
-            owed[mid] = (time.monotonic(), body, w)
+            owed[mid] = (time.monotonic() + a.resend, a.resend * 2, body, w)
             phases[ph].sent += 1
         try:
             await js.publish(f"mutation.{name}.{table}.insert", body, headers={"Nats-Msg-Id": mid})
@@ -154,17 +168,16 @@ async def main():
     async def resender():
         while True:
             await asyncio.sleep(1)
-            late = [(mid, *o) for mid, o in owed.items() if time.monotonic() - o[0] > a.resend][:2000]  # oldest first
-            for mid, _, body, w in late:
+            late = [(mid, *o) for mid, o in owed.items() if time.monotonic() > o[0]]  # oldest first
+            going = []
+            for mid, _, delay, body, w in late:
                 name, nc, js = conns[w % len(conns)]
                 if mid not in owed or not nc.is_connected:
                     continue
-                owed[mid] = (time.monotonic(), body, w)
+                owed[mid] = (time.monotonic() + delay + random.random(), min(delay * 2, 60), body, w)
                 resent[0] += 1
-                try:
-                    await js.publish(f"mutation.{name}.{table}.insert", body, headers={"Nats-Msg-Id": mid})
-                except Exception:
-                    pass  # still owed
+                going.append(js.publish(f"mutation.{name}.{table}.insert", body, headers={"Nats-Msg-Id": mid}))
+            await asyncio.gather(*going, return_exceptions=True)  # started in order; what fails is still owed
 
     async def worker(w, until):
         sid = a.first_id + w
@@ -175,6 +188,8 @@ async def main():
                 return
             await asyncio.sleep(max(0.0, due - time.monotonic()))
             k += 1
+            while a.resend and out[w % len(conns)] + 2 > WINDOW:
+                await asyncio.sleep(.05)
             eid, now = uuid7(), time.time()
             row = {"event_id": str(eid), "tenant_id": a.tenant, "sensor_id": sid, "kind": "temperature",
                    "value": round(21 + 2 * math.cos(now), 3), "updated_at": iso(now)}
@@ -196,6 +211,7 @@ async def main():
                     mid = zb1_id(ms, client, rid, row["updated_at"], table)
                     if a.ordered:
                         tails[client] = mid
+                    out[who] += 1
                     pair.append(publish(0, mid, msgpack.packb(write), w))
                 await asyncio.gather(*pair)  # started in order: the parent is on the wire first
                 continue
