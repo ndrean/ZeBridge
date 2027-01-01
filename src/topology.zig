@@ -18,6 +18,7 @@
 //! and clients (`web-consumer` imports it directly). That is the whole point of it.
 
 const std = @import("std");
+const utils = @import("utils.zig");
 
 pub const log = std.log.scoped(.topology);
 
@@ -59,6 +60,29 @@ pub const Diagnostic = struct {
 /// Every name the bridge puts on the wire. Slices are owned by the `Owned` that produced
 /// them and live as long as the process.
 pub const Topology = struct {
+    /// Held by a catalogue reload while it changes `tenants`, `public_tables` and the rule maps, and by every
+    /// other thread while it copies what it needs of them: the reload frees the old values. Without it, the fleet
+    /// monitor walked a freed tenant list while tenants were being added, and the bridge panicked (2027-01-01).
+    /// A spin lock: never held across a request.
+    pub var reload_lock: utils.SpinLock = .{};
+
+    /// The tenant list, copied into `a`: for every thread but the replication thread, which alone replaces it.
+    pub fn tenantsCopy(self: *const Topology, a: std.mem.Allocator) ![]const []const u8 {
+        reload_lock.lock();
+        defer reload_lock.unlock();
+        const out = try a.alloc([]const u8, self.tenants.len);
+        for (out, self.tenants) |*to, t| to.* = try a.dupe(u8, t);
+        return out;
+    }
+
+    /// Point at a reload's lists. Once this returns, no other thread reads the old ones: the caller may free them.
+    pub fn replaceLists(self: *Topology, publics: []const []const u8, tenants: []const []const u8) void {
+        reload_lock.lock();
+        defer reload_lock.unlock();
+        self.public_tables = publics;
+        self.tenants = tenants;
+    }
+
     // ─── streams ────────────────────────────────────────────────────────────────
     stream_cdc: []const u8,
     stream_mutations: []const u8,
@@ -588,6 +612,46 @@ pub fn render(
 // ─── tests ──────────────────────────────────────────────────────────────────────
 
 const testing = std.testing;
+
+test "tenantsCopy: a list replaced and freed by another thread is never read" {
+    const a = testing.allocator;
+    const Swapper = struct {
+        fn list(n: usize) ![]const []const u8 {
+            const out = try a.alloc([]const u8, n);
+            for (out) |*t| t.* = try a.dupe(u8, "tenant-name");
+            return out;
+        }
+        fn free(l: []const []const u8) void {
+            for (l) |t| a.free(t);
+            a.free(l);
+        }
+        fn go(t: *Topology, done: *std.atomic.Value(bool)) void {
+            defer done.store(true, .release);
+            for (0..400) |i| {
+                const fresh = list(50 + i % 50) catch return;
+                const old = t.tenants;
+                t.replaceLists(&.{}, fresh);
+                free(old);
+            }
+        }
+    };
+    var topo = Topology.for_tests;
+    topo.tenants = try Swapper.list(50);
+    var done = std.atomic.Value(bool).init(false);
+    const th = try std.Thread.spawn(.{}, Swapper.go, .{ &topo, &done });
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var wrong: usize = 0;
+    while (!done.load(.acquire)) {
+        for (try topo.tenantsCopy(arena.allocator())) |t| {
+            if (!std.mem.eql(u8, t, "tenant-name")) wrong += 1;
+        }
+        _ = arena.reset(.retain_capacity);
+    }
+    th.join();
+    Swapper.free(topo.tenants);
+    try testing.expectEqual(@as(usize, 0), wrong);
+}
 
 test "render: substitutes named placeholders in order" {
     const out = try render(testing.allocator, "cdc.{[tenant]s}.{[table]s}.{[op]s}", &.{

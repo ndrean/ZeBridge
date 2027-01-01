@@ -23,6 +23,7 @@ const config = @import("config.zig");
 const pg_conn = @import("pg_conn.zig");
 const c_imports = @import("c_imports.zig");
 const c = c_imports.c;
+const topology_mod = @import("topology.zig");
 
 const log = std.log.scoped(.catalogue);
 
@@ -172,8 +173,8 @@ fn pruneRules(
 /// collect the scope lists. Never fails:
 /// every degraded shape logs and returns what it could get. Called at boot and again
 /// on every `zebridge_catalogue` row the WAL delivers (§10bj), from the same thread
-/// that reads the maps for CDC — the mutation listener never reads them (it reads the
-/// catalogue itself).
+/// that reads the maps for CDC. The snapshot producer reads them under `Topology.reload_lock`;
+/// the mutation listener never does (it reads the catalogue itself).
 pub fn loadRules(
     allocator: std.mem.Allocator,
     pg_config: *const pg_conn.PgConf,
@@ -222,6 +223,9 @@ pub fn loadRules(
 
     const n: usize = @intCast(c.PQntuples(res));
     out.rows = n;
+    // The snapshot producer reads both maps on its own thread, and values replaced here are freed.
+    // Memory only under this lock: every query of this part has been answered.
+    topology_mod.Topology.reload_lock.lock();
     for (0..n) |i| {
         const tbl = std.mem.span(c.PQgetvalue(res, @intCast(i), 0));
         const tenant_col = std.mem.span(c.PQgetvalue(res, @intCast(i), 1));
@@ -285,6 +289,7 @@ pub fn loadRules(
     // Tables gone from the catalogue: their rules go with them.
     pruneRules(allocator, tenant_rules, &seen, &changed);
     pruneRules(allocator, sync_rules, &seen, &changed);
+    topology_mod.Topology.reload_lock.unlock();
     out.changed = changed.toOwnedSlice(allocator) catch &.{};
 
     // Tenants are data, not config: whoever is mapped today is whose streams boot

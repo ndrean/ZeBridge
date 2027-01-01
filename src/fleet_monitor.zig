@@ -296,13 +296,14 @@ pub const FleetMonitor = struct {
         // lag rows below need, so a client's stream costs nothing more.
         var windows: std.ArrayList(StreamWindow) = .empty;
         try self.windowOf(js, &heads, &windows, a, self.topo.cdc_stream_public, now_ms);
-        for (self.topo.tenants) |tenant| {
+        const all_tenants = try self.topo.tenantsCopy(a);
+        for (all_tenants) |tenant| {
             if (std.mem.eql(u8, tenant, self.topo.open_tenant)) continue;
             const name = try std.fmt.allocPrint(a, "{s}{s}", .{ self.topo.cdc_stream_prefix, tenant });
             try self.windowOf(js, &heads, &windows, a, name, now_ms);
         }
 
-        const archives = self.archivesOf(js, a) catch |err| blk: {
+        const archives = self.archivesOf(js, a, all_tenants) catch |err| blk: {
             log.debug("readings archive poll: {s}", .{@errorName(err)});
             break :blk &.{};
         };
@@ -347,13 +348,13 @@ pub const FleetMonitor = struct {
     /// Each tenant's readings stream against its archive manifest: one STREAM.INFO and one
     /// get of the exact manifest key per tenant. A tenant whose stream does not exist yet
     /// is skipped; the open tenant is always there.
-    fn archivesOf(self: *FleetMonitor, js: nats.JetStream, a: std.mem.Allocator) ![]const ArchiveLag {
+    fn archivesOf(self: *FleetMonitor, js: nats.JetStream, a: std.mem.Allocator, all_tenants: []const []const u8) ![]const ArchiveLag {
         var out: std.ArrayList(ArchiveLag) = .empty;
         var kv: ?nats.KV = js.kvBucket(self.topo.kv_manifests) catch null;
         defer if (kv) |*k| k.deinit();
         var tenants: std.ArrayList([]const u8) = .empty;
         try tenants.append(a, self.topo.open_tenant);
-        for (self.topo.tenants) |t| if (!std.mem.eql(u8, t, self.topo.open_tenant)) try tenants.append(a, t);
+        for (all_tenants) |t| if (!std.mem.eql(u8, t, self.topo.open_tenant)) try tenants.append(a, t);
         for (tenants.items) |tenant| {
             const stream = try std.fmt.allocPrint(a, "{s}{s}", .{ self.topo.readings_stream_prefix, tenant });
             var info = js.getStreamInfo(stream) catch continue;

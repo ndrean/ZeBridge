@@ -2768,8 +2768,9 @@ fn streamSubjectsEqual(have: []const []const u8, wanted: []const []const u8) boo
 /// streams, lift `no_cdc_subject` refusals, and publish the schema of every table that
 /// became routable — the DDL event that would have carried it was refused at the time.
 ///
-/// Runs on the replication thread, which is the only reader of the maps it rewrites;
-/// the mutation listener holds the env-only copy and reads the catalogue itself.
+/// Runs on the replication thread. The snapshot producer and the fleet monitor read what it
+/// rewrites from their own threads, so both sides hold `Topology.reload_lock`; the mutation
+/// listener holds the env-only copy and reads the catalogue itself.
 /// Never fails the loop: a reload that cannot complete logs and leaves the previous
 /// state in place, which is exactly what a restart-only bridge had.
 const LiveCatalogue = struct {
@@ -2824,13 +2825,11 @@ const LiveCatalogue = struct {
                 if (!std.meta.eql(old.advert(k.*), fresh.advert(k.*))) advert_moved.append(self.allocator, k.*) catch {};
             }
         }
-        self.topo.public_tables = fresh.publics;
-        if (fresh.tenants.len > 0) {
-            self.topo.tenants = fresh.tenants;
-        } else {
+        if (fresh.tenants.len == 0) {
             fresh.tenants = old.tenants;
             old.tenants = &.{};
         }
+        self.topo.replaceLists(fresh.publics, if (fresh.tenants.len > 0) fresh.tenants else self.topo.tenants);
         self.cat.* = fresh;
         old.deinit(self.allocator);
 

@@ -561,21 +561,25 @@ pub const GenerationProducer = struct {
 
             // Catalogue first (live), boot-time maps as fallback (env overrides
             // were already merged into those maps at boot — env still wins there).
-            const env_tenant_cols = self.tenant_rules.get(table);
-            const tenant_col_eff: []const u8 =
-                if (env_tenant_cols) |cols| cols[0] else cat_tenant_col;
+            // Copied under the reload's lock: it frees a rule it replaces.
+            const rule_tenant_col: ?[]const u8, const rule_version_col: ?[]const u8, const public = copy: {
+                topology_mod.Topology.reload_lock.lock();
+                defer topology_mod.Topology.reload_lock.unlock();
+                const t: ?[]const u8 = if (self.tenant_rules.get(table)) |cols| try alloc.dupe(u8, cols[0]) else null;
+                const v: ?[]const u8 = if (self.sync_rules.get(table)) |cols| (if (cols.len > 0 and cols[0].len > 0) try alloc.dupe(u8, cols[0]) else null) else null;
+                break :copy .{ t, v, self.topo.isCdcRoutable(table, false) };
+            };
+            const tenant_col_eff = rule_tenant_col orelse cat_tenant_col;
             const tenant_scoped = tenant_col_eff.len > 0;
             // A table no client can follow over CDC gets no chain either: chains seed
             // what CDC then keeps current, and seeding the unfollowable is pure waste.
-            if (!tenant_scoped and !self.topo.isCdcRoutable(table, false)) continue;
+            if (!tenant_scoped and !public) continue;
 
             const allowed: ?[]const []const u8 = if (restricted) self.rules.get(table) else null;
             if (restricted and allowed == null) continue;
 
             const vcol = blk: {
-                if (self.sync_rules.get(table)) |cols| {
-                    if (cols.len > 0 and cols[0].len > 0) break :blk cols[0];
-                }
+                if (rule_version_col) |col| break :blk col;
                 break :blk if (cat_version_col.len > 0)
                     cat_version_col
                 else

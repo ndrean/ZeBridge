@@ -20,6 +20,7 @@
 const std = @import("std");
 const utils = @import("utils.zig");
 const topology_mod = @import("topology.zig");
+const TenantRouting = @import("batch_publisher.zig").TenantRouting;
 
 pub const log = std.log.scoped(.hot);
 
@@ -59,19 +60,13 @@ pub const HotStreams = struct {
         self.streams.deinit(self.allocator);
     }
 
-    /// The stream a CDC subject lands on: `cdc.<tenant>.<table>.<op>` rides
-    /// `CDC_<tenant>` when the second token is a tenant that is not the open one,
-    /// anything else rides `CDC_PUBLIC`. Written into `buf`.
+    /// The stream a CDC subject lands on, read from its shape (`TenantRouting.tenantOf`):
+    /// `CDC_<tenant>`, or `CDC_PUBLIC` for anything else. Written into `buf`. Never from
+    /// `topo.tenants`: a reload frees that list, and this runs on the publisher's thread.
     fn streamOf(self: *const HotStreams, subject: []const u8, buf: []u8) ?[]const u8 {
         if (!std.mem.startsWith(u8, subject, self.topo.subject_cdc_prefix)) return null;
-        var it = std.mem.splitScalar(u8, subject, '.');
-        _ = it.next(); // the prefix
-        const second = it.next() orelse return null;
-        for (self.topo.tenants) |t| {
-            if (std.mem.eql(u8, t, second) and !std.mem.eql(u8, t, self.topo.open_tenant)) {
-                return std.fmt.bufPrint(buf, "{s}{s}", .{ self.topo.cdc_stream_prefix, t }) catch null;
-            }
-        }
+        const r: TenantRouting = .{ .cdc_prefix = self.topo.subject_cdc_prefix, .stream_prefix = self.topo.cdc_stream_prefix, .open_tenant = self.topo.open_tenant };
+        if (r.tenantOf(subject)) |t| return r.streamName(buf, t);
         return self.topo.cdc_stream_public;
     }
 
@@ -131,3 +126,13 @@ pub const HotStreams = struct {
         return out.items;
     }
 };
+
+test "streamOf: a tenant's stream from the subject alone, whether or not the tenant list has it yet" {
+    const topo = topology_mod.Topology.for_tests;
+    const hot = HotStreams.init(std.testing.allocator, &topo, 0, 0);
+    var buf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings("CDC_acme", hot.streamOf("cdc.acme.notes.insert", &buf).?);
+    try std.testing.expectEqualStrings("CDC_acme", hot.streamOf("cdc.acme.notes.insert.batch", &buf).?);
+    try std.testing.expectEqualStrings("CDC_PUBLIC", hot.streamOf("cdc.notes.insert.batch", &buf).?);
+    try std.testing.expect(hot.streamOf("$KV.schemas.notes", &buf) == null);
+}
