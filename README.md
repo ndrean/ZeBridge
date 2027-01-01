@@ -509,7 +509,7 @@ Each figure is one run on the hardware named, not a capacity guarantee.
 | 4             | 12,400 writes/s       | 12,000/s, 81 / 179 ms      | 5,600 writes/s      | 4,000/s, 261 / 566 ms      |
 | 8             | 17,200 writes/s       | 16,000/s, 65 / 231 ms      | 7,400 writes/s      | 4,000/s, 215 / 334 ms      |
 
-On the same machine the work is PostgreSQL's (6.3 cores at 16,000/s, NATS 4.1, the bridge 0.9); 30 ms away the machine is mostly idle and the round trips are the limit. So a hosted PostgreSQL in the same region suits up to about 4,000 to 6,000 writes/s, and a busier hub wants PostgreSQL beside the bridge. A synchronous standby was not part of this measure, and adds waiting.
+On the same machine the work is PostgreSQL's (6.3 cores at 16,000/s, NATS 4.1, the bridge 0.9); 30 ms away the machine is mostly idle and the round trips are the limit. So a cloud PostgreSQL 30 ms away suits up to about 4,000 to 6,000 writes/s, one in the same region more, and a busier hub wants PostgreSQL beside the bridge. A synchronous standby was not part of this measure, and adds waiting.
 
 **The same with parents and children in order**, the SDKs' default: each device sends a parent and its child at once, the child naming its parent, and a foreign key refuses a child applied first. None was refused. 20 s at each rate.
 
