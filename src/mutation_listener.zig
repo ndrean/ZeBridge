@@ -972,6 +972,32 @@ pub const Dispatcher = struct {
         // An existing durable at the old default is raised in place first, or the subscribe
         // below would find a mismatch (it checks every field it asks for).
         ack_limit.ensure(js, self.allocator, self.endpoint_topology.stream_mutations, "bridge_mutations_worker") catch |err| return self.fail(err);
+        // §10eb: the previous instance may have died with writes in flight — fetched,
+        // applied or not, never acked. JetStream redelivers those only when their ack
+        // wait expires, while NEWER messages flow to this instance at once: a DELETE
+        // landed before the UPDATE of the same row that preceded it on the stream
+        // (measured under the wasp: row_deleted for a write published 260 ms before
+        // the delete). Per-row order across a crash holds only if the in-flight ones
+        // are redelivered FIRST, so they are asked back before the first pull
+        // (`ack_limit.giveBack`, before the subscribe, which compares the ack wait);
+        // if NATS refuses, wait one ack wait, as before.
+        {
+            const pending: usize = if (js.getConsumerInfo(self.endpoint_topology.stream_mutations, "bridge_mutations_worker")) |ci| blk: {
+                var info = ci;
+                defer info.deinit();
+                break :blk info.value.num_ack_pending;
+            } else |_| 0;
+            const given = ack_limit.giveBack(js, self.allocator, self.endpoint_topology.stream_mutations, "bridge_mutations_worker", pending > 0) catch |err| return self.fail(err);
+            if (given) {
+                log.info("Mutation dispatcher: {d} write(s) were in flight when the previous instance stopped — given back at once, judged before anything newer (§10eb)", .{pending});
+            } else if (pending > 0) {
+                const wait_ms = config.Nats.mutation_ack_wait_ns / std.time.ns_per_ms + 500;
+                log.info("Mutation dispatcher: {d} write(s) were in flight when the previous instance stopped — waiting {d} ms for their redelivery, so they are judged before anything newer (§10eb)", .{ pending, wait_ms });
+                var slept: u64 = 0;
+                while (slept < wait_ms and !self.should_stop.load(.seq_cst)) : (slept += 100) utils.sleep(100 * std.time.ns_per_ms);
+            }
+        }
+
         // `.stream` given explicitly rather than derived from the subject: grammar.json
         // names it, and the lookup path allocates a name the subscription then owns (see
         // nats.zig/NOTES.md #1).
@@ -994,27 +1020,6 @@ pub const Dispatcher = struct {
             },
         ) catch |err| return self.fail(err);
         defer consumer.deinit();
-
-        // §10eb: the previous instance may have died with writes in flight — fetched,
-        // applied or not, never acked. JetStream redelivers those only when their ack
-        // wait expires, while NEWER messages flow to this instance at once: a DELETE
-        // landed before the UPDATE of the same row that preceded it on the stream
-        // (measured under the wasp: row_deleted for a write published 260 ms before
-        // the delete). Per-row order across a crash holds only if the in-flight ones
-        // are redelivered FIRST — so, if any are pending, wait one ack wait before the
-        // first pull; they then come at the head of it, in stream order.
-        {
-            var ci = js.getConsumerInfo(self.endpoint_topology.stream_mutations, "bridge_mutations_worker") catch null;
-            if (ci) |*info| {
-                defer info.deinit();
-                if (info.value.num_ack_pending > 0) {
-                    const wait_ms = config.Nats.mutation_ack_wait_ns / std.time.ns_per_ms + 500;
-                    log.info("Mutation dispatcher: {d} write(s) were in flight when the previous instance stopped — waiting {d} ms for their redelivery, so they are judged before anything newer (§10eb)", .{ info.value.num_ack_pending, wait_ms });
-                    var slept: u64 = 0;
-                    while (slept < wait_ms and !self.should_stop.load(.seq_cst)) : (slept += 100) utils.sleep(100 * std.time.ns_per_ms);
-                }
-            }
-        }
 
         log.info("Mutation dispatcher: pulling for {d} lane(s), routed by principal and client; up to {d} write(s) pending", .{ self.lanes.len, budget(self.lanes.len) });
         while (!self.should_stop.load(.seq_cst)) self.step(consumer);
