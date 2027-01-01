@@ -1765,6 +1765,19 @@ pub const MutationListener = struct {
             return;
         };
         const js = nats.JetStream.init(nc, .{ .domain = self.endpoint.js_domain });
+        // Recorded once, for those published: a commit each held the release to some 700 a second.
+        // A stop before it publishes them again, which a client takes as the duplicate it is.
+        var sent: std.ArrayList(u8) = .empty;
+        sent.ensureTotalCapacity(a, 21 * @as(usize, @intCast(c.PQntuples(r))) + 2) catch return; // an i64, its comma
+        sent.appendAssumeCapacity('{');
+        defer if (sent.items.len > 1) {
+            sent.items[sent.items.len - 1] = '}'; // over the last comma
+            sent.appendAssumeCapacity(0);
+            const ids = [_]?[*:0]const u8{sent.items[0 .. sent.items.len - 1 :0].ptr};
+            const done = c.PQexecParams(conn, "SELECT zebridge_private.park_verdict_delivered(x) FROM unnest($1::bigint[]) x", 1, null, &ids, null, null, 0);
+            defer c.PQclear(done);
+            if (c.PQresultStatus(done) != c.PGRES_TUPLES_OK) log.warn("park verdict accounting deferred: {s}", .{c.PQerrorMessage(conn)});
+        };
         var i: c_int = 0;
         while (i < c.PQntuples(r)) : (i += 1) {
             const principal = std.mem.span(c.PQgetvalue(r, i, 1));
@@ -1775,10 +1788,7 @@ pub const MutationListener = struct {
                 return;
             };
             defer published.deinit();
-            const delivered = [_]?[*:0]const u8{c.PQgetvalue(r, i, 0)};
-            const done = c.PQexecParams(conn, "SELECT zebridge_private.park_verdict_delivered($1)", 1, null, &delivered, null, null, 0);
-            defer c.PQclear(done);
-            if (c.PQresultStatus(done) != c.PGRES_TUPLES_OK) return;
+            sent.print(a, "{s},", .{std.mem.span(c.PQgetvalue(r, i, 0))}) catch return;
         }
     }
 
@@ -1810,7 +1820,7 @@ pub const MutationListener = struct {
             return;
         };
         // Binary result retains bytea exactly; all other columns are UTF-8 strings.
-        const r = c.PQexecParams(conn, "SELECT principal,message_id,route,payload,headers::text FROM zebridge_private.parked_mutations_ready($1,256)", 1, null, &vals, null, null, 1);
+        const r = c.PQexecParams(conn, "SELECT principal,message_id,route,payload,headers::text FROM zebridge_private.parked_mutations_ready($1,4096)", 1, null, &vals, null, null, 1);
         defer c.PQclear(r);
         if (c.PQresultStatus(r) != c.PGRES_TUPLES_OK) {
             log.warn("park release scan failed: {s}", .{c.PQerrorMessage(conn)});
@@ -1835,8 +1845,23 @@ pub const MutationListener = struct {
         }
         self.parked_replay = true;
         defer self.parked_replay = false;
-        if (n > 0) self.applyBatched(conn, nc, pointers) catch {
-            for (pointers) |msg| {
+        // Whole chains, a batch at a time. The lane's own writes wait meanwhile: two seconds, and the
+        // next sweep finds the rest.
+        const until = std.Io.Clock.awake.now(self.io).toMilliseconds() + 2000;
+        var at: usize = 0;
+        while (at < n and std.Io.Clock.awake.now(self.io).toMilliseconds() < until) {
+            const batch = pointers[at..@min(n, at + 256)];
+            at += batch.len;
+            self.replayParked(conn, nc, batch, a);
+            ordered_ingress.settle(conn) catch |err| log.warn("park credit settlement deferred: {s}", .{@errorName(err)});
+            // Still elected: the verdicts of what the replay just released (left to their credits).
+            self.deliverParkVerdicts(conn, nc);
+        }
+    }
+
+    fn replayParked(self: *MutationListener, conn: ?*c.PGconn, nc: *nats.Connection, batch: []const *nats.JetStreamMessage, a: std.mem.Allocator) void {
+        self.applyBatched(conn, nc, batch) catch {
+            for (batch) |msg| {
                 self.parked_attempt = false;
                 self.processOne(conn, nc, msg);
                 if (!self.parked_attempt) continue;
@@ -1851,9 +1876,6 @@ pub const MutationListener = struct {
                 c.PQclear(f);
             }
         };
-        ordered_ingress.settle(conn) catch |err| log.warn("park credit settlement deferred: {s}", .{@errorName(err)});
-        // Still elected: the verdicts of what the replay just released (left to their credits).
-        self.deliverParkVerdicts(conn, nc);
     }
 
     /// A claim's credit, remembered by ID. Only the statuses whose transaction the bridge then

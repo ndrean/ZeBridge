@@ -555,13 +555,20 @@ class Suite:
             SELECT w, id, zebridge_private.receipt_month(id), pred, r, 'body', '{}', sha256(int4send(octet_length(r))||r||'body'::bytea), 1
             FROM generate_series(1,300) c, generate_series(1,60) n, LATERAL (SELECT 'crowd'||c AS w, '%s-crowd'||n||'-v' AS id,
                  '%s-crowd'||(n-1)||'-v' AS pred, convert_to('mutation.crowd'||c||'.gate_scope.insert','UTF8') AS r) x;
+            INSERT INTO zebridge_private.mutation_park_quota(principal,rows,bytes) SELECT 'crowd'||c, 60, 60 FROM generate_series(1,300) c;
             INSERT INTO zebridge_private.receipts(principal,message_id,id_month,fingerprint,outcome)
             SELECT 'crowd'||c, id, zebridge_private.receipt_month(id), sha256('x'), '{"status":"accepted"}' FROM generate_series(1,300) c, (SELECT '%s-crowd0-v' AS id) x;
             """ % ((f'zb1-t{self.clock}-INSERT-client-tab-k1',)*3))
         t=time.monotonic()
-        depths=self.db.run("SELECT string_agg(DISTINCT split_part(message_id,'-',7),','), count(*) FROM zebridge_private.parked_mutations_ready('gate_pub',256)")
+        depths=self.db.run("SELECT min(split_part(message_id,'-',7)), count(*) FROM zebridge_private.parked_mutations_ready('gate_pub',256)")
         took=time.monotonic()-t
         self.check(f'a crowd of parked chains is searched from its heads ({took:.2f}s, {depths})',took<2 and depths=='crowd1|256')
+        # Whole chains: 256 rows are 5 clients' (60 each), not one write of each of 256. A client that gets a verdict sends
+        # its next write, which parks behind what is left of its chain: one of each kept the queue full for ever.
+        chains=self.db.run("SELECT count(DISTINCT principal), count(*) FROM zebridge_private.parked_mutations_ready('gate_pub',256)")
+        self.check(f'whole chains are released, one client after the other ({chains})',chains=='5|256')
+        whole=self.db.run("SELECT bool_and(n=60), sum(n) FROM (SELECT count(*) n FROM zebridge_private.parked_mutations_ready('gate_pub',4096) GROUP BY principal ORDER BY count(*) DESC LIMIT 68) x")
+        self.check(f'a large window holds complete chains ({whole})',whole=='t|4080')
         self.db.run('ROLLBACK;')
 
     def batch_and_cycles(self):
