@@ -127,6 +127,22 @@ storm/ramp.sh run --steps 1000 --writers 200 --rate 50,100,200,400,800 --period 
 GUARD=--allow-restart storm/ramp.sh run --steps 1000 --writers 200 --rate 200 --period 300 --settle 300 --hold 2 --no-cut
 ```
 
+### The write path alone
+
+Full clients each keep a replica, and a machine full of them runs out before the hub does, at about 2,000 writes a second. `send` writes as the same enrolled devices do, one connection each, and waits for every verdict, but keeps no replica. It finds the hub's limit and says nothing about exactness, which stays the job of `run`.
+
+```sh
+storm/ramp.sh send --tenants 200 --rate 2000,4000,8000,16000 --seconds 20
+```
+
+With `--ordered`, a device sends a parent and its child at once, in order, as the client libraries do by default. It needs this column once; a child applied before its parent is then refused by PostgreSQL, and the rate is not held:
+
+```sql
+ALTER TABLE public.storm_items ADD COLUMN parent text REFERENCES public.storm_items(id);
+```
+
+The Compose route limits each device and each tenant to 100 writes a second (`MUTATION_RATE_PER_PRINCIPAL` in `.env`): set it to 0 for this, and compare `ZB_INGRESS_LANES`. With full clients at more than 1,000 writes a second, give `run` a shorter `--trim 3`, or the replicas' write-ahead logs fill the disk.
+
 ### Many tenants
 
 The ramp puts every client in one tenant: that loads connections and fan-out. Many tenants load something else: each one has its own streams, and nats-server flushes each busy stream to disk on its own timer. `tenants` replaces `invites`, and makes two clients for each tenant, one that writes and one that reads:

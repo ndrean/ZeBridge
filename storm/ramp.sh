@@ -4,6 +4,7 @@
 #   GEN=debian@1.2.3.4 storm/ramp.sh setup              # Python, the package at the hub's version, the scripts
 #   GEN=debian@1.2.3.4 storm/ramp.sh enroll storm/ramp-codes.txt   # one identity per invite; the codes stay in no file on GEN
 #   GEN=debian@1.2.3.4 storm/ramp.sh run [ramp.py run's options]
+#   GEN=debian@1.2.3.4 storm/ramp.sh send [send.py's options]   # writes without replicas, to find the hub's own limit
 #   GEN=debian@1.2.3.4 storm/ramp.sh stop               # at any moment
 #
 # HUB (with BRIDGE, its URL) is the hub in use unless given: compose-hub.sh makes one to break. It only answers questions
@@ -16,7 +17,7 @@ HUB=${HUB:-debian@141.95.95.12} BRIDGE=${BRIDGE:-https://bridge.zebridge.eu}
 [ "${HUB#*@}" = 141.95.95.12 ] || TRUTH=${TRUTH:-"'$H/compose-hub.sh' sql"}
 [ "${GEN#*@}" != "${HUB#*@}" ] || { echo "GEN is the hub: the clients would share its memory" >&2; exit 1; }
 on() { ssh -o BatchMode=yes -o ServerAliveInterval=10 -o ServerAliveCountMax=6 "$GEN" "$@"; }
-cmd=${1:?setup, enroll, run or stop}; shift
+cmd=${1:?setup, enroll, run, send or stop}; shift
 case $cmd in
 setup)
   V=${VERSION:-$(ssh -o BatchMode=yes "$HUB" '[ ! -x /usr/bin/bridge ] || exec /usr/bin/bridge --version
@@ -52,6 +53,11 @@ run)
   for f in ramp.jsonl machine.csv; do on "cat ramp/$f" > "$R/$f" || true; done
   echo "results: $R"
   ;;
+send)
+  # no replicas: the hub's write path alone. Python packages setup does not bring
+  scp -q "$H/send.py" "$H/../scripts/bench/ingress_load.py" "$GEN:ramp/"
+  on "cd ramp && venv/bin/pip install -q nats-py nkeys msgpack && ulimit -n 65536 && exec venv/bin/python send.py ids $*"
+  ;;
 stop) on 'sudo systemctl stop ramp' ;;
-*) echo "setup, enroll, run or stop" >&2; exit 1 ;;
+*) echo "setup, enroll, run, send or stop" >&2; exit 1 ;;
 esac

@@ -501,6 +501,24 @@ Each figure is one run on the hardware named, not a capacity guarantee.
 
 **What sets the write ceiling.** All writes go through the same ingress lanes, each with one connection to PostgreSQL, so the ceiling is the hub's total, shared by every tenant: more tenants do not add capacity, more lanes do (8 at most). For unordered inserts with the database 29 ms away, all eight lanes were busy, each averaging about 4 ms a write, which gives roughly 2,000 writes/s across the bridge; database round-trip time was the main constraint, with PostgreSQL waiting on the bridge and no lock contention ([COMPARISON](COMPARISON.md#writes-the-same-machine-then-29-ms-away)). Ordered writes (the SDKs' default) were not measured there. With the database on the same machine the same bridge took 10,000 writes/s. So the distance between the bridge and PostgreSQL sets the ceiling: put the bridge next to the database. 2,000 writes/s is 20,000 devices each sending one write every 10 seconds.
 
+**Write speed on a larger server: PostgreSQL on the same machine, or 30 ms away as in the cloud.** 0.3.14 by the Compose route, the bridge, NATS and PostgreSQL 18 on one machine (16 cores, 61 GB), no standby; 400 devices in 200 tenants on a second machine, each write an independent insert. The "30 ms away" columns stand for a cloud PostgreSQL in another region: the same PostgreSQL, on the same server, with 30 ms added to every answer. A hosted one also has its own CPU, disk and connection limits, which this does not show. The write rate limit was off (the Compose route sets 100 writes/s per device and per tenant). The devices keep no local database: this measures speed, and the exactness of replicas is tested apart. "Held" is the highest rate tried at which writes were answered as fast as they were sent, 99 % of them within 2 s. Every one of the 2.8 million accepted writes was in PostgreSQL. Measured 2027-01-01 (`storm/ramp.sh send`).
+
+| Ingress lanes | Ceiling, same machine | Held, verdict median / p99 | Ceiling, 30 ms away | Held, verdict median / p99 |
+| ------------- | --------------------- | -------------------------- | ------------------- | -------------------------- |
+| 1             | 3,300 writes/s        | 3,000/s, 36 / 122 ms       | 1,400 writes/s      | 1,000/s, 222 / 676 ms      |
+| 4             | 12,400 writes/s       | 12,000/s, 81 / 179 ms      | 5,600 writes/s      | 4,000/s, 261 / 566 ms      |
+| 8             | 17,200 writes/s       | 16,000/s, 65 / 231 ms      | 7,400 writes/s      | 4,000/s, 215 / 334 ms      |
+
+On the same machine the work is PostgreSQL's (6.3 cores at 16,000/s, NATS 4.1, the bridge 0.9); 30 ms away the machine is mostly idle and the round trips are the limit. So a cloud PostgreSQL 30 ms away suits up to about 4,000 to 6,000 writes/s, one in the same region more, and a busier hub wants PostgreSQL beside the bridge. A synchronous standby was not part of this measure, and adds waiting.
+
+**The same with parents and children in order**, the SDKs' default: each device sends a parent and its child at once, the child naming its parent, and a foreign key refuses a child applied first. None was refused. 20 s at each rate.
+
+| Ingress lanes | Held, same machine, verdict median / p99 | Held, 30 ms away, verdict median / p99 |
+| ------------- | ---------------------------------------- | -------------------------------------- |
+| 1             | 3,000/s, 40 / 137 ms                     | 1,000/s, 221 / 412 ms                  |
+| 4             | 8,000/s, 10 / 35 ms                      | 4,000/s, 219 / 328 ms                  |
+| 8             | 16,000/s, 22 / 277 ms                    | 6,000/s, 199 / 292 ms                  |
+
 **The rate limit sets what one tenant gets.** By default there is none (`MUTATION_RATE_PER_PRINCIPAL=0`), and a tenant can use the whole ceiling. Set, it applies to each principal and to each tenant: at 100 per second (burst 200, this hub's setting) one tenant is held to about 100 writes/s, whatever the hub could take. The comparison's runs had it off. See [Write limits, as a client sees them](OPERATIONS.md#write-limits-as-a-client-sees-them).
 
 **On one machine, and earlier deployments.**
