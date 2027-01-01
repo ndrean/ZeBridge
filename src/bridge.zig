@@ -1388,7 +1388,9 @@ pub fn main(init: std.process.Init) !void {
     };
     // Not fatal: readings are beside the bridge's job, and a deployment without sensors
     // must not stop over them.
+    var readings_made = true;
     reconcileReadingsStreams(allocator, &publisher, &runtime_config.topology, readingsLimits(&runtime_config)) catch |err| {
+        readings_made = false;
         log.err("📟 the readings streams could not be reconciled ({s}) — sensors' readings are not stored until the next boot", .{@errorName(err)});
     };
     reconcileReplicas(allocator, &publisher) catch |err| {
@@ -1658,6 +1660,7 @@ pub fn main(init: std.process.Init) !void {
         &drops_reg,
     );
     defer event_proc.deinit();
+    if (readings_made) for (runtime_config.topology.tenants) |t| try event_proc.noteStreams(t);
     event_proc.newSession(init.io);
     event_proc.cat = &cat; // §10df: the descriptor carries each table's seed_epoch
     event_proc.publication = pub_name_z; // §10ff: column lists are this publication's
@@ -2090,6 +2093,11 @@ pub fn main(init: std.process.Init) !void {
             last_ack_lsn = 0;
             log.warn("🔁 NATS was away or lost messages — reopening replication: the slot sends again everything not confirmed yet", .{});
             pg_stream.disconnect();
+            // A CDC stream lost there refuses its next publish, and the restart that follows checks everything.
+            // Nobody would notice a readings stream: the sensors publish to it, not the bridge.
+            event_proc.forgetStreams();
+            reconcileReadingsStreams(allocator, &publisher, &runtime_config.topology, readingsLimits(&runtime_config)) catch |err|
+                log.err("📟 the readings streams could not be checked after NATS came back ({s}) — one it lost stores nothing until the next mapping or restart", .{@errorName(err)});
         }
 
         // Zero-allocation ring buffer: no need to reclaim events!
@@ -2803,12 +2811,23 @@ const LiveCatalogue = struct {
         self.cat.* = fresh;
         old.deinit(self.allocator);
 
-        reconcileCdcStreams(self.allocator, publisher, self.topo, self.stream_limits) catch |err| {
+        // Only the tenants not known to have their streams: this runs between two transactions, and asking NATS
+        // about 1,000 tenants held every tenant's changes for half a second at each new one.
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        var scope = self.topo.*;
+        scope.tenants = event_proc.tenantsWithoutStreams(arena.allocator()) catch self.topo.tenants;
+        var made = true;
+        reconcileCdcStreams(self.allocator, publisher, &scope, self.stream_limits) catch |err| {
+            made = false;
             log.err("🗂️ catalogue reloaded but the streams could not be reconciled ({s}) — a new public table stays unrouted until the next row", .{@errorName(err)});
         };
-        reconcileReadingsStreams(self.allocator, publisher, self.topo, self.readings_limits) catch |err| {
+        reconcileReadingsStreams(self.allocator, publisher, &scope, self.readings_limits) catch |err| {
+            made = false;
             log.err("📟 a new tenant's readings stream could not be made ({s}) — its sensors' readings are not stored until the next reload", .{@errorName(err)});
         };
+        // Not noted: asked about again at the next mapping.
+        if (made) for (scope.tenants) |t| event_proc.noteStreams(t) catch {};
 
         // Symmetric, per table the read changed: routable now → lift a standing
         // `no_cdc_subject` refusal and publish the schema its refused DDL event never

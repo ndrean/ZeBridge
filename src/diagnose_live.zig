@@ -734,7 +734,7 @@ fn clientContract(a: std.mem.Allocator, js: nats.JetStream, conn: *c.PGconn, top
         var tkv = js.kvBucket(topo.kv_tenants) catch null;
         if (tkv) |*kv| {
             defer kv.deinit();
-            const pres = c.PQexec(conn, "SELECT DISTINCT principal FROM public.zebridge_user_tenants ORDER BY 1");
+            const pres = c.PQexec(conn, "SELECT DISTINCT principal FROM public.zebridge_user_tenants WHERE principal <> 'zb_sweeper' ORDER BY 1");
             defer c.PQclear(pres);
             if (c.PQresultStatus(pres) == c.PGRES_TUPLES_OK) {
                 const np: usize = @intCast(c.PQntuples(pres));
