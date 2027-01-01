@@ -131,12 +131,13 @@ async def main():
     async def quiet(_e):
         pass  # a server that is being killed: the connection comes back by itself
 
-    conns = []
+    conns, held = [], {}
     for name, url, creds in devices:
         async def back(who=len(conns)):  # as the library does: what has no verdict is sent again on reconnecting
+            held[who] = time.monotonic() + 5 * random.random()  # one moment for the whole device: its writes keep their order
             for mid, (_, delay, body, w) in list(owed.items()):
                 if w % len(conns) == who:
-                    owed[mid] = (time.monotonic() + 5 * random.random(), delay, body, w)
+                    owed[mid] = (held[who], delay, body, w)
 
         keep = {"max_reconnect_attempts": -1, "error_cb": quiet, "reconnected_cb": back} if a.resend else {}
         nc = await nats.connect(url, **keep, user_credentials=creds, inbox_prefix=f"_INBOX.{name}".encode())
@@ -146,8 +147,13 @@ async def main():
     sent_log = []  # (msg_id, body) for the dup variant's phase 2
 
     async def publish(ph, mid, body, w=0):
-        name, _, js = conns[w % len(conns)]
+        name, nc, js = conns[w % len(conns)]
         sent_at[mid] = (time.monotonic(), ph)
+        if a.resend and (not nc.is_connected or time.monotonic() < held.get(w % len(conns), 0) + 1.5):
+            # away, or not yet sent again: a new write waits behind the older ones, as in the library's outbox
+            owed[mid] = (held.get(w % len(conns), 0) if nc.is_connected else time.monotonic() + a.resend, a.resend * 2, body, w)
+            phases[ph].sent += 1
+            return
         if a.resend:
             owed[mid] = (time.monotonic() + a.resend, a.resend * 2, body, w)
             phases[ph].sent += 1
@@ -163,16 +169,15 @@ async def main():
         while True:
             await asyncio.sleep(1)
             late = [(mid, *o) for mid, o in owed.items() if time.monotonic() > o[0]]  # oldest first
+            going = []
             for mid, _, delay, body, w in late:
                 name, nc, js = conns[w % len(conns)]
                 if mid not in owed or not nc.is_connected:
                     continue
                 owed[mid] = (time.monotonic() + delay + random.random(), min(delay * 2, 60), body, w)
                 resent[0] += 1
-                try:
-                    await js.publish(f"mutation.{name}.{table}.insert", body, headers={"Nats-Msg-Id": mid})
-                except Exception:
-                    pass  # still owed
+                going.append(js.publish(f"mutation.{name}.{table}.insert", body, headers={"Nats-Msg-Id": mid}))
+            await asyncio.gather(*going, return_exceptions=True)  # started in order; what fails is still owed
 
     async def worker(w, until):
         sid = a.first_id + w
