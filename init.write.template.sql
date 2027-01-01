@@ -1925,6 +1925,9 @@ LANGUAGE plpgsql SECURITY DEFINER SET jit = off SET search_path = pg_catalog AS 
 DECLARE i integer; j integer; d record; claim record; prior text[] := '{}'; saved zebridge_private.mutation_parked%ROWTYPE;
     fast boolean;
     fast_fps bytea[];
+    parked boolean[];
+    gone bigint;
+    budget integer;
     guard_keys text[];
     guard_on boolean;
     floor_ms bigint;
@@ -1942,12 +1945,14 @@ BEGIN
     -- safe only when every candidate below can be claimed in this transaction.
     -- Any exception falls through WITHOUT changing guards, parks or counters to
     -- the full decision table below. In particular duplicates/conflicts/expiry,
-    -- unknown outcomes, parked releases and mixed legacy batches keep their paths.
+    -- unknown outcomes and mixed legacy batches keep their paths. A parked write is in:
+    -- what a crash left behind comes back in whole batches, and one at a time costs 1 ms each.
     IF cardinality(p_ids) > 0 AND NOT EXISTS (
         SELECT 1 FROM unnest(p_ordered) x WHERE x IS DISTINCT FROM true
     ) THEN
         SELECT min_accepted_ms, completion_guard INTO STRICT floor_ms, guard_on
           FROM zebridge_private.receipt_policy;
+        SELECT max_attempts INTO STRICT budget FROM zebridge_private.mutation_park_policy;
         WITH inputs AS MATERIALIZED (
             SELECT x.*, zebridge_private.receipt_created_ms(x.id) AS ms,
                    zebridge_private.receipt_created_ms(x.pred) AS pred_ms,
@@ -1964,7 +1969,9 @@ BEGIN
                    AND x.ms IS NOT NULL AND x.ms >= floor_ms AND x.ms <= now_ms + 60000
                    AND octet_length(x.id) BETWEEN 1 AND 512 AND x.id !~ '[.*>\x01-\x20\x7f]'
                    AND own_pos.copies = 1
-                   AND own_receipt.message_id IS NULL AND own_park.message_id IS NULL
+                   AND own_receipt.message_id IS NULL
+                   AND (own_park.message_id IS NULL OR (own_park.fingerprint = x.fp
+                        AND own_park.predecessor IS NOT DISTINCT FROM x.pred AND own_park.attempts < budget))
                    AND (x.pred IS NULL OR (
                        x.pred_ms IS NOT NULL AND x.pred_ms <= x.ms AND x.pred <> x.id
                        AND octet_length(x.pred) BETWEEN 1 AND 512 AND x.pred !~ '[.*>\x01-\x20\x7f]'
@@ -1975,8 +1982,9 @@ BEGIN
                            AND pred_receipt.outcome->>'status' IN ('accepted','stale','row_deleted','rejected')
                          ELSE pred_pos.first_n < x.n END)
                    )),false)),false),
-               array_agg(x.fp ORDER BY x.n), array_agg(x.pr || chr(31) || x.id ORDER BY x.n)
-          INTO fast, fast_fps, guard_keys
+               array_agg(x.fp ORDER BY x.n), array_agg(x.pr || chr(31) || x.id ORDER BY x.n),
+               array_agg(own_park.message_id IS NOT NULL ORDER BY x.n)
+          INTO fast, fast_fps, guard_keys, parked
           FROM inputs x
           JOIN positions own_pos ON own_pos.pr=x.pr AND own_pos.id=x.id
           LEFT JOIN positions pred_pos ON pred_pos.pr=x.pr AND pred_pos.id=x.pred
@@ -1990,14 +1998,29 @@ BEGIN
                AND pred_park.message_id=x.pred AND pred_park.id_month=x.pred_month;
         -- The joins must not accidentally discard an invalid/null identity.
         IF fast AND cardinality(fast_fps)=cardinality(p_ids) THEN
+            IF true = ANY(parked) THEN
+                -- Each row is under its own receipt lock, which the caller holds.
+                WITH taken AS (
+                    DELETE FROM zebridge_private.mutation_parked p
+                     USING unnest(p_principals,p_ids,parked) WITH ORDINALITY x(pr,id,was,n)
+                     WHERE x.was AND p.principal=x.pr AND p.message_id=x.id AND p.id_month=zebridge_private.receipt_month(x.id)
+                    RETURNING p.principal,p.message_id,p.charged_bytes,x.n
+                )
+                INSERT INTO zebridge_private.mutation_park_credit(principal,message_id,charged_bytes,verdict_pending,publication)
+                SELECT t.principal,t.message_id,t.charged_bytes,true,p_publication FROM taken t ORDER BY t.n;
+                GET DIAGNOSTICS gone = ROW_COUNT;
+                IF gone <> cardinality(array_positions(parked,true)) THEN
+                    RAISE EXCEPTION 'a parked write changed under its receipt lock' USING ERRCODE = 'ZBG01';
+                END IF;
+            END IF;
             IF guard_on THEN
                 INSERT INTO zebridge_private.receipt_guards AS g(txid,expected_keys,expected_fps)
                 VALUES(pg_current_xact_id(),guard_keys,fast_fps)
                 ON CONFLICT(txid) DO UPDATE SET expected_keys=g.expected_keys || EXCLUDED.expected_keys,
                                                 expected_fps=g.expected_fps || EXCLUDED.expected_fps;
             END IF;
-            RETURN QUERY SELECT n::integer,'claimed'::text,NULL::jsonb,fp,false
-                FROM unnest(fast_fps) WITH ORDINALITY x(fp,n) ORDER BY n;
+            RETURN QUERY SELECT n::integer,'claimed'::text,NULL::jsonb,fp,was
+                FROM unnest(fast_fps,parked) WITH ORDINALITY x(fp,was,n) ORDER BY n;
             RETURN;
         END IF;
     END IF;

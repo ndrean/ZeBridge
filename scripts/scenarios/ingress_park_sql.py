@@ -460,13 +460,15 @@ class Suite:
                 return 'ARRAY['+','.join('NULL' if x is None else lit(x) for x in xs)+']::'+typ+'[]'
             prs=principals or ['alice']*len(ids)
             return (f"SELECT zebridge_private.lock_receipts({arr(prs)},{arr(ids)});"
-                f"SELECT jsonb_agg(jsonb_build_array(status,encode(fingerprint,'hex'),outcome) ORDER BY ord) FROM zebridge_private.lookup_ordered_receipts("
+                f"SELECT jsonb_agg(jsonb_build_array(status,encode(fingerprint,'hex'),outcome,released) ORDER BY ord) FROM zebridge_private.lookup_ordered_receipts("
                 f"{arr(prs)},{arr(ids)},{arr(['route']*len(ids),'bytea')},{arr(payloads or ['body']*len(ids),'bytea')},"
                 f"ARRAY[{','.join('true' if fast else 'NULL::boolean' for _ in ids)}],{arr(preds)});")
         def compare(label,ids,preds,**kw):
             answers=[]
             for fast in [True,False]:
-                answers.append(self.w.run('BEGIN;'+gate(ids,preds,fast,**kw)).splitlines()[-1])
+                # What it answers, and what it did: the rows still parked and the credits owed.
+                answers.append(self.w.run('BEGIN;'+gate(ids,preds,fast,**kw)+f'''RESET ROLE; SELECT (SELECT coalesce(jsonb_agg(message_id ORDER BY principal,message_id),'[]') FROM zebridge_private.mutation_parked)
+                    ||(SELECT coalesce(jsonb_agg(jsonb_build_array(principal,message_id,charged_bytes,verdict_pending,publication) ORDER BY credit_id),'[]') FROM zebridge_private.mutation_park_credit); SET ROLE "{self.writer}";''').splitlines()[-2:])
                 self.w.run('ROLLBACK;')
             self.check(label,answers[0]==answers[1])
         a,b,c=[self.mid('set_'+x) for x in 'abc']
@@ -489,6 +491,13 @@ class Suite:
         self.w.run(self.park(b,a))
         compare('bulk preserves park release and credit path',[a,b,c],[None,a,b])
         compare('bulk preserves conflicting parked fingerprint',[b],[a],payloads=['changed'])
+        compare('bulk preserves a parked write resent with another predecessor',[b],[c])
+        self.w.run(self.park(c,b)); self.w.run(self.park(b,a,principal='bob'))
+        compare('bulk releases a whole parked chain with its parent',[a,b,c],[None,a,b])
+        compare('bulk releases one principal and not its namesake',[a,b],[None,a],principals=['bob','bob'])
+        compare('bulk keeps a parked chain whose parent is absent',[b,c],[a,b])
+        self.db.run(f"UPDATE zebridge_private.mutation_parked SET attempts=(SELECT max_attempts FROM zebridge_private.mutation_park_policy) WHERE principal='alice' AND message_id={lit(b)}")
+        compare('bulk ends a parked write whose attempts are spent',[a,b,c],[None,a,b])
         self.balanced('bulk differential rollbacks leave park accounting intact')
         self.reset()
         # Prove the common path does not hide scalar calls behind a batch wrapper.
@@ -503,8 +512,20 @@ class Suite:
             self.check('256-write ordered batch never calls scalar gates',len(result)==256 and all(r[0]=='claimed' for r in result))
             self.check('bulk registers all 256 guarded fingerprints once',self.w.run(f'RESET ROLE; SELECT cardinality(expected_keys)=256 AND cardinality(expected_fps)=256 FROM zebridge_private.receipt_guards WHERE txid=pg_current_xact_id(); SET ROLE "{self.writer}";')=='t')
             self.w.run('ROLLBACK;')
+            for definition in definitions:self.db.run(definition)
+            for i in range(1,256):self.w.run(self.park(ids[i],ids[i-1]))
+            for definition in definitions:
+                self.db.run(definition.split('AS $function$')[0]+"AS $function$ BEGIN RAISE EXCEPTION 'scalar gate called'; END; $function$;")
+            # A queue left by a crash comes back in such batches: one write at a time, it took 1 ms each.
+            result=json.loads(self.w.run('BEGIN;'+gate(ids,[None]+ids[:-1])).splitlines()[-1])
+            self.check('256 writes, 255 of them parked, never call scalar gates',[r[0] for r in result]==['claimed']*256 and [r[3] for r in result]==[False]+[True]*255)
+            self.check('each parked write left one credit',self.w.run(f'RESET ROLE; SELECT (SELECT count(*) FROM zebridge_private.mutation_parked)=0 AND (SELECT count(DISTINCT message_id)=255 AND count(*)=255 FROM zebridge_private.mutation_park_credit); SET ROLE "{self.writer}";').splitlines()[-1]=='t')
+            self.w.run('ROLLBACK;')
+            self.check('a rollback parks them again',self.db.run('SELECT (SELECT count(*) FROM zebridge_private.mutation_parked)=255 AND NOT EXISTS (SELECT 1 FROM zebridge_private.mutation_park_credit)')=='t')
+            self.balanced('255 parked writes released and rolled back: counters exact')
         finally:
             for definition in definitions:self.db.run(definition)
+        self.reset()
         doomed=self.session(name='bulk_missing_receipt',writer=True)
         try:
             doomed.run('BEGIN;'+gate([a,b],[None,a])+"INSERT INTO park_effect VALUES ('bulk_orphan'); COMMIT;")
