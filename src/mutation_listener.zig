@@ -1722,6 +1722,10 @@ pub const MutationListener = struct {
         const principal = a.dupeSentinel(u8, mutation.principal, 0) catch return;
         const id = a.dupeSentinel(u8, msgIdOf(msg).?, 0) catch return;
         const state = ordered_ingress.park(a, conn, principal, id, route, msg.msg.data, predecessor, msg.metadata.sequence.stream) catch return self.receiptTrouble(conn, nc, msg, mutation.principal);
+        self.answerParked(a, conn, nc, msg, principal, id, state);
+    }
+
+    fn answerParked(self: *MutationListener, a: std.mem.Allocator, conn: ?*c.PGconn, nc: *nats.Connection, msg: *nats.JetStreamMessage, principal: [:0]const u8, id: [:0]const u8, state: []const u8) void {
         if (std.mem.eql(u8, state, "parked")) {
             _ = ingress_stats.parked.fetchAdd(1, .monotonic);
             // A lost ack: JetStream redelivers the parked write into an ordinary lane batch.
@@ -2591,7 +2595,8 @@ pub const MutationListener = struct {
         if (self.parked_replay and faultAt(.ordered_after_commit)) std.process.exit(70);
 
         // ── Verdicts and acks, now that the outcomes are durable ──
-        for (items.items) |it| {
+        var waiting: std.ArrayList(usize) = .empty;
+        for (items.items, 0..) |it, k| {
             const src = if (it.claim.status == .repeat) items.items[it.first] else it;
             if (src.claim.status == .claimed and src.refused != null) {
                 const err = src.refused.?;
@@ -2617,13 +2622,51 @@ pub const MutationListener = struct {
                 }
                 self.publishVerdict(conn_nats, it.msg, it.mutation.principal, pnd.outcome.wireName(), if (pnd.clamped) "version_clamped" else "");
             } else if (src.claim.status == .waiting) {
-                self.parkWaiting(a, conn, conn_nats, it.msg, it.mutation, it.route, it.envelope.predecessor);
+                waiting.append(a, k) catch self.parkWaiting(a, conn, conn_nats, it.msg, it.mutation, it.route, it.envelope.predecessor);
                 continue;
             } else {
                 self.answerUnclaimed(a, conn_nats, it.msg, it.mutation, src.claim);
             }
             it.msg.ack() catch {};
         }
+        if (waiting.items.len == 0) return;
+        const states = self.parkBatch(a, conn, items.items, waiting.items) catch |err| {
+            // One write may be what failed it: each alone, so the others are still parked.
+            log.warn("⚠️  {d} waiting write(s) could not be parked together ({s}) — one at a time", .{ waiting.items.len, @errorName(err) });
+            for (waiting.items) |k| {
+                const it = items.items[k];
+                self.parkWaiting(a, conn, conn_nats, it.msg, it.mutation, it.route, it.envelope.predecessor);
+            }
+            return;
+        };
+        for (waiting.items, states) |k, state| {
+            const it = items.items[k];
+            self.answerParked(a, conn, conn_nats, it.msg, it.principal_z, it.id_z, state);
+        }
+    }
+
+    /// The writes of a batch that wait, parked in one call: each alone paid a round trip,
+    /// 30 ms each to a database in another building, with its lane's other writes behind it.
+    fn parkBatch(self: *MutationListener, a: std.mem.Allocator, conn: ?*c.PGconn, items: anytype, waiting: []const usize) ![]const []const u8 {
+        _ = self;
+        if (c.PQtransactionStatus(conn) != c.PQTRANS_IDLE) return error.ReceiptInfrastructure;
+        const n = waiting.len;
+        const principals = try a.alloc([:0]const u8, n);
+        const ids = try a.alloc([:0]const u8, n);
+        const routes = try a.alloc([]const u8, n);
+        const payloads = try a.alloc([]const u8, n);
+        const preds = try a.alloc(?[:0]const u8, n);
+        const sequences = try a.alloc(u64, n);
+        for (waiting, 0..) |k, i| {
+            const it = items[k];
+            principals[i] = it.principal_z;
+            ids[i] = it.id_z;
+            routes[i] = it.route;
+            payloads[i] = it.msg.msg.data;
+            preds[i] = it.envelope.predecessor;
+            sequences[i] = it.msg.metadata.sequence.stream;
+        }
+        return ordered_ingress.parkAll(a, conn, principals, ids, routes, payloads, preds, sequences);
     }
 
     /// Leave pipeline mode after a round. A connection that cannot is reset, which ends

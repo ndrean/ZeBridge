@@ -69,7 +69,7 @@ pub const close_sql = "SELECT zebridge_private.close_guard()";
 
 /// `$first`, `$first+1`, … as `ARRAY[$i::cast, …]`: every element its own parameter, so
 /// bytes travel as bytes (binary) and nothing hand-encodes an array literal.
-fn placeholders(a: std.mem.Allocator, sql: *std.ArrayList(u8), first: usize, n: usize, cast: []const u8) !void {
+pub fn placeholders(a: std.mem.Allocator, sql: *std.ArrayList(u8), first: usize, n: usize, cast: []const u8) !void {
     try sql.appendSlice(a, "ARRAY[");
     for (0..n) |i| {
         if (i > 0) try sql.append(a, ',');
@@ -501,6 +501,7 @@ pub fn bootCheck(conn: ?*c.PGconn) !void {
         \\   AND has_function_privilege(current_user, 'zebridge_private.maintain_receipts()', 'EXECUTE')
         \\   AND has_function_privilege(current_user, 'zebridge_private.lookup_ordered_receipts(text[],text[],bytea[],bytea[],boolean[],text[],text)', 'EXECUTE')
         \\   AND has_function_privilege(current_user, 'zebridge_private.park_mutation(text,text,bytea,bytea,text,jsonb)', 'EXECUTE')
+        \\   AND has_function_privilege(current_user, 'zebridge_private.park_mutations(text[],text[],bytea[],bytea[],text[],bigint[])', 'EXECUTE')
         \\   AND has_function_privilege(current_user, 'zebridge_private.settle_park_credits(integer)', 'EXECUTE')
         \\   AND has_function_privilege(current_user, 'zebridge_private.parked_mutations_ready(text,integer,integer,integer)', 'EXECUTE')
         \\   AND has_function_privilege(current_user, 'zebridge_private.pending_park_verdicts(text,integer,integer)', 'EXECUTE')

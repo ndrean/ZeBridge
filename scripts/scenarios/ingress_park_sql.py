@@ -13,6 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
+import random
 import re
 import statistics
 import subprocess
@@ -453,6 +454,12 @@ class Suite:
             result=json.loads(future.result(timeout=10).splitlines()[-1]);other.run('ROLLBACK;')
             self.check('unordered racing duplicate gets the original outcome',result[0][1]=='duplicate' and result[0][3]['status']=='accepted')
 
+    def db_as_writer_tx(self):
+        """What the writer's open transaction sees of the parked rows and their counters."""
+        return self.w.run(f'''RESET ROLE; SELECT (SELECT coalesce(jsonb_agg(jsonb_build_array(principal,message_id,predecessor,headers,encode(fingerprint,'hex'),charged_bytes) ORDER BY principal,message_id),'[]') FROM zebridge_private.mutation_parked)
+            ||(SELECT jsonb_build_array(rows,bytes) FROM zebridge_private.mutation_park_total)
+            ||(SELECT coalesce(jsonb_agg(jsonb_build_array(principal,rows,bytes) ORDER BY principal),'[]') FROM zebridge_private.mutation_park_quota); SET ROLE "{self.writer}";''')
+
     def set_based_gate(self):
         # NULL flags deliberately bypass the optimization but take the original
         # ordered ELSE branch. This is an internal differential oracle, not wire input.
@@ -501,6 +508,67 @@ class Suite:
         compare('bulk ends a parked write whose attempts are spent',[a,b,c],[None,a,b])
         self.balanced('bulk differential rollbacks leave park accounting intact')
         self.reset()
+        # A batch after a NATS restart: claimed, waiting and already applied writes together.
+        done,gone=self.mid('mix_done'),self.mid('mix_gone')
+        m=[self.mid('mix_'+str(i)) for i in range(6)]
+        self.w.run('BEGIN;'+self.receipt(done)+'COMMIT;')
+        compare('bulk answers a duplicate beside fresh writes',[done,m[0],m[1]],[None,done,m[0]])
+        compare('bulk keeps a whole chain waiting behind an absent parent',[m[0],m[1],m[2],m[3]],[gone,m[0],m[1],None])
+        compare('bulk keeps one principal waiting and claims its namesake',[m[0],m[0],m[1],m[1]],[gone,None,m[0],m[0]],principals=['alice','bob','alice','bob'])
+        self.w.run(self.park(m[1],m[0])); self.w.run(self.park(m[2],gone))
+        compare('bulk releases one parked write and leaves another',[m[0],m[1],m[2],done,m[3]],[None,m[0],gone,None,m[2]])
+        compare('bulk leaves a parked write alone when only it comes back',[m[2]],[gone])
+        rng=random.Random(20270101); pool=[self.mid('fuzz_'+str(i)) for i in range(10)]
+        for i in range(0,10,3):
+            self.w.run('BEGIN;'+self.receipt(pool[i],status=rng.choice(['accepted','rejected','indeterminate']))+'COMMIT;')
+        for a_,b_ in [(1,2),(4,3),(7,5),(8,7)]: self.w.run(self.park(pool[a_],pool[b_]))
+        kinds={}
+        for turn in range(60):
+            ids=rng.sample(pool+m,rng.randint(1,8)); prs=[rng.choice(['alice','alice','bob']) for _ in ids]
+            preds=[rng.choice([None,gone,done]+pool+ids) for _ in ids]
+            one,each=[json.loads(self.w.run('BEGIN;'+gate(ids,preds,fast,principals=prs)).splitlines()[-1]) for fast in (True,False) if self.w.run('ROLLBACK;') is not None]
+            self.w.run('ROLLBACK;')
+            for r in one: kinds[r[0]]=kinds.get(r[0],0)+1
+            if one!=each: self.check(f'random batch {turn}: {ids} {preds} {prs}: {one} against {each}',False)
+        self.check(f'60 random batches: one answer whichever the path {kinds}',{'claimed','waiting','duplicate'}<=set(kinds))
+        compare('the last random batch leaves the same rows and credits',ids,preds,principals=prs)
+        self.balanced('mixed batches leave park accounting intact')
+        self.reset()
+        # Parking by batch: the answers, rows and counters of one call a write.
+        def park_all(ids,preds,prs=None):
+            arr=lambda xs,t:'ARRAY['+','.join('NULL' if x is None else lit(x) for x in xs)+']::'+t+'[]'
+            n=len(ids)
+            return (f"SELECT string_agg(state,',' ORDER BY ord) FROM zebridge_private.park_mutations({arr(prs or ['alice']*n,'text')},{arr(ids,'text')},"
+                    f"{arr(['route']*n,'bytea')},{arr(['body']*n,'bytea')},{arr(preds,'text')},{arr(range(n),'bigint')});")
+        got=self.w.run(park_all([m[0],m[1],m[1],m[2],done],[gone,m[0],m[0],done,None]))
+        self.check(f'a batch parks what waits, once, and says what does not ({got})',got=='parked,parked,parked,ready,duplicate')
+        self.check('only the waiting writes are stored',self.db.run("SELECT count(*) FROM zebridge_private.mutation_parked")=='2')
+        got=self.w.run(park_all([m[3]],[done],['carol'])+park_all([m[4]],[gone],['bob']))
+        self.check(f'a receipt is its principal\'s own: {got.split()}',got.split()==['parked','parked'])
+        got=self.w.run(park_all([done],[None],['alice'])+park_all([m[5]],[None],['dave']))
+        self.check('a principal with nothing parked keeps no counter',got.split()==['duplicate','ready'] and self.db.run("SELECT count(*) FROM zebridge_private.mutation_park_quota WHERE rows=0")=='0')
+        self.balanced('parking by batch counts each row once')
+        x,y=self.mid('mix_cycle_x'),self.mid('mix_cycle_y')
+        # The same writes one at a time and together: answers, rows and counters.
+        def both(label,ids,preds,prs=None):
+            prs=prs or ['alice']*len(ids); answers=[]
+            for together in (True,False):
+                each=''.join(f"SELECT zebridge_private.park_mutation({lit(pr)},{lit(i)},'route'::bytea,'body'::bytea,{lit(pd) if pd else 'NULL'},jsonb_build_object('seq',{k}));" for k,(i,pd,pr) in enumerate(zip(ids,preds,prs)))
+                got=self.w.run('BEGIN;'+(park_all(ids,preds,prs) if together else each)).replace('\n',',')
+                left=self.db_as_writer_tx(); answers.append((got,left)); self.w.run('ROLLBACK;')
+            self.check(f'{label} ({answers[0][0]})',answers[0]==answers[1])
+        both('parked together as one at a time: a chain',[m[0],m[1],m[2]],[gone,m[0],m[1]])
+        both('parked together as one at a time: principals, a receipt, a repeat',[m[0],m[0],m[1],m[1],done,m[3]],[gone,gone,m[0],m[0],None,done],['alice','bob','alice','alice','alice','alice'])
+        both('parked together as one at a time: a cycle',[x,y],[y,x])
+        self.w.run(self.park(m[1],m[0])); both('parked together as one at a time: one is already there',[m[1],m[2]],[m[0],m[1]])
+        for column,limit in [('principal_rows',3),('max_rows',3),('principal_bytes',900),('max_bytes',900)]:
+            old=self.db.run(f'SELECT {column} FROM zebridge_private.mutation_park_policy')
+            self.db.run(f'UPDATE zebridge_private.mutation_park_policy SET {column}={limit}')
+            both(f'parked together as one at a time: {column} reached part of the way',[m[2],m[3],m[4],m[5]],[gone,m[2],m[3],m[4]])
+            self.db.run(f'UPDATE zebridge_private.mutation_park_policy SET {column}={old}')
+        self.balanced('comparisons of parking leave the accounting intact')
+        self.reset()
+        self.reset()
         # Prove the common path does not hide scalar calls behind a batch wrapper.
         functions=[('ordered_mutation_state','text,text,bytea,bytea,text'),('lookup_receipts','text[],text[],bytea[],bytea[]')]
         definitions=[self.db.run(f"SELECT pg_get_functiondef('zebridge_private.{name}({types})'::regprocedure)") for name,types in functions]
@@ -512,6 +580,10 @@ class Suite:
             result=json.loads(self.w.run('BEGIN;'+gate(ids,[None]+ids[:-1])).splitlines()[-1])
             self.check('256-write ordered batch never calls scalar gates',len(result)==256 and all(r[0]=='claimed' for r in result))
             self.check('bulk registers all 256 guarded fingerprints once',self.w.run(f'RESET ROLE; SELECT cardinality(expected_keys)=256 AND cardinality(expected_fps)=256 FROM zebridge_private.receipt_guards WHERE txid=pg_current_xact_id(); SET ROLE "{self.writer}";')=='t')
+            self.w.run('ROLLBACK;')
+            result=json.loads(self.w.run('BEGIN;'+gate(ids,[a]+ids[:127]+[None]+ids[128:-1])).splitlines()[-1])
+            self.check('128 waiting writes beside 128 claimed never call scalar gates',[r[0] for r in result]==['waiting']*128+['claimed']*128)
+            self.check('only the claimed are guarded',self.w.run(f'RESET ROLE; SELECT cardinality(expected_keys)=128 AND cardinality(expected_fps)=128 FROM zebridge_private.receipt_guards WHERE txid=pg_current_xact_id(); SET ROLE "{self.writer}";')=='t')
             self.w.run('ROLLBACK;')
             for definition in definitions:self.db.run(definition)
             for i in range(1,256):self.w.run(self.park(ids[i],ids[i-1]))
@@ -753,20 +825,17 @@ class Suite:
         self.check('the first delivery mark takes the credit out of the owed verdicts, the credit kept for settlement',self.owed_verdict(a)=='' and first=='1,true')
         self.db.run(f'SELECT zebridge_private.park_verdict_delivered({credit})')
         self.check('a repeated delivery mark leaves that state unchanged',state()==first and self.owed_verdict(a)=='')
-        # Concurrent settlers: one deliberately retains the global lock; the second
-        # waits, then observes no remaining credits. Neither takes receipt locks.
+        # Concurrent settlers: one retains the global lock; the second leaves the work
+        # to it, without waiting. Neither takes receipt locks.
         one=self.session(name='settle_one',writer=True)
         two=self.session(name='settle_two',writer=True)
         self.w.run(f"BEGIN; SELECT zebridge_private.lock_receipts(ARRAY['alice'],ARRAY[{lit(a)}]);")
         one.run('BEGIN;')
         self.check('first settler consumes credit inside transaction',one.run('SELECT zebridge_private.settle_park_credits();')=='1')
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            future=pool.submit(two.run,'SELECT zebridge_private.settle_park_credits();')
-            try:
-                self.blocked('settle_two')
-            finally:
-                one.run('COMMIT;')
-            self.check('second concurrent settler cannot charge credit again',future.result(timeout=5)=='0')
+        two.run("SET lock_timeout='1s';")
+        self.check('a second settler neither waits nor charges the credit again',two.run('SELECT zebridge_private.settle_park_credits();')=='0')
+        one.run('COMMIT;')
+        self.check('nothing is left to settle',two.run('SELECT zebridge_private.settle_park_credits();')=='0')
         self.w.run('ROLLBACK;')
         self.balanced('concurrent settlers debit exactly once')
         self.check('terminal outcome survives settlement',self.w.run(self.park(a,p))=='duplicate')
