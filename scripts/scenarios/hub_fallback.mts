@@ -31,6 +31,12 @@ const transport: Transport = {
     const client = natsTransport.jetstream(nc, js);
     const consumers = client.consumers;
     const get = consumers.get.bind(consumers);
+    // The tails are made from the answer of `add`, without a `get`: seen here instead.
+    const fromInfo = consumers.getConsumerFromInfo.bind(consumers);
+    consumers.getConsumerFromInfo = (ci: any) => {
+      record('consumer', ci.stream_name, js);
+      return fromInfo(ci);
+    };
     consumers.get = async (...args: any[]) => {
       record('consumer', String(args[0]), js);
       const consumer = await get(...args);
