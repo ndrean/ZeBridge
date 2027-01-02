@@ -326,6 +326,7 @@ Future<void> _workerMain(_Boot boot) async {
   });
 
   String? membership = 'observe';
+  var connected = true;
   while (!closing) {
     if (paused) {
       await Future.delayed(const Duration(milliseconds: 200));
@@ -335,7 +336,9 @@ Future<void> _workerMain(_Boot boot) async {
       final report = zb.poll(boot.pollWaitMs);
       final previous = membership;
       membership = report.membership;
-      if (membership != previous || report.changedTables.isNotEmpty ||
+      final wasConnected = connected;
+      connected = report.connected;
+      if (membership != previous || connected != wasConnected || report.changedTables.isNotEmpty ||
           report.seeded.isNotEmpty ||
           report.unreadable.isNotEmpty ||
           report.outcomes.isNotEmpty) {
@@ -351,6 +354,7 @@ Future<void> _workerMain(_Boot boot) async {
           'settled': 0,
           'changed_tables': <String>[],
           'seeded': <String>[],
+          'connected': connected,
           'error': e.toString()
         }
       });

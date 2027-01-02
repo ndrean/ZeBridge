@@ -16,6 +16,7 @@ With static credentials, pass renewal_url to refresh the JWT on first private as
 libzb drives a client from ONE thread; this class owns that thread. Every method may be
 called from any thread and blocks until the worker has run it (at most one poll, 250 ms
 by default). Between calls the worker polls, and `on_change` hears every poll that
+found the link to NATS lost or back (`connected`, true until then), or that
 applied rows or settled writes — on the worker thread.
 
 A service is handlers; the library subscribes, calls them and replies:
@@ -133,7 +134,7 @@ class ZeBridge:
         import time
         busy_s, busy_poll_ms = 0.05, 5
         last_call = last_poll = 0.0
-        membership = "observe"
+        membership, connected = "observe", True
         pending: list = []
         while self._running:
             while True:
@@ -166,7 +167,8 @@ class ZeBridge:
                 if r.get("requests"):
                     r["requests"] = self._answer(r["requests"])
                 previous, membership = membership, r.get("membership", "observe")
-                if (membership != previous or r.get("applied") or r.get("settled") or r.get("requests") or r.get("outcomes")) and self._on_change:
+                was_connected, connected = connected, r.get("connected", True)
+                if (membership != previous or connected != was_connected or r.get("applied") or r.get("settled") or r.get("requests") or r.get("outcomes")) and self._on_change:
                     self._on_change(r)
             except ZeBridgeError as e:
                 if self._on_error:

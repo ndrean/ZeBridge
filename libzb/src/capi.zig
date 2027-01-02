@@ -1261,6 +1261,10 @@ fn pollJson(a: std.mem.Allocator, b: *ClientBox, wait_ms: u64) ![]const u8 {
     var out: std.json.ObjectMap = .empty;
     try out.put(a, "applied", .{ .integer = @intCast(r.applied) });
     try out.put(a, "membership", .{ .string = @tagName(b.membership_phase) });
+    // For an offline sign in the host's UI. A server that vanished closes nothing: false too once a ping has waited a
+    // whole interval (a second one is out) with nothing received, well before the connection is given up.
+    const conn = b.c.t.conn;
+    try out.put(a, "connected", .{ .bool = conn.getStatus() == .connected and conn.pings_out.load(.monotonic) < 2 });
     // What became of this client's writes since the last report, and what still waits.
     var outcomes: std.json.Array = .init(a);
     const taken = b.c.takeOutcomes();

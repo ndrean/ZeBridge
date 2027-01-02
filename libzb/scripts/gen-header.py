@@ -53,7 +53,7 @@ DOCS = {
     "zb_client_mutate_opts": "zb_client_mutate with options. `opts_json` (or NULL): {\"version\", \"after\", \"independent\"}. `after` waits for that earlier write of this client instead of the newest unsettled one; `independent` has no predecessor and leaves the ordering tail as it was. Returns {\"msgId\"} only for a write durably queued; a refusal is an error.",
     "zb_client_serve": "Answers questions on this client's connection. `opts_json`: {\"tenants\", \"queries\"}. The questions arrive in the poll report's `requests`.",
     "zb_client_reply": "Answers one question from the poll report's `requests`. Returns {\"replied\"}.",
-    "zb_client_poll": "Waits up to `wait_ms` for changes, applies them and collects verdicts. Blocks the calling thread. Returns {\"applied\", \"settled\", \"changed_tables\", \"seeded\", \"outcomes\", \"pending\"}.",
+    "zb_client_poll": "Waits up to `wait_ms` for changes, applies them and collects verdicts. Blocks the calling thread. Returns {\"applied\", \"settled\", \"changed_tables\", \"seeded\", \"outcomes\", \"pending\", \"connected\"}.",
     "zb_client_request": "Asks a service (`subject` is query.<tenant>.<name>) and waits up to `timeout_ms` for its answer.",
     "zb_client_ingest": "Writes a service's answer ({\"columns\", \"rows\"}) into a local on-demand table. `scope_json` is optional.",
     "zb_client_flush_outbox": "Sends the queued writes and waits up to `wait_ms` for their verdicts. Returns {\"sent\", \"settled\", \"verdicts\"}.",

@@ -39,6 +39,7 @@ class PollReport {
     this.reconciling = 0,
     this.floorMarginMs,
     this.membership,
+    this.connected = true,
     this.error,
   });
 
@@ -72,6 +73,9 @@ class PollReport {
   final int? floorMarginMs;
   final String? membership;
 
+  /// False while the link to NATS is down: writes wait in the outbox, CDC stops. For an offline sign in the UI.
+  final bool connected;
+
   /// Set by the worker when a poll itself failed (connection gone, principal revoked).
   final String? error;
 
@@ -87,6 +91,7 @@ class PollReport {
         reconciling: (j['reconciling'] as num?)?.toInt() ?? 0,
         floorMarginMs: (j['floor_margin_ms'] as num?)?.toInt(),
         membership: j['membership'] as String?,
+        connected: j['connected'] as bool? ?? true,
         error: j['error'] as String?,
       );
 
@@ -102,6 +107,7 @@ class PollReport {
         'reconciling': reconciling,
         if (floorMarginMs != null) 'floor_margin_ms': floorMarginMs,
         if (membership != null) 'membership': membership,
+        'connected': connected,
         if (error != null) 'error': error,
       };
 }

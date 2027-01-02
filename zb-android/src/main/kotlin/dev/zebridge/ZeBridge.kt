@@ -50,7 +50,7 @@ class ZeBridge @JvmOverloads constructor(
 
     /** Called on the client's worker thread; hop to your UI thread to update views. */
     fun interface Listener {
-        /** A poll applied rows, settled writes, or brought requests to answer. */
+        /** A poll applied rows, settled writes, brought requests to answer, or found the link to NATS lost or back (`connected`). */
         fun onPoll(result: JSONObject)
 
         /** The loop hit an error. After a revocation ([revoked] true) it stops for good. */
@@ -140,6 +140,7 @@ class ZeBridge @JvmOverloads constructor(
     // ─── the loop ───────────────────────────────────────────────────────────────
 
     private var membership = "observe"
+    private var connected = true
 
     private fun startLoop() {
         worker.execute { workerThread = Thread.currentThread() }
@@ -155,8 +156,10 @@ class ZeBridge @JvmOverloads constructor(
         try {
             val r = result(Native.poll(handle, pollMs))
             val previous = membership
+            val wasConnected = connected
+            connected = r.optBoolean("connected", true)
             membership = r.optString("membership", "observe")
-            if (membership != previous || r.optInt("applied") > 0 || r.optInt("settled") > 0 || (r.optJSONArray("requests")?.length() ?: 0) > 0 ||
+            if (membership != previous || connected != wasConnected || r.optInt("applied") > 0 || r.optInt("settled") > 0 || (r.optJSONArray("requests")?.length() ?: 0) > 0 ||
                 (r.optJSONArray("outcomes")?.length() ?: 0) > 0) {
                 listener?.onPoll(r)
             }

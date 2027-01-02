@@ -8,6 +8,8 @@ device connected directly then writes; no other change is published, which would
 
   1. the device's write lands within 30 s
   2. a libzb client and a zb-client-ts client behind the same relay get a new row within 60 s
+  3. the libzb client's host sees `connected` go false, then true
+  4. the other address stops too: false again
 
 Usage:  python scripts/scenarios/vanished_nats.py        (about a minute)
 Needs PostgreSQL (ZB_TEST_PG_PORT, 5432), nats-server, zig-out/bin/bridge, libzb, node. Private stack.
@@ -17,7 +19,6 @@ import asyncio, os, pathlib, signal, sqlite3, sys, tempfile, time, uuid
 import zb
 import recreate_recovery as rr
 from clients import Lib
-from consumer_limit import LIBZB
 from recreate_recovery import Js, Stack, check, port
 
 
@@ -70,12 +71,31 @@ async def run(tmp):
         while len(got) < 2 and time.monotonic() - silent < 60:
             got |= {w: time.monotonic() - silent for w in readers if w not in got and has(w, "news")}
             time.sleep(.2)
+        said = lambda: [l.split(": ")[1] for l in open(s.log("libzb"), errors="replace").read().splitlines() if l.startswith("connected: ")]
+        check(f"3. the libzb host is told that NATS does not answer, then that it is back ({said()})", said() == ["False", "True"])
         for w in readers:
             check(f"2. {w}: a new row arrives {got[w]:.0f} s after the silence began" if w in got else f"2. {w}: no new row 60 s after the silence began", w in got)
+        s.procs["nats"].kill()
+        t = time.monotonic()
+        while len(said()) < 3 and time.monotonic() - t < 10: time.sleep(.1)
+        check(f"4. no NATS left at all: the host is told after {time.monotonic() - t:.1f} s ({said()})", said() == ["False", "True", "False"])
     finally:
         if "relay" in s.procs: os.kill(s.procs["relay"].pid, signal.SIGCONT)
         if device: device.close()
         s.stop()
+
+
+# A host that only watches `connected`, as an offline sign would.
+LIBZB = '''
+import sys, time
+from zebridge import ZeBridge
+url, creds, db, who, table = sys.argv[1:]
+seen = [True]
+def change(r):
+    if r["connected"] != seen[0]: seen[0] = r["connected"]; print("connected:", r["connected"], flush=True)
+ZeBridge(nats_url=url, creds_path=creds, db_path=db, principal=who, js_domain="hub", tables=[table], on_change=change)
+time.sleep(3600)
+'''
 
 
 def main():
