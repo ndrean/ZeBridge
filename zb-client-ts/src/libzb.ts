@@ -887,6 +887,9 @@ export class ZeBridge {
   public purged = false;
   private sweepId?: ReturnType<typeof setInterval>;
   private rttIntervalId?: ReturnType<typeof setInterval>;
+  /// Connection checks in a row with no answer and nothing received, and the bytes received at the last one.
+  private silentChecks = 0;
+  private heardBytes = 0;
   /// When `outboxStatus()`'s GC-floor warning last went out.
   private floorWarnedAt?: number;
   private hbIntervalId?: ReturnType<typeof setInterval>;
@@ -7108,12 +7111,20 @@ export class ZeBridge {
   }
 
   private async pollNatsRtt() {
-    if (!this.nc) return;
+    const nc = this.nc;
+    if (!nc) return;
     try {
       await Promise.race([
-        this.nc.rtt(),
+        nc.rtt(),
         new Promise<never>((_, reject) => setTimeout(() => reject(new Error('rtt timeout')), 3000)),
-      ]);
+      ]).catch((err) => {
+        // On a slow link the answer waits behind the data being read: anything received proves the server alive.
+        const heard = nc.stats().inBytes;
+        const alive = heard > this.heardBytes;
+        this.heardBytes = heard;
+        if (!alive) throw err;
+      });
+      this.silentChecks = 0;
       if (!this.naturallyConnected) {
         this.naturallyConnected = true;
         this.outboxReconnect++; // what was sent before the silence may be lost
@@ -7130,6 +7141,14 @@ export class ZeBridge {
         this.naturallyConnected = false;
         this.emitStatus('disconnected');
         this.appendLog('SYS', `NATS rtt check failed — connection is not actually answering: ${err}`, 'WARNING');
+      }
+      // A machine that vanishes closes nothing, and the library's own ping (2 minutes) left a client on it for almost
+      // six: leave it here, for the next address. libzb does the same with its ping (transport.zig).
+      if (this.nc === nc && ++this.silentChecks >= 2) {
+        this.silentChecks = 0;
+        this.appendLog('SYS', 'NATS is silent — leaving this connection for the next address', 'WARNING');
+        if (nc.protocol) nc.protocol.disconnect();
+        else void nc.reconnect().catch(() => {});
       }
     }
   }

@@ -37,6 +37,10 @@ export interface TransportConnection {
   /// A core publish, nothing awaited: the fleet heartbeat (PROTOCOL §11).
   publish(subject: string, data: Uint8Array): void;
   rtt(): Promise<number>;
+  stats(): { inBytes: number };
+  /// nats-core's own way to leave a dead connection. `reconnect()` waits for the socket's close event, and Chrome gives
+  /// that one only after 60 s when the other side is gone (measured).
+  protocol?: { disconnect(): void };
 }
 
 /// NATS wire constants, spelled once. These are protocol tokens, identical in

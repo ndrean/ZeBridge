@@ -1614,3 +1614,18 @@ test('mutateWithId stamps an on-demand row from the descriptor without a seed an
     assert.equal(JSON.parse(f.outbox()[0].payload).incarnation, 5);
   } finally { f.db.close(); }
 });
+
+test('a silent NATS is left at the second check, and a slow one that still sends is not', async () => {
+  for (const [received, leaves] of [[0, 1], [500, 0]] as const) {
+    let bytes = 1000, left = 0;
+    const c: any = Object.create(ZeBridge.prototype);
+    Object.assign(c, {
+      silentChecks: 0, heardBytes: 1000, naturallyConnected: true, emitStatus: () => {}, appendLog: () => {},
+      nc: { rtt: async () => { throw new Error('rtt timeout'); }, stats: () => ({ inBytes: bytes += received }), protocol: { disconnect: () => { left++; } } },
+    });
+    await c.pollNatsRtt();
+    assert.equal(left, 0, 'one missed answer is not enough');
+    await c.pollNatsRtt();
+    assert.equal(left, leaves);
+  }
+});
