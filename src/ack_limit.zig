@@ -6,6 +6,7 @@
 const std = @import("std");
 const nats = @import("nats");
 const config = @import("config.zig");
+const utils = @import("utils.zig");
 
 const log = std.log.scoped(.mutation_listener);
 
@@ -48,8 +49,37 @@ pub fn ensure(js: nats.JetStream, a: std.mem.Allocator, stream: []const u8, dura
         .update => {},
     }
     log.info("Mutation dispatcher: durable '{s}' has max_ack_pending {d} (the old default) — raising it to {d} in place; its delivery state is kept", .{ durable, current.?, config.Nats.mutation_max_ack_pending });
+    try update(js, ar, cfg, stream, durable, "max_ack_pending", config.Nats.mutation_max_ack_pending);
+    log.info("Mutation dispatcher: durable '{s}' now has max_ack_pending {d}", .{ durable, config.Nats.mutation_max_ack_pending });
+}
+
+/// The writes an earlier bridge was given and never acknowledged, given back at once: with a short `ack_wait`
+/// they are due now, not when the normal one runs out (10 s), and the next pull returns them before anything
+/// newer. Only before the first pull, and with one bridge per database: nobody else holds them. True when it
+/// was done; false leaves the durable as it was, and the caller waits. A bridge killed in between leaves the
+/// short value, which the next start puts right here, before the subscribe compares it.
+pub fn giveBack(js: nats.JetStream, a: std.mem.Allocator, stream: []const u8, durable: []const u8, pending: bool) !bool {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const ar = arena.allocator();
+    const cfg = try readConfig(js, ar, stream, durable) orelse return false;
+    const left_short = switch (cfg.object.get("ack_wait") orelse .null) {
+        .integer => |n| n == short_ack_wait_ns,
+        else => false,
+    };
+    if (!pending and !left_short) return false;
+    if (!left_short) update(js, ar, cfg, stream, durable, "ack_wait", short_ack_wait_ns) catch return false;
+    utils.sleep(short_ack_wait_ns + 300 * std.time.ns_per_ms);
+    try update(js, ar, cfg, stream, durable, "ack_wait", config.Nats.mutation_ack_wait_ns);
+    return true;
+}
+
+const short_ack_wait_ns = 500 * std.time.ns_per_ms;
+
+/// The server's own config with one number changed, sent as an update, then read back.
+fn update(js: nats.JetStream, ar: std.mem.Allocator, cfg: std.json.Value, stream: []const u8, durable: []const u8, field: []const u8, value: i64) !void {
     var edited = cfg;
-    try edited.object.put(ar, "max_ack_pending", .{ .integer = config.Nats.mutation_max_ack_pending });
+    try edited.object.put(ar, field, .{ .integer = value });
     var body: std.Io.Writer.Allocating = .init(ar);
     try std.json.Stringify.value(.{ .stream_name = stream, .config = edited, .action = "update" }, .{}, &body.writer);
     const filter: ?[]const u8 = switch (cfg.object.get("filter_subject") orelse .null) {
@@ -62,24 +92,23 @@ pub fn ensure(js: nats.JetStream, a: std.mem.Allocator, stream: []const u8, dura
         try js.apiSubject(ar, "CONSUMER.CREATE.{s}.{s}", .{ stream, durable });
     const reply = js.nc.request(subject, body.written(), timeout) catch |err| {
         // A publish the account may not make is answered by nobody: a Timeout here.
-        log.err("🔴 Mutation dispatcher: could not raise max_ack_pending of durable '{s}' ({s}) — is $JS.API.CONSUMER.CREATE.{s}.> granted to the bridge? Startup stops; the durable is unchanged", .{ durable, @errorName(err), stream });
+        log.err("🔴 Mutation dispatcher: could not set {s} of durable '{s}' ({s}) — is $JS.API.CONSUMER.CREATE.{s}.> granted to the bridge? The durable is unchanged", .{ field, durable, @errorName(err), stream });
         return error.AckLimitUpdateRefused;
     };
     defer reply.deinit();
     if (apiError(ar, reply.data)) |e| {
-        log.err("🔴 Mutation dispatcher: the server refused to raise max_ack_pending of durable '{s}': {s} (code {d}) — startup stops; the durable is unchanged", .{ durable, e.description, e.err_code });
+        log.err("🔴 Mutation dispatcher: the server refused to set {s} of durable '{s}': {s} (code {d}) — the durable is unchanged", .{ field, durable, e.description, e.err_code });
         return error.AckLimitUpdateRefused;
     }
     const after = try readConfig(js, ar, stream, durable) orelse return error.AckLimitNotApplied;
-    const now: ?i64 = switch (after.object.get("max_ack_pending") orelse .null) {
+    const now: ?i64 = switch (after.object.get(field) orelse .null) {
         .integer => |n| n,
         else => null,
     };
-    if (now != config.Nats.mutation_max_ack_pending) {
-        log.err("🔴 Mutation dispatcher: durable '{s}' still reports max_ack_pending {?d} after the update — startup stops", .{ durable, now });
+    if (now != value) {
+        log.err("🔴 Mutation dispatcher: durable '{s}' still reports {s} {?d} after the update", .{ durable, field, now });
         return error.AckLimitNotApplied;
     }
-    log.info("Mutation dispatcher: durable '{s}' now has max_ack_pending {d}", .{ durable, config.Nats.mutation_max_ack_pending });
 }
 
 const ApiError = struct { err_code: i64, description: []const u8 };

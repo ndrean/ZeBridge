@@ -122,6 +122,7 @@ async def main(args):
               ack_pending=before.num_ack_pending, pending=before.num_pending)
         label = s.bridge_up()
         s.wait_log(label, f"durable '{DURABLE}' now has max_ack_pending {OURS}")
+        s.wait_log(label, 'Mutation dispatcher: pulling')  # its ack_wait is short for a moment before that (`giveBack`)
         after = await info()
         check('the boot raised it in place: same durable, every other setting unchanged',
               after.config.max_ack_pending == OURS and after.created == before.created and others(after.config) == others(before.config) and
@@ -154,7 +155,7 @@ async def main(args):
         saved = s.env['NATS_CREDS']
         s.env['NATS_CREDS'] = denied_creds(s.tmp / f'{s.name}-denied.creds', store)
         try:
-            label = s.bridge_up(ready='could not raise max_ack_pending')
+            label = s.bridge_up(ready='could not set max_ack_pending')
         finally:
             s.env['NATS_CREDS'] = saved
         rc = exited(label)
