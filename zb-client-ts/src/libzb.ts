@@ -2778,8 +2778,14 @@ export class ZeBridge {
       Array.isArray(val.indexes) ? val.indexes : [];
     // Already filtered upstream to constraints SQLite can satisfy — parent key is
     // the parent's PK or has a ported UNIQUE index (NOTES §10d).
-    const foreignKeys: { name: string; columns: string[]; references: string; parent_columns: string[] }[] =
-      Array.isArray(val.foreign_keys) ? val.foreign_keys : [];
+    // Only towards tables this replica holds: with a parent it does not follow, SQLite refuses every row that names one
+    // ("no such table"), and an app from before the migration stopped following its own table. PostgreSQL holds the
+    // constraint for everyone. libzb: `applyDescriptor`.
+    const foreignKeys = (Array.isArray(val.foreign_keys) ? val.foreign_keys as { name: string; columns: string[]; references: string; parent_columns: string[] }[] : [])
+      .filter((fk) => {
+        const ts = tableSet(this.config.tables, this.config.ondemandTables, [fk.references]);
+        return ts.follow.includes(fk.references) || ts.ondemand.includes(fk.references);
+      });
     const lsn: number = typeof val.lsn === 'number' ? val.lsn : 0;
     const tombstoneColumn: string | null = typeof val.tombstone_column === 'string' ? val.tombstone_column : null;
     const tenantColumn: string | null = typeof val.tenant_column === 'string' ? val.tenant_column : null;
@@ -2872,11 +2878,12 @@ export class ZeBridge {
       // DROP of a referenced parent is refused outright (measured: users, blocked
       // by salaries' FK). Off for the surgery, back on after — the data is copied,
       // not changed.
-      try { await this.dialect.setForeignKeys(this.run, false); } catch { /* engine without it */ }
+      await this.holdForeignKeys();
       try {
-        for (const st of rebuildSteps(table, cols, pkCols, foreignKeys, existing ? existing.columns : [], ddlOpts)) {
-          await this.run(st.sql, ...st.params);
-        }
+        // One transaction: a batch applied between the copy and the DROP would be lost with the old table.
+        await this.transaction(async (exec) => {
+          for (const st of rebuildSteps(table, cols, pkCols, foreignKeys, existing ? existing.columns : [], ddlOpts)) await exec(st.sql, ...st.params);
+        });
         this.appendLog('SCHEMA', `${table}: rebuilt preserving common columns (${why}), lsn=${lsn}`, 'MIGRATE');
       } catch (carryErr) {
         // §10dg: a migration that cannot carry the rows degrades to a re-seed, never
@@ -2891,7 +2898,7 @@ export class ZeBridge {
         emptied = true;
         this.appendLog('SCHEMA', `${table}: rows could not be carried through the rebuild (${carryErr}) — rebuilt EMPTY, ${this.reseedNote(table)}`, 'REKEY');
       } finally {
-        try { await this.dialect.setForeignKeys(this.run, true); } catch { /* engine without it */ }
+        await this.releaseForeignKeys();
       }
     };
 
@@ -2903,13 +2910,12 @@ export class ZeBridge {
           await this.pruneInboxDropped(table);
           await this.discardOutbox(table, 're-keyed');
           await this.run(`DROP VIEW IF EXISTS ${table}_view;`);
-          try { await this.dialect.setForeignKeys(this.run, false); } catch { /* engine without it */ }
+          await this.holdForeignKeys();
         }
-        for (const st of createTableSteps(table, cols, pkCols, foreignKeys, ddlOpts)) {
-          await this.run(st.sql, ...st.params);
-        }
+        try {
+          for (const st of createTableSteps(table, cols, pkCols, foreignKeys, ddlOpts)) await this.run(st.sql, ...st.params);
+        } finally { if (rekey) await this.releaseForeignKeys(); }
         if (rekey) {
-          try { await this.dialect.setForeignKeys(this.run, true); } catch { /* engine without it */ }
           await this.run(`DELETE FROM _zebridge_generations WHERE tbl = ?`, table);
           this.appendLog('SCHEMA', `${table}: key shape changed (${keyBefore} → ${keyNow}) — rebuilt EMPTY, ${this.reseedNote(table)}`, 'REKEY');
         } else {
@@ -3086,10 +3092,16 @@ export class ZeBridge {
   /// fire-and-forget call was measured to leave the table empty until the next
   /// connect; this keeps asking, one loop per table, on the connect path's clock.
   private reseedKicks = new Map<string, Promise<void>>();
-  /// How many re-seeds hold FK enforcement off (a parent's full replay DELETEs rows
-  /// its children still reference — measured: "FOREIGN KEY constraint failed" on
-  /// the first kick). Off at the first, back on after the last, like the connect path.
+  /// How many hold FK enforcement off: a seeding pass, a re-seed (a parent's full replay DELETEs rows its children
+  /// still reference), a table rebuild. Off at the first, back on after the last: they overlap, and one that switched
+  /// it on by itself made the other's seed fail on a parent that had not landed yet.
   private fkHolds = 0;
+  private async holdForeignKeys() {
+    if (this.fkHolds++ === 0) { try { await this.dialect.setForeignKeys(this.run, false); } catch { /* engine without it */ } }
+  }
+  private async releaseForeignKeys() {
+    if (--this.fkHolds === 0) { try { await this.dialect.setForeignKeys(this.run, true); } catch { /* engine without it */ } }
+  }
   /// §10et: keep asking for a table's chain after the connect-time wait ran out,
   /// without a deadline; when it lands, seed, then replay what was held meanwhile.
   private lateSeeds = new Set<string>();
@@ -3135,7 +3147,7 @@ export class ZeBridge {
   private kickReseed(table: string) {
     if (!this.nc || this.resyncing || this.reseedKicks.has(table)) return;
     const loop = (async () => {
-      if (this.fkHolds++ === 0) { try { await this.dialect.setForeignKeys(this.run, false); } catch { /* engine without it */ } }
+      await this.holdForeignKeys();
       try {
         // §10du: no deadline. The producer cuts the full under the new epoch on ITS
         // cadence, which this client does not know — a 90 s budget against a 300 s
@@ -3160,7 +3172,7 @@ export class ZeBridge {
           await new Promise((r) => setTimeout(r, waited < GENERATION_WAIT_MS ? GENERATION_POLL_MS : GENERATION_SLOW_POLL_MS));
         }
       } finally {
-        if (--this.fkHolds === 0) { try { await this.dialect.setForeignKeys(this.run, true); } catch { /* engine without it */ } }
+        await this.releaseForeignKeys();
       }
     })().catch((e) => this.appendLog('SYS', `${table}: re-seed failed: ${e}`, 'ERROR'))
       .finally(() => this.reseedKicks.delete(table));
@@ -3249,10 +3261,11 @@ export class ZeBridge {
   /// `id` is AUTOINCREMENT: arrival order is apply order, and a restart must
   /// replay them in the order they were received, not by lsn (which is NOT
   /// monotonic in delivery order — NOTES §10f).
-  private async holdEvent(table: string, ev: any, reason: string, attempt?: MeasureAttempt) {
+  /// `exec`: the batch's own, inside one: a statement from outside waits for the batch, which would wait for it.
+  private async holdEvent(table: string, ev: any, reason: string, attempt?: MeasureAttempt, exec: Exec = this.run) {
     const lsn = typeof ev?.lsn === 'number' ? ev.lsn : 0;
     try {
-      const r = await this.run(
+      const r = await exec(
         `INSERT INTO _zebridge_inbox (tbl, lsn, ev, reason, held_at) VALUES (?,?,?,?,?) RETURNING id`,
         table, lsn, stringifyBinaryJson(ev), reason.slice(0, 300), Date.now(),
       );
@@ -3408,7 +3421,7 @@ export class ZeBridge {
     if (state.unseeded && !seed) {
       const held = (state.unseededHeld ?? 0) + 1;
       state.unseededHeld = held;
-      if (held <= UNSEEDED_HOLD_MAX) { await this.holdEvent(table, ev, 'unseeded', attempt); return; }
+      if (held <= UNSEEDED_HOLD_MAX) { await this.holdEvent(table, ev, 'unseeded', attempt, exec); return; }
       attempt?.failed(ev);
       if (held === UNSEEDED_HOLD_MAX + 1) this.appendLog('SYS', `${table}: ${UNSEEDED_HOLD_MAX} events held while waiting for a chain that never came — dropping further events; reconnect once the producer has built one`, 'ERROR');
       return;
@@ -3461,7 +3474,7 @@ export class ZeBridge {
       if (unknown.length) {
         // Durable, in the inbox (CLIENTS.md, §10de): a host killed while a migration
         // is in flight must not lose the rows that arrived in the new shape.
-        await this.holdEvent(table, ev, `unknown column(s) [${unknown.join(', ')}]`, attempt);
+        await this.holdEvent(table, ev, `unknown column(s) [${unknown.join(', ')}]`, attempt, exec);
         this.appendLog('CDC', `Holding ${op} on ${table}: unknown column(s) [${unknown.join(', ')}] — awaiting schema newer than lsn ${state.lsn}`, 'HOLD');
         this.scheduleRecount();
         return;
@@ -5368,6 +5381,7 @@ export class ZeBridge {
     this.msgCheckOff = false;
     // 1. Gap detection — asked of EVERY stream this client reads: a gap in any of
     // them means missing rows, and checking only one looks like an empty table.
+    let held = false; // this pass holds foreign keys off
     try {
       const streamGaps: Record<string, { firstSeq: number; stored: number; lastSeq: number; bornEmpty?: boolean }> = {};
       for (const streamName of this.cdcStreams()) {
@@ -5488,7 +5502,7 @@ export class ZeBridge {
 
         // Off for the duration of the bulk load — see the re-arm below. A no-op
         // inside a transaction, which is why it is here and not in a seed step.
-        try { await this.dialect.setForeignKeys(this.run, false); } catch { /* engine without it */ }
+        held = true; await this.holdForeignKeys();
 
         // ⚠️ ONE TABLE PER PROMISE, and that is the point.
         //
@@ -5564,7 +5578,7 @@ export class ZeBridge {
         // both unnecessary and actively wrong. The standard SQLite bulk-load shape —
         // off during load, on after, then verify.
         try {
-          await this.dialect.setForeignKeys(this.run, true);
+          await this.releaseForeignKeys(); held = false;
           const bad = await this.dialect.foreignKeyViolations(this.run);
           if (bad > 0) {
             this.appendLog('SYS', `⚠️ ${bad} foreign key violation(s) survive seeding — the seeded set is not self-consistent`, 'ERROR');
@@ -5580,7 +5594,7 @@ export class ZeBridge {
       }
     } catch (e) {
       this.appendLog('SYS', `Failed to resolve gap and seed tables: ${e}`, 'ERROR');
-    }
+    } finally { if (held) await this.releaseForeignKeys(); }
 
     // 2. CDC consumers, ONLY AFTER seeding is resolved — one consumer per stream,
     // because a consumer belongs to exactly one stream and the stream is the ACL

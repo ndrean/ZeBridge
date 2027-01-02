@@ -667,6 +667,8 @@ pub const SyncClient = struct {
         end_seen: u64 = 0,
         /// Idle checks in a row that NATS did not answer.
         silent: u8 = 0,
+        /// The subject filters it was opened with (`filterHash`): a consumer's are fixed at its creation.
+        filters: u64 = 0,
     };
     /// An idle tail asks the server at most this often: is it caught up (the position
     /// moves to the stream's end), gone (reaped: reopen), or DEAF — messages pending on
@@ -1748,11 +1750,30 @@ pub const SyncClient = struct {
         try execDdl(&self.st, "CREATE TABLE IF NOT EXISTS _zbz_frontier (tbl TEXT NOT NULL, stream TEXT NOT NULL, created TEXT NOT NULL, seq INTEGER NOT NULL, PRIMARY KEY (tbl, stream))");
     }
 
+    /// The descriptor with only the foreign keys towards tables this replica holds: with a parent it does not follow,
+    /// SQLite refuses every row that names one ("no such table"), and an app from before the migration stopped following
+    /// its own table. PostgreSQL holds the constraint for everyone. zb-client-ts: `applySchema`.
+    fn withHeldParents(self: *SyncClient, a: std.mem.Allocator, val: Value) !Value {
+        if (val != .object) return val;
+        const fks = val.object.get("foreign_keys") orelse return val;
+        if (fks != .array) return val;
+        var kept = std.json.Array.init(a);
+        for (fks.array.items) |fk| {
+            const parent = if (fk == .object) fk.object.get("references") orelse continue else continue;
+            if (parent == .string and self.follows(parent.string)) try kept.append(fk);
+        }
+        if (kept.items.len == fks.array.items.len) return val;
+        var out = try val.object.clone(a);
+        try out.put(a, "foreign_keys", .{ .array = kept });
+        return .{ .object = out };
+    }
+
     /// One descriptor onto one table: migrate the physical table and refresh the
     /// TableState — or, on a tombstone, drop the local table (the TS `dropLocalTable`).
     /// Shared by `syncSchemas` (every table, on sync) and `drainSchemaWatch` (whatever
     /// moved, on poll).
-    fn applyDescriptor(self: *SyncClient, a: std.mem.Allocator, table: []const u8, val: Value) !void {
+    fn applyDescriptor(self: *SyncClient, a: std.mem.Allocator, table: []const u8, published: Value) !void {
+        const val = try self.withHeldParents(a, published);
         const outcome = migrateTable(&self.st, a, table, val) catch |err| switch (err) {
             error.SchemaUnusable => {
                 // Suspended (no primary key, or unrouted — §5) or malformed: the
@@ -2083,6 +2104,25 @@ pub const SyncClient = struct {
         if (self.reseed_pending) {
             self.reseed_pending = false;
             self.gapAndSeed(report_a, seeded_map) catch |err| log.info("re-seed after epoch move: {s} — {s}", .{ @errorName(err), self.st.errMsg() });
+        }
+        if (moved > 0) try self.dropNarrowTails();
+    }
+
+    fn filterHash(self: *SyncClient, stream: []const u8) !u64 {
+        var fa = std.heap.ArenaAllocator.init(self.a);
+        defer fa.deinit();
+        var sum: u64 = 0; // whatever the order of the tables
+        for (try self.cdcFilters(fa.allocator(), stream)) |f| sum +%= std.hash.Wyhash.hash(0, f);
+        return sum;
+    }
+
+    /// A table joined while the client was live: a consumer opened before it never delivers its rows. The next poll
+    /// opens one that does, from the stored position (zb-client-ts `tailFilters`).
+    fn dropNarrowTails(self: *SyncClient) !void {
+        var k: usize = 0;
+        while (k < self.tails.items.len) {
+            const t = self.tails.items[k];
+            if (t.filters == try self.filterHash(t.stream)) k += 1 else self.dropTail(t.stream);
         }
     }
 
@@ -5079,7 +5119,7 @@ pub const SyncClient = struct {
         }
         const sub = try self.openChecked(stream, tail_inactive_ns, try self.tailInbox());
         errdefer sub.deinit();
-        try self.tails.append(self.aa(), .{ .stream = stream, .sub = sub, .delivered_ms = nowMillis() });
+        try self.tails.append(self.aa(), .{ .stream = stream, .sub = sub, .delivered_ms = nowMillis(), .filters = try self.filterHash(stream) });
         return &self.tails.items[self.tails.items.len - 1];
     }
 
@@ -5097,6 +5137,7 @@ pub const SyncClient = struct {
         const fresh = try self.openChecked(t.stream, tail_inactive_ns, try self.tailInbox());
         t.sub.deinit();
         t.sub = fresh;
+        t.filters = try self.filterHash(t.stream);
         t.delivered_ms = nowMillis();
         t.watch_ms = 0;
         t.silent = 0;

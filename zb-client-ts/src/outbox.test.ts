@@ -5,6 +5,7 @@ import { sqliteDialect } from './dialect.ts';
 import { ZeBridge, OrderingRefusal } from './libzb.ts';
 import { messageIdCreatedMs, messageIdOfClient, mutationMsgId } from './core.ts';
 import { makePgliteStorage } from './pglite-storage.ts';
+import { nodeStorage } from './node.ts';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -1628,4 +1629,48 @@ test('a silent NATS is left at the second check, and a slow one that still sends
     await c.pollNatsRtt();
     assert.equal(left, leaves);
   }
+});
+
+test('a statement outside a transaction waits for the open one: a rollback does not take it away', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'zb-serial-'));
+  const storage = await nodeStorage(join(dir, 'r.db'));
+  try {
+    await storage.exec('CREATE TABLE t (id INTEGER)');
+    let created: Promise<unknown> | undefined;
+    await assert.rejects(storage.transaction(async (tx) => {
+      await tx('INSERT INTO t VALUES (1)');
+      created = storage.exec('CREATE TABLE late (id INTEGER)');
+      await new Promise((r) => setTimeout(r, 20));
+      throw new Error('the batch fails');
+    }), /the batch fails/);
+    await created;
+    assert.equal((await storage.exec(`SELECT 1 FROM sqlite_master WHERE name = 'late'`)).length, 1);
+    assert.equal((await storage.exec('SELECT 1 FROM t')).length, 0);
+  } finally { await storage.deleteDatabaseFile(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('an event held inside a batch is written by that batch, not behind it', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'zb-held-'));
+  const storage = await nodeStorage(join(dir, 'r.db'));
+  const c: any = Object.create(ZeBridge.prototype);
+  Object.assign(c, {
+    run: storage.exec, dialect: sqliteDialect, fkHeld: [], appendLog: () => {}, scheduleRecount: () => {}, frontiers: new Map(),
+    syncedTables: new Map([['t', { columns: ['id'], pkCols: ['id'], lsn: 1 }]]),
+  });
+  try {
+    await storage.exec('CREATE TABLE _zebridge_inbox (id INTEGER PRIMARY KEY AUTOINCREMENT, tbl TEXT, lsn INTEGER, ev TEXT, reason TEXT, held_at INTEGER)');
+    const batch = storage.transaction((tx) => c.applyEvent('t', { operation: 'INSERT', lsn: 2, data: { id: 'a', later: 'x' } }, tx)).then(() => 'done');
+    assert.equal(await Promise.race([batch, new Promise((r) => setTimeout(() => r('stuck'), 1000))]), 'done');
+    assert.equal((await storage.exec('SELECT 1 FROM _zebridge_inbox')).length, 1);
+  } finally { await storage.deleteDatabaseFile(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('foreign keys come back on after the last of those that hold them off', async () => {
+  const said: boolean[] = [];
+  const c: any = Object.create(ZeBridge.prototype);
+  Object.assign(c, { fkHolds: 0, dialect: { setForeignKeys: async (_: unknown, on: boolean) => { said.push(on); } } });
+  await c.holdForeignKeys(); await c.holdForeignKeys(); await c.releaseForeignKeys();
+  assert.deepEqual(said, [false]);
+  await c.releaseForeignKeys();
+  assert.deepEqual(said, [false, true]);
 });
