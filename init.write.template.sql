@@ -70,6 +70,10 @@ BEGIN
     ALTER ROLE ${POSTGRES_WRITER_USER} SET tcp_keepalives_idle = 30;
     ALTER ROLE ${POSTGRES_WRITER_USER} SET tcp_keepalives_interval = 10;
     ALTER ROLE ${POSTGRES_WRITER_USER} SET tcp_keepalives_count = 3;
+    -- The same dead machine, halfway through a write: its transaction keeps its locks, and the bridge that takes over
+    -- waits behind them with its whole window (measured: 26 s, until the machine came back). The bridge never pauses
+    -- inside a transaction, so one that is silent for 5 s is nobody's; it is undone, and the write is applied again.
+    ALTER ROLE ${POSTGRES_WRITER_USER} SET idle_in_transaction_session_timeout = '5s';
 END;
 $$;
 
