@@ -508,7 +508,7 @@ pub const Transport = struct {
                 try msg.setSubject(w.subject, false);
                 try msg.setPayload(w.data, false);
                 try msg.headerSet("Nats-Msg-Id", w.msg_id);
-                self.conn.publishMsg(msg) catch |err| {
+                self.publishLive(msg, null) catch |err| {
                     for (results[i..]) |*r| r.* = err;
                     return;
                 };
@@ -535,7 +535,7 @@ pub const Transport = struct {
             try msg.headerSet("Nats-Msg-Id", w.msg_id);
             const reply = try std.fmt.allocPrint(a, "{s}.{d}", .{ base, i });
             defer a.free(reply);
-            self.conn.publishRequestMsg(msg, reply) catch |err| {
+            self.publishLive(msg, reply) catch |err| {
                 for (results[i..]) |*r| r.* = err;
                 break;
             };
@@ -553,6 +553,14 @@ pub const Transport = struct {
             const i = std.fmt.parseInt(usize, m.subject[(std.mem.findScalarLast(u8, m.subject, '.') orelse continue) + 1 ..], 10) catch continue;
             _ = acks.take(i, ackOutcome(m.isNoResponders(), m.data));
         }
+    }
+
+    /// An outbox write, only while the link is up: nats.zig keeps what is published during an outage and sends it
+    /// first when the link is back, ahead of the older writes that were lost with it. Refused here, it stays in the
+    /// outbox, which sends them all again in the order they were made.
+    fn publishLive(self: *Transport, msg: *nats.Message, reply: ?[]const u8) !void {
+        if (self.conn.getStatus() != .connected) return error.NotConnected;
+        if (reply) |r| try self.conn.publishRequestMsg(msg, r) else try self.conn.publishMsg(msg);
     }
 
     /// What one PubAck says: stored (a duplicate included), no responders, or refused.

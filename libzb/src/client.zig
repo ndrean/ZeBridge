@@ -5356,17 +5356,24 @@ pub const SyncClient = struct {
         return (try self.st.query(a, "SELECT 1 WHERE EXISTS (SELECT 1 FROM _zebridge_outbox) OR EXISTS (SELECT 1 FROM _zbz_undo)", &.{})).len > 0;
     }
 
+    /// True once per reconnection: every write sent before it may be lost, and is due again. Asked by every
+    /// send, not only by the poll: a `mutate` between the two sent the new write alone, ahead of the ones it names.
+    fn noteReconnect(self: *SyncClient) bool {
+        const epoch = self.t.conn.reconnect_epoch.load(.acquire);
+        if (epoch == self.outbox_reconnect_epoch) return false;
+        self.outbox_reconnect_epoch = epoch;
+        self.outbox_retry_on_reconnect = true;
+        return true;
+    }
+
     fn pumpOutbox(self: *SyncClient) void {
         if (self.t.conn.getStatus() != .connected or self.revoked) return;
         const now = @divTrunc(usMono(), 1000);
-        const epoch = self.t.conn.reconnect_epoch.load(.acquire);
         if (self.outbox_first_pump) {
             self.outbox_first_pump = false;
             self.next_outbox_retry_ms = now + 5 * self.outboxRetryJitter();
         }
-        if (epoch != self.outbox_reconnect_epoch) {
-            self.outbox_reconnect_epoch = epoch;
-            self.outbox_retry_on_reconnect = true;
+        if (self.noteReconnect()) {
             self.outbox_next_check_ms = 0;
             // Leave the reconnect control plane room before replaying a fleet's
             // windows; this is a start delay, never steady-state write pacing.
@@ -6712,6 +6719,7 @@ pub const SyncClient = struct {
             } else |_| self.outbox_next_check_ms = nowMillis() + 1000;
         }
         if (nowMillis() < self.hold_until_ms) return 0;
+        _ = self.noteReconnect();
         if (self.outbox_retry_on_reconnect) {
             _ = try self.st.query(a, "UPDATE _zebridge_outbox SET retry_at = 1 WHERE retry_at > 0", &.{});
             self.outbox_retry_on_reconnect = false;
@@ -10934,6 +10942,7 @@ fn orderTestClient(a: std.mem.Allocator, path: [:0]const u8, conn: *@import("nat
     cl.hold_until_ms = 0;
     cl.outbox_next_check_ms = 0;
     cl.outbox_retry_on_reconnect = false;
+    cl.outbox_reconnect_epoch = 0;
     cl.reopen_epoch = null;
     cl.reopen_after_ms = 0;
     cl.msg_check_off = false;
@@ -11565,6 +11574,26 @@ test "an idle check NATS leaves unanswered is asked again, twice, before the con
         try std.testing.expectEqual(100_000 + wait, tl.watch_ms + SyncClient.tail_watch_ms);
     }
     try std.testing.expectEqual(null, cl.afterSilence(&tl, 100_000));
+}
+
+test "outbox: a send after a reconnection takes the older writes with it, and none is handed to a link that is down" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var conn = @import("nats").Connection.init(a, std.testing.io, .{});
+    defer conn.deinit();
+    var t: transport.Transport = undefined;
+    var cl = try orderTestClient(a, ":memory:", &conn, &t);
+    defer cl.st.close();
+    const old = try orderTestMutate(&cl, a, "p", "INSERT", "x");
+    _ = try cl.st.query(a, "UPDATE _zebridge_outbox SET retry_at = ?, attempts = 1", &.{.{ .integer = nowMillis() + 5_000 }}); // sent, then lost
+    _ = try orderTestMutate(&cl, a, "p", "UPDATE", "x");
+    conn.status = .reconnecting;
+    defer conn.status = .initialized;
+    _ = conn.reconnect_epoch.fetchAdd(1, .release); // the poll has not seen it
+    try std.testing.expectError(error.NotConnected, cl.flushOutboxPass(false)); // what `mutate` calls
+    try std.testing.expectEqual(@as(i64, 2), (try cl.st.query(a, "SELECT attempts FROM _zebridge_outbox WHERE msg_id = ?", &.{.{ .text = old }}))[0][0].integer);
+    try std.testing.expectEqual(@as(usize, 0), conn.pending_buffer.getBytesAvailable()); // nats.zig sends what is kept there first
 }
 
 test "reconnect hold: consumers re-open after a random part of the spread, never on the first connection" {

@@ -1530,6 +1530,7 @@ export class ZeBridge {
       // below are in flight — the seed can take minutes — and it nulls `this.nc`;
       // everything after them must then stop, not read a connection that is gone
       // ("cannot read property 'closed' of null", 2026-09-25, a wipe during connect).
+      this.naturallyConnected = true; // a close during an outage left it false
       const nc = this.nc;
       this.nextOutboxRetry = performance.now() + Math.floor(Math.random() * 5000);
 
@@ -6966,7 +6967,9 @@ export class ZeBridge {
 
   private async flushOutboxOnce(awaitAcks = true) {
     const nc = this.nc;
-    if (!nc || Date.now() < this.holdUntil) return;
+    // Not while the link is down: nats.js keeps what is published then and sends it first when the link is back,
+    // ahead of the older writes that were lost with it. The outbox sends them all again in the order they were made.
+    if (!nc || !this.naturallyConnected || Date.now() < this.holdUntil) return;
     let rows: any[] = [];
     try {
       await this.outboxInitPromise;
@@ -7037,7 +7040,7 @@ export class ZeBridge {
     // changed the outbox). Sent in order on one connection, the stream stores them in order.
     const acks: Promise<void>[] = [];
     for (const r of rows) {
-      if (this.nc !== nc || Date.now() < this.holdUntil) return;
+      if (this.nc !== nc || !this.naturallyConnected || Date.now() < this.holdUntil) return;
       try {
         const delay = Math.min(60_000, 5000 * 2 ** Math.min(4, Math.max(0, Number(r.attempts)))) + Math.floor(Math.random() * 1000);
         let present = false;
@@ -7056,6 +7059,7 @@ export class ZeBridge {
         this.pendingWrites.set(r.msg_id, { table: r.tbl, id: r.row_id, at: Date.now(), version: outboxVersionOf(r) });
         // Persist before publishing, independently of any CDC transaction.
         await this.transaction(async (exec) => { await exec(`UPDATE _zebridge_outbox SET published = 1 WHERE msg_id = ?`, r.msg_id); });
+        if (!this.naturallyConnected) return; // it keeps its slot, and the reconnection makes it due
         const sent = this.transport.jetstream(nc, this.jsOpts()).publish(r.subject, encode(parseBinaryJson(r.payload)), { headers: h });
         // The pass's first write is a probe when it awaits acks: an ambiguous failure stops the
         // pass with its peers still eligible, instead of spending every slot's backoff at once.
@@ -7112,6 +7116,7 @@ export class ZeBridge {
       ]);
       if (!this.naturallyConnected) {
         this.naturallyConnected = true;
+        this.outboxReconnect++; // what was sent before the silence may be lost
         this.emitStatus('connected');
         this.appendLog('SYS', 'NATS rtt check recovered — re-syncing (nc.status() never reported this)', 'INFO');
         if (!this.resyncing) {
