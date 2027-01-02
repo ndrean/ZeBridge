@@ -53,7 +53,7 @@ Usage:  python scripts/scenarios/keys.py [table]
 
 import asyncio
 import os
-import pathlib
+import subprocess
 import sys
 from urllib.parse import unquote
 
@@ -63,7 +63,6 @@ from nats.js.api import ConsumerConfig, DeliverPolicy
 import zb
 
 TABLE = sys.argv[1] if len(sys.argv) > 1 else "users"
-SCRATCH = pathlib.Path(os.environ.get("TMPDIR", "/tmp"))
 
 
 # ⚠️ Same rule as `mutate.py` and `rowsize.py`: the principal is the NATS user this
@@ -118,10 +117,9 @@ async def main():
     # outbound-only.
     zb.psql(f"GRANT INSERT ON public.{TABLE} TO {writer}", quiet=True)
     try:
-        log = SCRATCH / "keys_preflight.log"
-        with zb.Bridge(log) as br:
-            br.wait_for_log("Edge writes:", timeout=45)
-            text = br.text()
+        # The boot's own checks, beside the running bridge: a second bridge is refused before it gets to them.
+        r = subprocess.run([str(zb.BRIDGE), "--diagnose", *zb.BRIDGE_ARGS], capture_output=True, text=True, timeout=60)
+        text = r.stdout + r.stderr
 
         if "database-allocated" not in text:
             zb.bad(
