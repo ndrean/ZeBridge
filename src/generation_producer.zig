@@ -1016,7 +1016,7 @@ pub const GenerationProducer = struct {
     ///
     /// §10kp: "not in MY publication" is not "gone". With several bridges, one per
     /// publication, each producer saw the others' chains as departed and swept them,
-    /// and the owner rebuilt them, round after round (multi_bridge.py). A chain is swept
+    /// and the owner rebuilt them, round after round. A chain is swept
     /// only when its table is in NO publication: dropped, or disabled everywhere.
     fn sweepDeparted(self: *GenerationProducer, alloc: std.mem.Allocator, bkc: *c.PGconn, js: *nats.JetStream, published_lit: []const u8) !void {
         const lit_z = try alloc.dupeSentinel(u8, published_lit, 0);

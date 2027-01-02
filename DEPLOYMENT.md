@@ -478,13 +478,15 @@ The bridge accepts runtime env var configuration:
 
 ### One bridge per database
 
-**One database, one publication, one bridge.** A second bridge on the same database, even with its own publication, slot and tables, is not a supported setup:
+**One database, one publication, one bridge.** The bridge enforces it: a second one on the same database, even with its own publication, slot and tables, stops at its start with `another bridge already serves this database` and the running one's slot. It creates no slot. The reasons:
 
 - **Client writes share one queue.** NATS hands each write to whichever bridge asks first. When a parent goes to one bridge and its child to the other, the child waits: with two bridges both applying writes, 8,000 writes/s offered went in at about 1,000. A bridge releases only the waiting writes of its own publication, so turning one bridge's writes off (no `DATABASE_WRITER_URL`) leaves its tables' waiting writes where they are.
 - **It is not high availability.** Each bridge serves its own tables; neither takes over from the other.
 - **It adds cost everywhere else**: one more replication slot, snapshots built twice for the internal tables, and the writer role's connections to share. `ZB_FEED_RESTART=1` on one bridge deletes the streams the other still feeds.
 
 ⚠️ Two bridges on the same publication are worse: each publishes every change, and both write the same snapshot manifests.
+
+The running bridge holds a PostgreSQL advisory lock on its replication connection, so nothing is left to clean after a crash. Two cases it cannot see: a bridge of a version without this check, and a bridge whose `DATABASE_READER_URL` is a standby beside one on the primary (each server has its own locks).
 
 For write speed, keep the bridge next to PostgreSQL. It applies writes on 8 lanes (`ZB_INGRESS_LANES`), its maximum; a small database can take fewer.
 

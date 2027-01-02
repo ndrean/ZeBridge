@@ -12,6 +12,7 @@ const c_imports = @import("c_imports.zig");
 const c = c_imports.c;
 const pg_conn = @import("pg_conn.zig");
 const utils = @import("utils.zig");
+const wal_stream = @import("wal_stream.zig");
 
 pub const log = std.log.scoped(.replication_setup);
 
@@ -106,6 +107,29 @@ pub const ReplicationSetup = struct {
         return error.SlotHeldByAnother;
     }
 
+    /// Refuse to start beside another bridge of this database, whatever its slot and publication (DEPLOYMENT,
+    /// "One bridge per database"). Before the slot is created: a refused bridge must not leave one behind, which
+    /// would keep WAL for ever. Only a look: the lock is taken by the replication connection (`startStreaming`).
+    fn refuseSecondBridge(conn: *c.PGconn) !void {
+        const q = "SELECT l.pid::text, COALESCE(s.slot_name, '?') FROM pg_locks l LEFT JOIN pg_replication_slots s ON s.active_pid = l.pid " ++
+            "WHERE l.locktype = 'advisory' AND l.granted AND l.objsubid = 2 AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database()) " ++
+            std.fmt.comptimePrint("AND l.classid = {d} AND l.objid = {d}", .{ wal_stream.bridge_lock_class, wal_stream.bridge_lock_id });
+        // The same grace as `refuseHeldSlot`: our own walsender, just severed, may still hold it.
+        for (0..6) |attempt| {
+            const res = try runQuery(conn, q);
+            defer c.PQclear(res);
+            if (c.PQntuples(res) == 0) return;
+            const pid = std.mem.span(c.PQgetvalue(res, 0, 0));
+            const slot = std.mem.span(c.PQgetvalue(res, 0, 1));
+            if (attempt == 0) log.warn("⚠️ this database has a running bridge (PID {s}, slot '{s}') — re-checking, in case that is our own just-severed walsender…", .{ pid, slot });
+            if (attempt == 5) {
+                log.err("🔴 FATAL: another bridge already serves this database (PostgreSQL backend PID {s}, slot '{s}') — one bridge per database. Stop it first. For a spare that waits, use the same publication and the same slot.", .{ pid, slot });
+                return error.DatabaseHeldByAnother;
+            }
+            utils.sleep(2 * std.time.ns_per_s);
+        }
+    }
+
     fn refuseLostSlot(self: *const ReplicationSetup, conn: *c.PGconn, slot_name: []const u8) !void {
         const q = try utils.allocPrintZ(self.allocator,
             "SELECT wal_status, pg_size_pretty(pg_wal_lsn_diff(public.zebridge_wal_head(), restart_lsn)) " ++
@@ -152,10 +176,13 @@ pub const ReplicationSetup = struct {
 
         if (exists) {
             try self.refuseHeldSlot(conn, slot_name);
+            try refuseSecondBridge(conn);
             try self.refuseLostSlot(conn, slot_name);
             log.info("✅ Replication slot '{s}' already exists", .{slot_name});
             return false;
         }
+
+        try refuseSecondBridge(conn);
 
         // Try to create the slot
         const create_query = try utils.allocPrintZ(

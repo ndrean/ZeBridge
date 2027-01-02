@@ -18,6 +18,11 @@ pub const StreamConfig = struct {
     publication_name: [:0]const u8,
 };
 
+/// "One bridge per database": a session advisory lock, held by the replication connection itself, so it lasts
+/// exactly as long as the streaming. Class 23106 is ZeBridge's (init.write.template.sql: 1 the sweeper, 2 the floor).
+pub const bridge_lock_class = 23106;
+pub const bridge_lock_id = 3;
+
 pub const ReplicationStream = struct {
     allocator: std.mem.Allocator,
     config: StreamConfig,
@@ -89,6 +94,19 @@ pub const ReplicationStream = struct {
             .{ self.config.slot_name, self.config.publication_name },
         );
         defer self.allocator.free(query);
+
+        // Taken before the slot: the boot check (`refuseSecondBridge`) only looked, and two bridges started together
+        // both saw nobody.
+        const lock = c.PQexec(self.conn, std.fmt.comptimePrint("SELECT pg_try_advisory_lock({d}, {d})", .{ bridge_lock_class, bridge_lock_id }));
+        defer c.PQclear(lock);
+        if (c.PQresultStatus(lock) != c.PGRES_TUPLES_OK) {
+            log.err("🔴 Cannot ask for the database's bridge lock: {s}", .{c.PQerrorMessage(self.conn)});
+            return error.StartReplicationFailed;
+        }
+        if (c.PQgetvalue(lock, 0, 0)[0] != 't') {
+            log.err("🔴 FATAL: another bridge already serves this database — one bridge per database. Stop it first. For a spare that waits, use the same publication and the same slot.", .{});
+            return error.DatabaseHeldByAnother;
+        }
 
         log.info("Starting replication...", .{});
 

@@ -2656,15 +2656,15 @@ pub fn main(init: std.process.Init) !void {
             // exactly when the walsender was severed (Finding 1's territory), the
             // moment changes are most likely to be in flight.
             pg_stream.startStreaming() catch |stream_err| {
-                // A HELD slot is not a transient. A few retries cover PostgreSQL
+                // A HELD slot, or database, is not a transient. A few retries cover PostgreSQL
                 // reaping our own severed walsender; past that, another live bridge
                 // owns the identity and this one is superseded — exit (with the
                 // global flag, §10bu's lesson) rather than fight at reconnect
                 // cadence forever. Everything else stays a retry.
-                if (stream_err == error.SlotHeldByAnother) {
+                if (stream_err == error.SlotHeldByAnother or stream_err == error.DatabaseHeldByAnother) {
                     held_streak += 1;
                     if (held_streak >= 6) {
-                        log.err("🔴 FATAL: the slot is still held by another bridge after {d} reconnect attempts — superseded, shutting down.", .{held_streak});
+                        log.err("🔴 FATAL: the slot or the database is still held by another bridge after {d} reconnect attempts — superseded, shutting down.", .{held_streak});
                         should_stop.store(true, .seq_cst);
                         break;
                     }

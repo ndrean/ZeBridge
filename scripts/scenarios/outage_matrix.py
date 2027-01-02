@@ -63,7 +63,7 @@ class LibClient:
         if not self.h: sys.exit("libzb open failed")
         r = self.take(lib.zb_client_sync(self.h))
         # The other private-stack workers ignore the first sync's answer too: PrepareFailed is reported by the
-        # first sync on these stacks (it fails identically in multi_bridge.py on main) and the next polls seed.
+        # first sync on these stacks and the next polls seed.
         if r.get("error"): note(f"libzb's first sync answered {r['error']} ({r.get('detail')}); seeding goes on from the polls")
 
     def take(self, p):

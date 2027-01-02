@@ -30,7 +30,7 @@ import urllib.parse
 import uuid
 
 import zb
-from multi_bridge import BRIDGE, NATS_URL, lib, stack_env, start_admission, start_stack, stop, take, wait_log
+from own_nats import BRIDGE, NATS_URL, lib, stack_env, start_admission, start_stack, stop, take, wait_log
 
 
 def pgtool(name):
