@@ -124,7 +124,7 @@ async def main():
     if a.identities:
         from nats.aio.client import RawCredentials
         ids = [json.loads(p.read_text()) for p in sorted(a.identities.glob("*.identity"))[a.offset:a.offset + a.count]]
-        devices = [(d["principal"], d["nats_url"], RawCredentials(d["creds"])) for d in ids]
+        devices = [(d["principal"], ",".join(d.get("nats_urls") or [d["nats_url"]]), RawCredentials(d["creds"])) for d in ids]
     else:
         names = [x for x in a.principals.split(",") if x] or [a.principal]
         devices = [(name, a.url, f"{a.creds_dir}/{name}.creds" if a.principals else a.creds) for name in names]
@@ -140,10 +140,11 @@ async def main():
                     owed[mid] = (held[who], delay, body, w)
 
         keep = {"max_reconnect_attempts": -1, "error_cb": quiet, "reconnected_cb": back} if a.resend else {}
-        if a.resend:  # devices spread over the members, each noticing within 15 s that its member's machine has vanished
-            urls, i = url.split(","), len(conns) % len(url.split(","))
-            url, keep = urls[i:] + urls[:i], keep | {"dont_randomize": True, "ping_interval": 5, "max_outstanding_pings": 2}
-        nc = await nats.connect(url, **keep, user_credentials=creds, inbox_prefix=f"_INBOX.{name}".encode())
+        servers = url.split(",")
+        servers = servers[len(conns) % len(servers):] + servers[:len(conns) % len(servers)]  # devices spread over the members
+        if a.resend:  # each notices within 15 s that its member's machine has vanished
+            keep |= {"dont_randomize": True, "ping_interval": 5, "max_outstanding_pings": 2}
+        nc = await nats.connect(servers, **keep, user_credentials=creds, inbox_prefix=f"_INBOX.{name}".encode())
         await nc.subscribe(f"mutation_ack.{name}.*", cb=on_verdict)
         conns.append((name, nc, nc.jetstream()))
     period = a.workers / a.rate * (2 if a.ordered else 1)  # a turn is two writes, a parent and its child

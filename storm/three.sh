@@ -12,6 +12,10 @@
 #   storm/three.sh try 2000 60 stop nats n2     # a clean stop, as for maintenance
 #   storm/three.sh leads                        # the NATS member that leads the clients' writes
 #   storm/three.sh start n1                     # a machine left down
+#   storm/three.sh try 2000 60 switch           # a planned change of primary, as for maintenance
+#   storm/three.sh cut n3 n1                    # n3 stops hearing the NATS of n1 for 60 s, and nothing else
+#   storm/three.sh build ../checkout try1       # that checkout's bridge and sweeper, built on n2, run by n1 and n3
+#   storm/three.sh use 0.3.16                   # back to a release, or to an earlier trial
 #   echo 'SELECT ...' | storm/three.sh sql
 #
 # `crash`: a rented machine loses its power (sysrq); an OrbStack one loses its network, then is stopped: it shares its
@@ -40,7 +44,7 @@ ready() { # MACHINE PATTERN SECONDS
   i=0; until metrics "$1" | grep -q "$2"; do i=$((i + 1)); [ $i -lt "$3" ] || { echo "$1: no '$2' after $3 s" >&2; return 1; }; sleep 1; done
 }
 
-case ${1:?setup, tenants, status, try, kill, stop, leads, crash, start or sql} in
+case ${1:?setup, tenants, status, try, kill, stop, leads, crash, start, switch, cut, build, use or sql} in
 setup)
   for n in n1 n2 n3; do at "$(machine $n)" 'test -d ~/three && cd ~/three && sudo docker compose --profile bridge down -v 2>&1 | tail -1; sudo rm -rf ~/three; mkdir -m 700 ~/three'; done
   "$H/ha.sh" machines
@@ -133,10 +137,36 @@ crash) # [MACHINE]
   ;;
 start)
   n=${2:?n1, n2 or n3}; i=${n#n}; orb start "zbha$i"; echo "$(date -u +%T) $n starts again" ;;
+switch) # the primary to the other machine that runs a bridge. The bridges stop first, the spare before the other: PostgreSQL
+  # does not stop before its readers have confirmed everything, and a bridge confirms 15 s late (CONFIRM_HOLD_MS)
+  for n in n1 n3; do [ "$(at "$(machine $n)" "curl -s -m 2 -o /dev/null -w '%{http_code}' http://$(ip $n):8008/primary" </dev/null || true)" != 200 ] || was=$n; done
+  to=n1; [ "${was:?no primary}" != n1 ] || to=n3; echo "$(date -u +%T) primary: from $was to $to"
+  b=$(working); for n in n1 n3; do [ $n = "$b" ] || at "$(machine $n)" "$dc stop -t 60 bridge >/dev/null 2>&1"; done
+  [ "$b" = none ] || at "$(machine "$b")" "$dc stop -t 60 bridge >/dev/null 2>&1"; echo "$(date -u +%T) the bridges are stopped"
+  at "$(machine $was)" "sudo docker exec ha-patroni-1 patronictl switchover zb --primary $was --candidate $to --force 2>&1 | grep -iE 'success|failed|error'" || true
+  for n in $to $was; do at "$(machine $n)" "$dc start bridge >/dev/null 2>&1"; done; echo "$(date -u +%T) the bridges start" ;;
+cut) # MACHINE, the one it no longer hears: its bridge's connection stays open and says nothing, as with a machine that vanished
+  a="-j DROP"; t=$(ip "${3:?n1, n2 or n3}"); echo "$(date -u +%T) $2 no longer hears the NATS of $3"
+  at "$(machine "${2:?n1, n2 or n3}")" "sudo iptables -I OUTPUT -d $t -p tcp --dport 4222 $a; sudo iptables -I INPUT -s $t -p tcp --sport 4222 $a; sleep ${DOWN:-60}
+    sudo iptables -D OUTPUT -d $t -p tcp --dport 4222 $a; sudo iptables -D INPUT -s $t -p tcp --sport 4222 $a"
+  echo "$(date -u +%T) it hears it again" ;;
+build) # CHECKOUT TAG
+  d=${2:?a checkout} t=${3:?a tag, such as try1}
+  at "$GEN" 'rm -rf trial && mkdir trial'
+  scp -q "$H/three/trial.Dockerfile" "$GEN:trial.Dockerfile"
+  (cd "$d" && git ls-files --recurse-submodules build.zig build.zig.zon src nats.zig '*.sql' grammar.json | COPYFILE_DISABLE=1 tar cz --no-xattrs -T -) | at "$GEN" 'tar xz -C trial'
+  at "$GEN" 'sudo docker build -q --target binaries -o type=local,dest=trial-out -f trial.Dockerfile trial'
+  for m in "$HUB" "$STANDBY"; do
+    at "$GEN" 'sudo tar cz -C trial-out bridge bridge_sweeper' | at "$m" "rm -rf trial && mkdir trial && cd trial && tar xz && printf 'FROM ghcr.io/ndrean/zebridge:$VERSION\nCOPY bridge bridge_sweeper /usr/bin/\n' > Dockerfile && sudo docker build -q -t ghcr.io/ndrean/zebridge:$t ."
+  done
+  "$0" use "$t"
+  ;;
+use) # VERSION or TAG
+  for m in "$HUB" "$STANDBY"; do at "$m" "sed -i 's/^ZB_VERSION=.*/ZB_VERSION=${2:?a version or a tag}/' ~/three/.env && $dc up -d 2>&1 | tail -1"; done ;;
 try)
   R=${2:?writes a second} S=${3:?seconds}; shift 3
   c=$(echo "SELECT count(DISTINCT tenant_id) - 1 FROM storm_items" | sql); before=$(working)
-  since=$(echo "SELECT now()" | sql)
+  since=$(echo "SELECT now()" | sql); old=$(echo "SELECT count(*) FROM zebridge_private.mutation_parked" | sql)   # left by an earlier run
   echo "$c tenants, $R writes/s for $S s, the working bridge: $before"
   out=$(mktemp); watch=$(mktemp); trap 'rm -f "$out" "$watch"; kill $w 2>/dev/null || true' EXIT
   at "$GEN" "cd ramp && ulimit -n 65536 && exec venv/bin/python send.py ids --rate $R --seconds $S --tenants $c --processes ${P:-4} --resend 5 --ordered --keep-on" > "$out" 2>&1 & p=$!
@@ -144,14 +174,14 @@ try)
   (was=$before; while :; do n=$(working); [ "$n" = "$was" ] || echo "$(date -u +%T) the working bridge: $was, then $n"; was=$n; sleep 1; done) & w=$!
   sleep 20; [ $# = 0 ] || "$0" "$@"
   wait $p || true; cat "$out"
-  n=0; while [ "$(echo "SELECT count(*) FROM zebridge_private.mutation_parked" | sql)" != 0 ] && [ $n -lt 60 ]; do n=$((n + 1)); sleep 2; done
+  n=0; while [ "$(echo "SELECT count(*) FROM zebridge_private.mutation_parked" | sql)" -gt "$old" ] && [ $n -lt 60 ]; do n=$((n + 1)); sleep 2; done
   echo "SELECT format('in PostgreSQL: %s rows, %s still waiting, %s children without their parent', count(*) FILTER (WHERE id LIKE 's-%'),
-      (SELECT count(*) FROM zebridge_private.mutation_parked), count(*) FILTER (WHERE id LIKE 's-%-c' AND NOT EXISTS (SELECT 1 FROM storm_items p WHERE p.id = left(i.id, -2))))
+      (SELECT count(*) - $old FROM zebridge_private.mutation_parked), count(*) FILTER (WHERE id LIKE 's-%-c' AND NOT EXISTS (SELECT 1 FROM storm_items p WHERE p.id = left(i.id, -2))))
     FROM storm_items i WHERE updated_at > '$since'" | sql
   # when writes really went in: the senders' own delays before sending again hide it
   echo "SELECT format('no write went in from %s, for %s s', to_char(was, 'HH24:MI:SS'), round(extract(epoch FROM at - was), 1))
     FROM (SELECT claimed_at AS at, lag(claimed_at) OVER (ORDER BY claimed_at) AS was FROM zebridge_private.receipts WHERE claimed_at > '$since') x WHERE at - was > interval '1 s' ORDER BY was" | sql
   ;;
 sql) sql ;;
-*) echo "setup, tenants, status, try, kill, stop, leads, crash, start or sql" >&2; exit 1 ;;
+*) echo "setup, tenants, status, try, kill, stop, leads, crash, start, switch, cut, build, use or sql" >&2; exit 1 ;;
 esac
