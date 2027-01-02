@@ -243,3 +243,12 @@ reproduced on a private stack in this tree; "source" means read from the code, n
   library's. A limit of the library is not a limit of NATS: measure the server before calling it one.
 - If the fix is a validation at the door (enable time, enrollment, preflight), say so in `HANDOFF.md` rather than documenting the
   limit as permanent.
+
+# Brain
+
+The `brain/` directory is an Obsidian vault — persistent memory across sessions.
+
+- **Read first.** Read brain files relevant to your task before acting.
+- **Write** after mistakes, corrections, or notable codebase learnings.
+- **Structure:** One topic per file. Directories with `[[wikilink]]` indexes — no inlined content.
+- **Maintain:** Delete outdated notes and stale artifacts.
