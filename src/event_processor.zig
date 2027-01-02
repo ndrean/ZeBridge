@@ -147,6 +147,12 @@ pub const EventProcessor = struct {
     /// The tenants whose streams were found or made in NATS: what a new mapping need not ask NATS about.
     /// Filled at boot, then one tenant at a time; emptied when NATS was away. Replication thread only.
     streams_ready: std.StringHashMapUnmanaged(void) = .empty,
+    /// The WAL position each table's definition was last read from the catalogue at. After a restart the slot replays
+    /// older migrations: published over it, they took columns away from every client. Replication thread only.
+    defined_at: std.StringHashMapUnmanaged(u64) = .empty,
+    /// The first of those positions, in the message ids of what the slot says: a replay inside the duplicate window
+    /// would lose the steps already sent by the previous run, and end on an older one.
+    run: u64 = 0,
     batch_publisher: *batch_publisher.BatchPublisher,
     /// The shared NATS publisher, for the DROP-prune below. Optional and assigned
     /// after construction (bridge.zig), because the publisher outlives this struct
@@ -246,6 +252,9 @@ pub const EventProcessor = struct {
         self.roster.deinit(self.allocator);
         self.forgetStreams();
         self.streams_ready.deinit(self.allocator);
+        var defined = self.defined_at.keyIterator();
+        while (defined.next()) |k| self.allocator.free(k.*);
+        self.defined_at.deinit(self.allocator);
     }
 
     /// The sweeper's principal, mapped to EVERY tenant by a trigger (`zebridge_sweeper_autogrant`). It works in
@@ -386,7 +395,7 @@ pub const EventProcessor = struct {
             log.err("🔴 Could not record refusal for '{s}': {}", .{ rel.name, err });
         };
 
-        const msg_id = try std.fmt.allocPrint(arena, "schema-suspend-type-{s}-{d}", .{ rel.name, wal_end });
+        const msg_id = try std.fmt.allocPrint(arena, "schema-suspend-type-{s}-{d}-r{d}", .{ rel.name, wal_end, self.run });
         return self.publishSuspension(
             arena,
             rel.name,
@@ -431,7 +440,7 @@ pub const EventProcessor = struct {
         self.refused.refuse(rel.name, .too_many_columns) catch |err| {
             log.err("🔴 Could not record refusal for '{s}': {}", .{ rel.name, err });
         };
-        const msg_id = try std.fmt.allocPrint(arena, "schema-suspend-cols-{s}-{d}", .{ rel.name, wal_end });
+        const msg_id = try std.fmt.allocPrint(arena, "schema-suspend-cols-{s}-{d}-r{d}", .{ rel.name, wal_end, self.run });
         return self.publishSuspension(
             arena,
             rel.name,
@@ -492,7 +501,7 @@ pub const EventProcessor = struct {
             log.err("🔴 Could not record refusal for '{s}': {}", .{ rel.name, err });
         };
 
-        const msg_id = try std.fmt.allocPrint(arena, "schema-suspend-size-{s}-{d}", .{ rel.name, wal_end });
+        const msg_id = try std.fmt.allocPrint(arena, "schema-suspend-size-{s}-{d}-r{d}", .{ rel.name, wal_end, self.run });
         return self.publishSuspension(
             arena,
             rel.name,
@@ -1766,13 +1775,14 @@ pub const EventProcessor = struct {
         // A vanished key is indistinguishable from "never seen".
         if (command_tag) |tag| {
             if (std.mem.eql(u8, tag, "DROP TABLE")) {
+                self.undefine(clean_table);
                 const tombstone = try std.fmt.allocPrint(
                     arena,
                     "{{\"table\":\"{s}\",\"dropped\":true,\"lsn\":{d}}}",
                     .{ clean_table, wal_end },
                 );
                 const kv_subject = try Topology.render(arena, self.topology.kv_schemas_subject_pattern, &.{.{ .name = "table", .value = clean_table }}, null);
-                const msg_id = try std.fmt.allocPrint(arena, "schema-drop-{s}-{d}", .{ clean_table, wal_end });
+                const msg_id = try std.fmt.allocPrint(arena, "schema-drop-{s}-{d}-r{d}", .{ clean_table, wal_end, self.run });
 
                 var drop_cols: std.ArrayList(pgoutput.Column) = .empty;
                 try drop_cols.append(arena, .{ .name = "schema", .value = .{ .text = tombstone } });
@@ -1975,7 +1985,7 @@ pub const EventProcessor = struct {
                 log.err("🔴 Could not record refusal for '{s}': {}", .{ clean_table, err });
             };
 
-            const msg_id = try std.fmt.allocPrint(arena, "schema-suspend-{s}-{d}", .{ clean_table, wal_end });
+            const msg_id = try std.fmt.allocPrint(arena, "schema-suspend-{s}-{d}-r{d}", .{ clean_table, wal_end, self.run });
             return try self.publishSuspension(
                 arena,
                 clean_table,
@@ -2012,7 +2022,7 @@ pub const EventProcessor = struct {
                 log.err("🔴 Could not record refusal for '{s}': {}", .{ clean_table, err });
             };
 
-            const msg_id = try std.fmt.allocPrint(arena, "schema-suspend-{s}-{d}", .{ clean_table, wal_end });
+            const msg_id = try std.fmt.allocPrint(arena, "schema-suspend-{s}-{d}-r{d}", .{ clean_table, wal_end, self.run });
             return try self.publishSuspension(
                 arena,
                 clean_table,
@@ -2030,7 +2040,7 @@ pub const EventProcessor = struct {
             self.refused.refuse(clean_table, .too_many_columns) catch |err| {
                 log.err("🔴 Could not record refusal for '{s}': {}", .{ clean_table, err });
             };
-            const msg_id = try std.fmt.allocPrint(arena, "schema-suspend-{s}-{d}", .{ clean_table, wal_end });
+            const msg_id = try std.fmt.allocPrint(arena, "schema-suspend-{s}-{d}-r{d}", .{ clean_table, wal_end, self.run });
             return try self.publishSuspension(arena, clean_table, RefusedTables.Reason.too_many_columns.wireName(), msg_id, rel.relation_id, wal_end);
         }
 
@@ -2181,12 +2191,17 @@ pub const EventProcessor = struct {
         try self.appendWriteContract(arena, &json_str, clean_table, column_names.items);
         try json_str.appendSlice(arena, try std.fmt.allocPrint(arena, ",\"lsn\":{d}}}", .{wal_end}));
 
+        if (self.defined_at.get(clean_table)) |at| if (wal_end < at) {
+            log.info("'{s}': a migration from before this start, replayed: the definition published since is newer", .{clean_table});
+            return null;
+        };
+
         // Create subject: $KV.schemas.{table}
         const kv_subject = try Topology.render(arena, self.topology.kv_schemas_subject_pattern, &.{.{ .name = "table", .value = clean_table }}, null);
-        const msg_id = try std.fmt.allocPrint(arena, "schema-{s}-{d}", .{ clean_table, wal_end });
+        const msg_id = try std.fmt.allocPrint(arena, "schema-{s}-{d}-r{d}", .{ clean_table, wal_end, self.run });
 
         if (!self.descriptorFits(json_str.items.len)) {
-            const suspend_id = try std.fmt.allocPrint(arena, "schema-suspend-size-{s}-{d}", .{ clean_table, wal_end });
+            const suspend_id = try std.fmt.allocPrint(arena, "schema-suspend-size-{s}-{d}-r{d}", .{ clean_table, wal_end, self.run });
             return try self.refuseSchemaTooLarge(arena, clean_table, json_str.items.len, suspend_id, rel.relation_id, wal_end);
         }
 
@@ -2261,6 +2276,7 @@ pub const EventProcessor = struct {
         relation_id: u32,
         lsn: u64,
     ) !u32 {
+        self.undefine(clean_table);
         // ⚠️ `"writable":false`, always — not read from the registry. A suspended
         // table can never be safely written to regardless of what preflight concluded
         // about its grant: CDC drops every event for it at the source, so an optimistic
@@ -2798,6 +2814,11 @@ pub const EventProcessor = struct {
         return true;
     }
 
+    /// After a tombstone or a suspension the slot's next definition counts again, older than the start or not.
+    fn undefine(self: *EventProcessor, table: []const u8) void {
+        if (self.defined_at.fetchRemove(table)) |kv| self.allocator.free(kv.key);
+    }
+
     pub fn publishBootSchemas(
         self: *EventProcessor,
         allocator: std.mem.Allocator,
@@ -2833,6 +2854,7 @@ pub const EventProcessor = struct {
             }
             break :blk parsePgLsnText(std.mem.span(c.PQgetvalue(lsn_res, 0, 0)));
         };
+        if (self.run == 0) self.run = boot_lsn;
 
         // Tables whose shape could not be read: the pass goes on with the others, then says
         // so (`SchemaUnread`), so a caller that keeps a retry list does not drop them — a
@@ -3355,6 +3377,10 @@ pub const EventProcessor = struct {
             );
 
             try self.releaseSlotToQueue(slot_idx);
+            self.undefine(clean_table);
+            const key = try self.allocator.dupe(u8, clean_table);
+            errdefer self.allocator.free(key);
+            try self.defined_at.put(self.allocator, key, boot_lsn);
             log.info("✅ Boot schema published to KV for '{s}'", .{clean_table});
         }
 

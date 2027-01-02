@@ -621,6 +621,9 @@ pub const SyncClient = struct {
     /// with 0 rows). Keys in the client arena, one per table at most.
     unseeded: std.array_hash_map.String([]const u8) = .empty,
     schema_watch: ?@import("nats").KVWatcher = null,
+    /// The connection the watch was opened on, and when to ask next whether it still exists (`schemaWatchLost`).
+    schema_watch_epoch: u32 = 0,
+    schema_watch_ask_ms: i64 = 0,
     last_version: []const u8 = "",
     last_version_buf: [64]u8 = undefined,
     /// The bridge's clock minus this device's, in milliseconds, as the C layer estimates it
@@ -812,14 +815,7 @@ pub const SyncClient = struct {
     /// `verdicts` was. (Only `deinit` calls it today; a reconnect that had to release
     /// and re-acquire this set would call the same function.)
     fn releaseHandles(self: *SyncClient) void {
-        if (self.schema_watch) |*w| {
-            w.deinit();
-            self.schema_watch = null;
-        }
-        if (self.schema_kv) |*kv| {
-            kv.deinit();
-            self.schema_kv = null;
-        }
+        self.releaseSchemaWatch();
         if (self.verdicts) |sub| {
             sub.deinit();
             self.verdicts = null;
@@ -2070,13 +2066,45 @@ pub const SyncClient = struct {
         self.followed = grown;
     }
 
+    const schema_watch_ask_ms_min: u32 = 60_000;
+
+    /// NATS pushes the definitions, and forgets the watch with its server or a few seconds after the client is gone:
+    /// then no more come, and nothing says so. Opened again after each reconnection, and when NATS no longer knows it.
+    fn schemaWatchLost(self: *SyncClient) bool {
+        const w = if (self.schema_watch) |*x| x else return false;
+        if (self.schema_watch_epoch != self.t.conn.reconnect_epoch.load(.acquire)) return true;
+        const now = @divTrunc(usMono(), 1000);
+        if (now < self.schema_watch_ask_ms) return false;
+        self.schema_watch_ask_ms = now + schema_watch_ask_ms_min + self.randomBelow(schema_watch_ask_ms_min);
+        const of = w.sub.consumer_info.value;
+        var ci = self.t.js.getConsumerInfo(of.stream_name, of.name) catch |e| return saysGone(e);
+        ci.deinit();
+        return false;
+    }
+
+    fn releaseSchemaWatch(self: *SyncClient) void {
+        if (self.schema_watch) |*w| w.deinit();
+        self.schema_watch = null;
+        if (self.schema_kv) |*kv| kv.deinit();
+        self.schema_kv = null;
+    }
+
     /// Drain the schemas watch: every descriptor that changed since the last poll,
     /// applied through the same path `sync()` uses. Non-blocking (1 ms). Opens the
     /// watch on first use — after the grammar named the bucket.
     fn drainSchemaWatch(self: *SyncClient, report_a: std.mem.Allocator, changed_map: *std.array_hash_map.String(void), seeded_map: *std.array_hash_map.String(void)) !void {
+        if (self.schemaWatchLost()) {
+            log.info("the watch on table definitions is opened again", .{});
+            self.releaseSchemaWatch();
+        }
         if (self.schema_watch == null) {
+            if (self.reconnectHold()) return;
+            // It starts with every table's current definition: what changed meanwhile is caught up.
+            const epoch = self.t.conn.reconnect_epoch.load(.acquire);
             self.schema_kv = try self.t.js.kvBucket(self.kv_schemas);
             self.schema_watch = try self.schema_kv.?.watchAll(.{ .updates_only = true });
+            self.schema_watch_epoch = epoch;
+            self.schema_watch_ask_ms = @divTrunc(usMono(), 1000) + schema_watch_ask_ms_min + self.randomBelow(schema_watch_ask_ms_min);
         }
         var sa = std.heap.ArenaAllocator.init(self.a);
         defer sa.deinit();

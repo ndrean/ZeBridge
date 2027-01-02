@@ -28,6 +28,8 @@ For wrapper tests, [wrapper_ordering_fixture.py](wrapper_ordering_fixture.py) st
 
 `parked_far.py` puts NATS 6 ms from the bridge: 1,000 writes wait for a lost one, and all must be answered within seconds of its arrival.
 
+`definition_kept.py` kills the bridge right after a migration, then takes a client's link away for 15 s and migrates again: `schemas` must never go back to an older definition, and the client must follow without a restart. A private stack.
+
 `ingress_release.py` tests durable parking across restart, immutable resends, batch
 rollback, a rejected predecessor and `PredecessorUnknown` propagation. To include a
 crash after a parked write commits but before its verdict, build with
