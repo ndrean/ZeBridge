@@ -283,7 +283,10 @@ fn runImpl(init: *const std.process.Init, a: std.mem.Allocator) !void {
         defer a.free(scoped_subject);
         try subscriptions.append(a, try conn.queueSubscribeSync(scoped_subject, "zebridge_mutation_admission"));
     }
-    for (subscriptions.items) |sub| sub.setPendingLimits(1024, 8 << 20);
+    // Room for a burst: after an outage every device sends again within moments, and a write dropped here waits for its
+    // device's next try, 10 to 40 s later. At 1,024, 400 devices lost thousands. The relay waits for nothing, so a
+    // full queue empties in well under a second, before anyone sends again.
+    for (subscriptions.items) |sub| sub.setPendingLimits(16_384, 32 << 20);
     try conn.flush();
     const action = std.posix.Sigaction{ .handler = .{ .handler = stop }, .mask = std.mem.zeroes(std.posix.sigset_t), .flags = 0 };
     std.posix.sigaction(std.posix.SIG.TERM, &action, null);
