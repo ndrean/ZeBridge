@@ -82,6 +82,7 @@ async def main():
     ap.add_argument("--count", type=int, default=25)
     ap.add_argument("--tenants", type=int, default=1, help="the identities' tenants, dealt out as ramp.py does: <tenant>-0000, …")
     ap.add_argument("--ordered", action="store_true", help="with --identities: a parent and its child at once, each naming the device's newest unanswered write, as the client libraries do; storm_items needs a column `parent` referencing its id")
+    ap.add_argument("--late-parent", type=float, default=0, help="with --ordered: the parent leaves that many seconds after its child, which waits for it on the hub, and so does all that device writes next")
     ap.add_argument("--resend", type=float, default=0, help="seconds without a verdict after which a write is sent again, the same message, until it has one (an outbox's job): for a run in which services are killed")
     a = ap.parse_args()
     if not a.identities and not (a.url and a.creds):
@@ -183,6 +184,12 @@ async def main():
                 going.append(js.publish(f"mutation.{name}.{table}.insert", body, headers={"Nats-Msg-Id": mid}))
             await asyncio.gather(*going, return_exceptions=True)  # started in order; what fails is still owed
 
+    parents = set()  # parents on their way: a task nobody holds may be collected
+
+    async def after(seconds, what):
+        await asyncio.sleep(seconds)
+        await what
+
     async def worker(w, until):
         sid = a.first_id + w
         k, t0 = 0, time.monotonic() + random.uniform(0, period)
@@ -217,6 +224,8 @@ async def main():
                         tails[client] = mid
                     out[who] += 1
                     pair.append(publish(0, mid, msgpack.packb(write), w))
+                if a.late_parent and a.ordered:
+                    parents.add(p := asyncio.ensure_future(after(a.late_parent, pair.pop(0)))); p.add_done_callback(parents.discard)
                 await asyncio.gather(*pair)  # started in order: the parent is on the wire first
                 continue
             body = msgpack.packb({"key": {"event_id": row["event_id"]}, "data": row, "version": row["updated_at"], "client_id": client})

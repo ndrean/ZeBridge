@@ -38,6 +38,7 @@ bootstrap:
         max_slot_wal_keep_size: 20GB
         # for pg_rewind: a former primary needs its own WAL back to the checkpoint before the takeover
         wal_keep_size: 2GB
+        wal_sender_timeout: 15s   # a lost synchronous standby is replaced after this, and no commit succeeds before
   initdb: [{encoding: UTF8}, {locale: C.UTF-8}]
 tags: {nofailover: ${NOFAILOVER:-false}}
 postgresql:

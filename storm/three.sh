@@ -20,6 +20,7 @@
 #
 # `crash`: a rented machine loses its power (sysrq); an OrbStack one loses its network, then is stopped: it shares its
 # kernel with the others, so it says nothing about what a real crash leaves on a disk.
+# LATE=3    with try: each parent leaves 3 s after its child, so thousands of writes wait on the hub when the command comes
 # VERSION   the release (default: this checkout's)
 set -eu
 H=$(cd "$(dirname "$0")" && pwd)
@@ -40,6 +41,8 @@ sql() {
 metrics() { at "$(machine "$1")" "curl -s -m 2 http://$(ip "$1"):27434/metrics" </dev/null 2>/dev/null || true; }
 ip() { echo "10.77.0.${1#n}"; }
 working() { for n in n1 n3; do if metrics $n | grep -q '^bridge_slot_active 1'; then echo $n; return; fi; done; echo none; }
+# after a start it says so only at its next measure, up to 15 s later
+settled() { i=0; until w=$(working); [ "$w" != none ] || [ $i -ge 30 ]; do i=$((i + 1)); sleep 2; done; [ "$w" != none ] && echo "$w" || { echo "no bridge works" >&2; return 1; }; }
 ready() { # MACHINE PATTERN SECONDS
   i=0; until metrics "$1" | grep -q "$2"; do i=$((i + 1)); [ $i -lt "$3" ] || { echo "$1: no '$2' after $3 s" >&2; return 1; }; sleep 1; done
 }
@@ -100,13 +103,14 @@ EOF
   ;;
 tenants)
   T=${2:?how many} D=${3:-2}
+  b=$(settled)
   echo "INSERT INTO storm_items (id, tenant_id, note) SELECT format('ramp-%s-%s', lpad(t::text, 4, '0'), i), 'ramp-' || lpad(t::text, 4, '0'), 'n' || i
     FROM generate_series(0, $T - 1) AS t, generate_series(1, 10) AS i ON CONFLICT (id) DO NOTHING" | sql
   at "$GEN" 'mkdir -p ramp && chmod 700 ramp'
   scp -q "$H/storm.py" "$H/soak.py" "$H/follow.py" "$H/send.py" "$H/../scripts/bench/ingress_load.py" "$GEN:ramp/"
   at "$GEN" "cd ramp && rm -rf ids && { [ -x venv/bin/python ] || python3 -m venv venv; } && venv/bin/pip install -q zebridge==$VERSION nats-py nkeys msgpack"
   echo "SELECT zebridge_invite('t$T-$(date +%s)-' || lpad(i::text, 5, '0'), 'ramp-' || lpad((i % $T)::text, 4, '0'), interval '1 day') FROM generate_series(0, $D * $T - 1) AS i" | sql |
-    at "$GEN" "cd ramp && umask 077 && venv/bin/python storm.py enroll /dev/stdin ids --bridge http://$(ip "$(working)"):27434 --parallel 8" | tail -2
+    at "$GEN" "cd ramp && umask 077 && venv/bin/python storm.py enroll /dev/stdin ids --bridge http://$(ip "$b"):27434 --parallel 8" | tail -2
   ;;
 status)
   "$H/ha.sh" status
@@ -162,17 +166,20 @@ build) # CHECKOUT TAG
   "$0" use "$t"
   ;;
 use) # VERSION or TAG
-  for m in "$HUB" "$STANDBY"; do at "$m" "sed -i 's/^ZB_VERSION=.*/ZB_VERSION=${2:?a version or a tag}/' ~/three/.env && $dc up -d 2>&1 | tail -1"; done ;;
+  for m in "$HUB" "$STANDBY"; do at "$m" "sed -i 's/^ZB_VERSION=.*/ZB_VERSION=${2:?a version or a tag}/' ~/three/.env"; done
+  at "$HUB" "$dc run --rm --no-deps -T --entrypoint bridge bridge --init-sql 2>/dev/null" | sql >/dev/null   # its own, before it starts
+  for m in "$HUB" "$STANDBY"; do at "$m" "$dc up -d 2>&1 | tail -1"; done ;;
 try)
   R=${2:?writes a second} S=${3:?seconds}; shift 3
-  c=$(echo "SELECT count(DISTINCT tenant_id) - 1 FROM storm_items" | sql); before=$(working)
+  c=$(echo "SELECT count(DISTINCT tenant_id) - 1 FROM storm_items" | sql); before=$(settled)
   since=$(echo "SELECT now()" | sql); old=$(echo "SELECT count(*) FROM zebridge_private.mutation_parked" | sql)   # left by an earlier run
   echo "$c tenants, $R writes/s for $S s, the working bridge: $before"
   out=$(mktemp); watch=$(mktemp); trap 'rm -f "$out" "$watch"; kill $w 2>/dev/null || true' EXIT
-  at "$GEN" "cd ramp && ulimit -n 65536 && exec venv/bin/python send.py ids --rate $R --seconds $S --tenants $c --processes ${P:-4} --resend 5 --ordered --keep-on" > "$out" 2>&1 & p=$!
+  at "$GEN" "cd ramp && ulimit -n 65536 && exec venv/bin/python send.py ids --rate $R --seconds $S --tenants $c --processes ${P:-4} --resend 5 --ordered --late-parent ${LATE:-0} --keep-on" > "$out" 2>&1 & p=$!
   # a line each time another machine's bridge works, or none does
   (was=$before; while :; do n=$(working); [ "$n" = "$was" ] || echo "$(date -u +%T) the working bridge: $was, then $n"; was=$n; sleep 1; done) & w=$!
-  sleep 20; [ $# = 0 ] || "$0" "$@"
+  sleep 20; [ "${LATE:-0}" = 0 ] || echo "SELECT count(*) - $old || ' writes wait for their parent now' FROM zebridge_private.mutation_parked" | sql
+  [ $# = 0 ] || "$0" "$@"
   wait $p || true; cat "$out"
   n=0; while [ "$(echo "SELECT count(*) FROM zebridge_private.mutation_parked" | sql)" -gt "$old" ] && [ $n -lt 60 ]; do n=$((n + 1)); sleep 2; done
   echo "SELECT format('in PostgreSQL: %s rows, %s still waiting, %s children without their parent', count(*) FILTER (WHERE id LIKE 's-%'),

@@ -44,6 +44,7 @@ def main():
     ap.add_argument("--processes", type=int, default=16)
     ap.add_argument("--max-verdict", type=float, default=2, help="seconds")
     ap.add_argument("--ordered", action="store_true")
+    ap.add_argument("--late-parent", type=float, default=0, help="seconds: ingress_load.py's")
     ap.add_argument("--resend", type=float, default=0, help="for a run in which services are killed: ingress_load.py's")
     ap.add_argument("--devices", type=int, default=0, help="only the first ones: the others are left to follow.py")
     ap.add_argument("--keep-on", action="store_true", help="try the higher rates all the same")
@@ -54,7 +55,7 @@ def main():
     for rate in map(float, a.rate.split(",")):
         ps = [subprocess.Popen([sys.executable, str(HERE / "ingress_load.py"), "--identities", str(a.ids), "--variant", "zb1",
                                 "--offset", str(k * per), "--count", str(per), "--tenant", a.tenant, "--tenants", str(a.tenants),
-                                "--rate", str(rate / a.processes), "--seconds", str(a.seconds), "--resend", str(a.resend), *(["--ordered"] if a.ordered else [])], stdout=subprocess.PIPE, text=True) for k in range(a.processes)]
+                                "--rate", str(rate / a.processes), "--seconds", str(a.seconds), "--resend", str(a.resend), "--late-parent", str(a.late_parent), *(["--ordered"] if a.ordered else [])], stdout=subprocess.PIPE, text=True) for k in range(a.processes)]
         outs = [p.communicate()[0] for p in ps]
         if any(p.returncode for p in ps):
             sys.exit("a sender failed: its error is above")

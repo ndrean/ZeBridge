@@ -187,4 +187,20 @@ Each command prints how long no write was accepted, and the ramp then compares e
 
 `compose-hub.sh kill postgres` and `distance` do nothing here, and the PostgreSQL columns of `hub.csv` are not its own.
 
+### Losing any machine
+
+[three.sh](three.sh) puts the whole hub on three machines: a NATS member, etcd and PostgreSQL on each; a bridge, admission and a sweeper on n1 and n3; the test devices on n2. One bridge works, the other waits.
+
+```sh
+export HUB=debian@N1 GEN=debian@N2 STANDBY=debian@N3
+storm/three.sh setup                        # ⚠️ empties the three
+storm/three.sh build . try1                 # only to try a change: this checkout's bridge, built on n2
+storm/three.sh tenants 300 2                # 300 tenants, two devices each
+storm/three.sh try 1000 60 crash            # 1,000 writes a second for 60 s; after 20 s the machine of the working bridge is lost
+LATE=5 storm/three.sh try 1000 60 crash     # the same while thousands of writes wait for their parent
+storm/three.sh try 1000 60 switch           # a planned change of primary
+```
+
+`try` sends parents and children, sends again what gets no answer, and ends with the rows found in PostgreSQL, the children without a parent, and each moment without a write. Rows must equal `sent`. Never build during a run: the compiler takes the memory of the machine that runs the devices.
+
 `scripts/scenarios/ramp_smoke.py` runs it on a private stack with 110 clients in about six minutes, 55 of them writing in one part, and proves that a damaged replica (client 0 included), a write PostgreSQL lost, a silent guard and a hub past its limits each end the run, and that rising rates stop at the limit. It also runs 20 tenants, and proves that a neighbour's row in one replica ends the run.
