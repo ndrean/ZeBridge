@@ -140,6 +140,9 @@ async def main():
                     owed[mid] = (held[who], delay, body, w)
 
         keep = {"max_reconnect_attempts": -1, "error_cb": quiet, "reconnected_cb": back} if a.resend else {}
+        if a.resend:  # devices spread over the members, each noticing within 15 s that its member's machine has vanished
+            urls, i = url.split(","), len(conns) % len(url.split(","))
+            url, keep = urls[i:] + urls[:i], keep | {"dont_randomize": True, "ping_interval": 5, "max_outstanding_pings": 2}
         nc = await nats.connect(url, **keep, user_credentials=creds, inbox_prefix=f"_INBOX.{name}".encode())
         await nc.subscribe(f"mutation_ack.{name}.*", cb=on_verdict)
         conns.append((name, nc, nc.jetstream()))

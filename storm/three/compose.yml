@@ -25,7 +25,9 @@ services:
     profiles: [bridge]
   admission:
     <<: *zebridge
-    entrypoint: ["/bin/sh", "-c", "set -a; . /etc/zebridge/.env.nats; set +a; exec bridge --mutation-ingress"]
+    # Only this machine's NATS, the first of the list: connected to another member when this machine vanishes, it stays there
+    # as a ghost for minutes, and NATS goes on handing it a share of the writes. The other machine's admission takes them all.
+    entrypoint: ["/bin/sh", "-c", "set -a; . /etc/zebridge/.env.nats; NATS_URL=$${NATS_URL%%,*}; set +a; exec bridge --mutation-ingress"]
   bridge:
     <<: *zebridge
     entrypoint: ["/bin/sh", "/bridge.sh"]
