@@ -9,6 +9,7 @@ import json
 import os
 import pathlib
 import re
+import signal
 import socket
 import subprocess
 import tempfile
@@ -159,6 +160,22 @@ async def main():
             stored = await js.get_msg("MUTATIONS", seq=good.seq)
             check(stored.headers.get("ZB-Client-Msg-Id", "").startswith("zb1-t") and (await js.stream_info("MUTATIONS")).state.messages == 4,
                   "a well-formed zb1 ID is admitted, with its original ID kept for the receipt")
+            # After an outage every device sends again within moments. What the gateway drops gets no answer at all, and waits
+            # for its device's next try; the quota here refuses nearly all of these, and a refusal is an answer.
+            answers, sent = set(), 5000
+            inbox = nc["bob"].new_inbox()
+            async def answered(m): answers.add(m.subject)
+            await nc["bob"].subscribe(f"{inbox}.*", cb=answered)
+            await nc["bob"].flush()
+            gateway.send_signal(signal.SIGSTOP)
+            for i in range(sent):
+                await nc["bob"].publish("mutation.bob.one.insert", b"{}", reply=f"{inbox}.{i}", headers={"Nats-Msg-Id": f"burst-{i}"})
+            await nc["bob"].flush()
+            gateway.send_signal(signal.SIGCONT)
+            for _ in range(50):
+                await asyncio.sleep(.1)
+                if len(answers) == sent: break
+            check(len(answers) == sent, f"a burst of {sent} writes: {len(answers)} get an answer")
             if os.environ.get("ZB_CHECK_LEAKS") == "1":
                 report = subprocess.run(["leaks", "--nocontext", str(gateway.pid)], capture_output=True, text=True, timeout=45)
                 clean = re.search(r'\b0 leaks for 0 total leaked bytes', report.stdout)
