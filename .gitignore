@@ -49,6 +49,8 @@ logs.txt
 bridge.txt
 skills-lock.json
 /.agents/
+# The assistant's notes (brainmaxxing), local like NOTES.md
+/brain/
 
 # Scenario harness venv
 scripts/scenarios/.venv/
