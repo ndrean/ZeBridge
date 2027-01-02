@@ -10,6 +10,7 @@
 #
 #   export HUB=debian@... GEN=debian@... STANDBY=debian@...
 #   storm/ha.sh setup            # after compose-hub.sh setup. ⚠️ the test hub starts again EMPTY, NATS and PostgreSQL
+#   storm/ha.sh machines         # only Docker, the private network and an EMPTY PostgreSQL on the three: three.sh's first step
 #   storm/ha.sh status           # the three PostgreSQL, the bridge's slot on each
 #   storm/ha.sh switch           # a planned takeover, timed
 #   storm/ha.sh kill             # SIGKILL PostgreSQL and Patroni on the primary, timed
@@ -70,9 +71,8 @@ EOF
   "$0" status
 }
 
-case ${1:?setup, status, switch, kill, crash, cut or alone} in
-setup)
-  at "$HUB" 'test -f ~/zebridge/compose.override.yml' || { echo "storm/compose-hub.sh setup first" >&2; exit 1; }
+case ${1:?setup, machines, status, switch, kill, crash, cut or alone} in
+machines)
   for m in "$HUB" "$GEN" "$STANDBY"; do
     at "$m" 'command -v docker >/dev/null || { curl -fsSL https://get.docker.com -o /tmp/get-docker.sh && sudo sh /tmp/get-docker.sh >/dev/null 2>&1; }
       command -v wg >/dev/null || { sudo apt-get update -q >/dev/null; sudo apt-get install -y -q wireguard-tools >/dev/null; }
@@ -94,7 +94,7 @@ EOF
   done
   for a in 2 3; do at "$HUB" "ping -q -c 3 -i 0.3 -W 2 10.77.0.$a | tail -1"; done
   # The passwords go from the hub to the third machine through this pipe, never in an argument.
-  secrets() { at "$HUB" 'cd ~/zebridge && grep -q ^PG_REPL_PASSWORD= .env || echo "PG_REPL_PASSWORD=$(openssl rand -hex 24)" >> ~/zebridge/.env; grep -E "^PG_(ADMIN|REPL)_PASSWORD=" ~/zebridge/.env'; }
+  secrets() { at "$HUB" 'umask 077; mkdir -p ~/zebridge; touch ~/zebridge/.env; for v in PG_ADMIN_PASSWORD PG_REPL_PASSWORD; do grep -q "^$v=" ~/zebridge/.env || echo "$v=$(openssl rand -hex 24)" >> ~/zebridge/.env; done; grep -E "^PG_(ADMIN|REPL)_PASSWORD=" ~/zebridge/.env'; }
   i=0
   for m in "$HUB" "$GEN" "$STANDBY"; do
     i=$((i + 1))
@@ -102,9 +102,6 @@ EOF
     scp -q "$H/ha/compose.yml" "$H/ha/compose.hub.yml" "$H/ha/haproxy.cfg" "$H/ha/patroni.sh" "$H/ha/Dockerfile" "$m:ha/"
     { secrets; [ $i != 2 ] || echo NOFAILOVER=true; printf 'NAME=n%s\nME=10.77.0.%s\n' $i $i; } | at "$m" 'umask 077; cat > ~/ha/.env'
   done
-  # A new database: what NATS holds describes the old one, and its enrolled devices are the old one's.
-  at "$HUB" 'cd ~/zebridge && sudo docker compose down 2>&1 | tail -1; for v in pg-data zb-etc; do sudo docker volume rm -f zebridge_$v >/dev/null; done
-    sed -i "/^COMPOSE_FILE=/d" .env; echo "COMPOSE_FILE=compose.yml:compose.override.yml:../ha/compose.hub.yml" >> .env'
   for m in "$HUB" "$GEN" "$STANDBY"; do at "$m" 'cd ~/ha && sudo docker compose down -v 2>&1 | tail -1'; done
   for m in "$HUB" "$GEN" "$STANDBY"; do at "$m" 'cd ~/ha && sudo docker compose up -d --quiet-pull etcd 2>&1 | tail -1' & done; wait
   for m in "$HUB" "$GEN" "$STANDBY"; do at "$m" 'cd ~/ha && sudo docker compose up -d --build patroni 2>&1 | tail -1' & done; wait
@@ -113,6 +110,13 @@ EOF
     n=$((n + 1)); [ $n -lt 60 ] || { echo "no synchronous standby after 3 minutes" >&2; member list; exit 1; }
     sleep 3
   done
+  ;;
+setup)
+  at "$HUB" 'test -f ~/zebridge/compose.override.yml' || { echo "storm/compose-hub.sh setup first" >&2; exit 1; }
+  # A new database: what NATS holds describes the old one, and its enrolled devices are the old one's.
+  at "$HUB" 'cd ~/zebridge && sudo docker compose down 2>&1 | tail -1; for v in pg-data zb-etc; do sudo docker volume rm -f zebridge_$v >/dev/null; done
+    sed -i "/^COMPOSE_FILE=/d" .env; echo "COMPOSE_FILE=compose.yml:compose.override.yml:../ha/compose.hub.yml" >> .env'
+  "$0" machines
   at "$HUB" 'cd ~/zebridge && sudo docker compose up -d --quiet-pull pg postgres 2>&1 | tail -1'
   echo "CREATE DATABASE zebridge" | DB=postgres sql
   at "$HUB" 'cd ~/zebridge && sudo docker compose run --rm pg-init 2>&1 | tail -2'
@@ -152,5 +156,5 @@ alone)
   alone() { for x in "$m" "$GEN"; do at "$x" "sudo systemd-run -q --collect sh -c 'docker stop -t 60 ha-patroni-1; sleep $1; docker start ha-patroni-1'"; done; }
   timed $(($2 + 60)) alone "$2"
   ;;
-*) echo "setup, status, switch, kill, crash, cut or alone" >&2; exit 1 ;;
+*) echo "setup, machines, status, switch, kill, crash, cut or alone" >&2; exit 1 ;;
 esac

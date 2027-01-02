@@ -36,6 +36,8 @@ bootstrap:
         max_replication_slots: 10
         max_wal_senders: 10
         max_slot_wal_keep_size: 20GB
+        # for pg_rewind: a former primary needs its own WAL back to the checkpoint before the takeover
+        wal_keep_size: 2GB
   initdb: [{encoding: UTF8}, {locale: C.UTF-8}]
 tags: {nofailover: ${NOFAILOVER:-false}}
 postgresql:
@@ -43,6 +45,9 @@ postgresql:
   connect_address: "$ME:5432"
   data_dir: /var/lib/postgresql/data
   bin_dir: /usr/lib/postgresql/18/bin
+  # a former primary that cannot be rewound is copied again from the new one, instead of staying out
+  remove_data_directory_on_rewind_failure: true
+  remove_data_directory_on_diverged_timelines: true
   authentication:
     superuser: {username: postgres, password: "$PG_ADMIN_PASSWORD"}
     replication: {username: replicator, password: "$PG_REPL_PASSWORD"}

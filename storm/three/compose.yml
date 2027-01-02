@@ -1,0 +1,37 @@
+# On each of the three machines, beside ha/compose.yml: one NATS member. On n1 and n3 also the way to the primary, admission,
+# the bridge and the sweeper (profile "bridge"): one bridge holds the slot, the other waits. Everything listens on the
+# private network only, without TLS. three.sh writes the .env and etc/.
+x-zebridge: &zebridge
+  image: ghcr.io/ndrean/zebridge:${ZB_VERSION}
+  network_mode: host
+  init: true
+  restart: unless-stopped
+  env_file: [.env]
+  volumes: ["./etc:/etc/zebridge", "nats:/etc/zebridge/nats-data:ro"]
+  profiles: [bridge]
+services:
+  nats:
+    image: nats:2.15.4-alpine
+    network_mode: host
+    init: true
+    command: ["-c", "/etc/zebridge/run.conf"]
+    volumes: ["./etc:/etc/zebridge:ro", "nats:/etc/zebridge/nats-data"]
+    restart: unless-stopped
+  pg:
+    image: haproxy:3.4.6-alpine
+    network_mode: host
+    volumes: ["./haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro"]
+    restart: unless-stopped
+    profiles: [bridge]
+  admission:
+    <<: *zebridge
+    entrypoint: ["/bin/sh", "-c", "set -a; . /etc/zebridge/.env.nats; set +a; exec bridge --mutation-ingress"]
+  bridge:
+    <<: *zebridge
+    entrypoint: ["/bin/sh", "/bridge.sh"]
+    volumes: ["./etc:/etc/zebridge", "nats:/etc/zebridge/nats-data:ro", "./bridge.sh:/bridge.sh:ro"]
+    stop_grace_period: 60s
+  sweeper:
+    <<: *zebridge
+    entrypoint: ["bridge_sweeper"]
+volumes: {nats: }
