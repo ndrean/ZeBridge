@@ -960,6 +960,7 @@ pub const Dispatcher = struct {
             .nkey_seed = self.endpoint.seed,
             .user_creds = self.endpoint.creds,
             .tls = nats_endpoint.tlsOptions(self.endpoint),
+            .ping_interval = config.Nats.ping_interval,
         });
         // The lanes ack through this connection: it closes only after the last lane has
         // finished (the wait at the end of this function), never on an early return.
@@ -1284,6 +1285,7 @@ pub const MutationListener = struct {
             .nkey_seed = self.endpoint.seed,
             .user_creds = self.endpoint.creds,
             .tls = nats_endpoint.tlsOptions(self.endpoint),
+            .ping_interval = config.Nats.ping_interval,
         });
         defer conn_nats.deinit();
 
