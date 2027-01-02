@@ -26,6 +26,8 @@ For wrapper tests, [wrapper_ordering_fixture.py](wrapper_ordering_fixture.py) st
 - **Android:** use `--port 24297` on the fixture, run `adb reverse tcp:24297 tcp:24297`, then run `gradle connectedDebugAndroidTest -Pandroid.testInstrumentationRunnerArguments.class=dev.zebridge.OrderingModesTest -Pandroid.testInstrumentationRunnerArguments.orderingUrl="$ZB_ORDERING_URL"` from `zb-android` with the rebuilt JNI library.
 - **React Native:** use [the ordering probe](../../zb-react-native/test/entry.js) as the Expo app entry and set `EXPO_PUBLIC_ORDERING_URL` to the fixture URL when bundling. Build with the updated native module on iOS or Android. The probe displays `ordering PASS` and writes the result to `ordering-result.txt` in the app cache. Android uses the same port forwarding as the Kotlin probe.
 
+`parked_far.py` puts NATS 6 ms from the bridge: 1,000 writes wait for a lost one, and all must be answered within seconds of its arrival.
+
 `ingress_release.py` tests durable parking across restart, immutable resends, batch
 rollback, a rejected predecessor and `PredecessorUnknown` propagation. To include a
 crash after a parked write commits but before its verdict, build with

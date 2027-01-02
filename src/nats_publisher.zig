@@ -437,6 +437,9 @@ pub const Publisher = struct {
             // NATS answered: no stream takes this subject. The connection is fine, and
             // a reconnect would only repeat the same answer.
             if (err == error.NoStreamResponse) return err;
+            // The first copy of this very message is still being stored (a new leader): a live answer too. Taken
+            // for a lost connection, it reopened replication, and the spare bridge took the slot meanwhile.
+            if (err == error.StreamDuplicateMessageConflict) return err;
             if (err != error.NotConnected) log.warn("NATS publish failed: {s} - attempting reconnection", .{@errorName(err)});
             self.is_connected.store(false, .seq_cst);
             if (!self.reconnect()) return if (err == error.NotConnected) error.NotConnected else error.ReconnectionFailed;

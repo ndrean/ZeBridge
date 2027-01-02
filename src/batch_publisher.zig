@@ -1528,7 +1528,15 @@ pub const BatchPublisher = struct {
     /// The broker is away or overloaded, not refusing: worth waiting for (`flushBatch`).
     fn natsUnavailable(err: anyerror) bool {
         return switch (err) {
-            error.ConnectionClosed, error.NotConnected, error.ConnectionRefused, error.StaleConnection, error.AckTimeout, error.Timeout, error.ReconnectionFailed => true,
+            error.ConnectionClosed,
+            error.NotConnected,
+            error.ConnectionRefused,
+            error.StaleConnection,
+            error.AckTimeout,
+            error.Timeout,
+            error.ReconnectionFailed,
+            error.StreamDuplicateMessageConflict,
+            => true,
             else => false,
         };
     }
@@ -1769,4 +1777,10 @@ test "members: a tenant set that cannot be recorded makes every tenant count as 
     // p2 just joined kilo, but its value is unreadable: kilo's missing stream is a fault.
     bp.setMembers("p2", "[\"kilo\"");
     try std.testing.expect(bp.tenantHasMembers("kilo"));
+}
+
+test "a message still being stored is waited for, a refusal is not" {
+    try std.testing.expect(BatchPublisher.natsUnavailable(error.StreamDuplicateMessageConflict));
+    try std.testing.expect(BatchPublisher.natsUnavailable(error.NotConnected));
+    try std.testing.expect(!BatchPublisher.natsUnavailable(error.NoStreamResponse));
 }

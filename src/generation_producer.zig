@@ -1922,7 +1922,7 @@ pub const GenerationProducer = struct {
         // publishes it only between transactions (measured: a DELETE followed by a 20 s
         // statement in the same session was still invisible after 19 s).
         const row_count_now: ?i64 = if (guarded) null else blk: {
-            const sql = try utils.allocPrintZ(alloc, "SELECT count(*) FROM \"{s}\"", .{table});
+            const sql = try utils.allocPrintZ(alloc, "SELECT count(*) FROM \"{s}\" WHERE true{s}", .{ table, try tenantScope(alloc, tenant_col, tenant, self.topo.open_tenant) });
             const res = try queryOne(pgc, sql, &.{});
             defer c.PQclear(res);
             break :blk std.fmt.parseInt(i64, std.mem.span(c.PQgetvalue(res, 0, 0)), 10) catch 0;
@@ -2114,10 +2114,7 @@ pub const GenerationProducer = struct {
             // told the client to delete what it had already deleted. The fast sting's
             // full was 15 MiB for four live rows. The DELTA keeps its tombstoned rows:
             // that is the delete signal for a client catching up.
-            const sql = if (tcol.len > 0)
-                try utils.allocPrintZ(alloc, "SELECT {s} FROM \"{s}\" WHERE \"{s}\" IS NULL{s}", .{ cols_sel, table, tcol, order_by })
-            else
-                try utils.allocPrintZ(alloc, "SELECT {s} FROM \"{s}\"{s}", .{ cols_sel, table, order_by });
+            const sql = try fullSelect(alloc, cols_sel, table, tcol, try tenantScope(alloc, tenant_col, tenant, self.topo.open_tenant), order_by);
             try self.rlsCountGate(alloc, pgc, tenant, table, tenant_col, tcol);
             const t_f = utils.unixMillis();
             full_obj = try putChainObject(alloc, self.allocator, pgc, &store, full_name, sql, gen, cutoff_version, vcol, "full", null);
@@ -2171,10 +2168,7 @@ pub const GenerationProducer = struct {
             }
             log.info("🧬 '{s}'/'{s}': the delta carries {d} of the table's {d} row(s) — a full is cheaper for every client catching up; cutting one alongside", .{ tenant, table, delta_rows, table_rows });
             build_full = true;
-            const sql = if (tcol.len > 0)
-                try utils.allocPrintZ(alloc, "SELECT {s} FROM \"{s}\" WHERE \"{s}\" IS NULL{s}", .{ cols_sel, table, tcol, order_by })
-            else
-                try utils.allocPrintZ(alloc, "SELECT {s} FROM \"{s}\"{s}", .{ cols_sel, table, order_by });
+            const sql = try fullSelect(alloc, cols_sel, table, tcol, try tenantScope(alloc, tenant_col, tenant, self.topo.open_tenant), order_by);
             try self.rlsCountGate(alloc, pgc, tenant, table, tenant_col, tcol);
             const t_f = utils.unixMillis();
             full_obj = try putChainObject(alloc, self.allocator, pgc, &store, full_name, sql, gen, cutoff_version, vcol, "full", null);
@@ -2765,10 +2759,7 @@ pub const GenerationProducer = struct {
             const lower_lit = try std.mem.replaceOwned(u8, alloc, ckpt_lower, "'", "''");
             const bound = try std.fmt.allocPrint(alloc, "'{s}'::timestamptz", .{lower_lit});
             break :blk try utils.allocPrintZ(alloc, "SELECT {s} FROM \"{s}\" WHERE {s}{s}{s}", .{ cols_sel, table, try deltaFilter(alloc, j.vcol, bound, ckpt_xmin), try tenantScope(alloc, j.tenant_col, tenant, self.topo.open_tenant), order_by });
-        } else if (j.tcol.len > 0)
-            try utils.allocPrintZ(alloc, "SELECT {s} FROM \"{s}\" WHERE \"{s}\" IS NULL{s}", .{ cols_sel, table, j.tcol, order_by })
-        else
-            try utils.allocPrintZ(alloc, "SELECT {s} FROM \"{s}\"{s}", .{ cols_sel, table, order_by });
+        } else try fullSelect(alloc, cols_sel, table, j.tcol, try tenantScope(alloc, j.tenant_col, tenant, self.topo.open_tenant), order_by);
         var full_rows: usize = 0;
         // §10gi: written to the store while COPY reads, inside the snapshot.
         const bucket = try std.fmt.allocPrint(alloc, "{s}{s}", .{ self.topo.generation_bucket_prefix, tenant });
@@ -3711,6 +3702,13 @@ fn tenantScope(alloc: std.mem.Allocator, tenant_col: []const u8, tenant: []const
     });
 }
 
+/// Every live row of the pair. Without the scope each tenant's full read the whole table: 519 ms on three cores
+/// against 18 on one, at 10 million rows.
+fn fullSelect(alloc: std.mem.Allocator, cols: []const u8, table: []const u8, tcol: []const u8, scope: []const u8, order_by: []const u8) ![:0]const u8 {
+    const live = if (tcol.len > 0) try std.fmt.allocPrint(alloc, "\"{s}\" IS NULL", .{tcol}) else "true";
+    return utils.allocPrintZ(alloc, "SELECT {s} FROM \"{s}\" WHERE {s}{s}{s}", .{ cols, table, live, scope, order_by });
+}
+
 pub fn fullDecision(enabled: bool, since: i64, limit: i64, margin_s: f64, age_ms: i64, read: bool, full_ms: i64, scan_s: u64) FullDecision {
     if (!enabled or !read or full_ms <= 0) return .build;
     if (age_ms > @as(i64, @intCast(scan_s)) * 1000 + 2000) return .build;
@@ -3823,6 +3821,8 @@ test "deltaFilter: a late write is taken by its transaction, and a chain without
     try std.testing.expectEqualStrings("\"v\" >= 'x'", try deltaFilter(a, "v", "'x'", null));
     try std.testing.expectEqualStrings(" AND (\"t\"::text = 'o''x' OR \"t\"::text = '_default')", try tenantScope(a, "t", "o'x", "_default"));
     try std.testing.expectEqualStrings("", try tenantScope(a, "", "o'x", "_default"));
+    try std.testing.expectEqualStrings("SELECT \"id\" FROM \"t\" WHERE \"gone\" IS NULL AND (\"w\"::text = 'a' OR \"w\"::text = '_default') ORDER BY 1", try fullSelect(a, "\"id\"", "t", "gone", try tenantScope(a, "w", "a", "_default"), " ORDER BY 1"));
+    try std.testing.expectEqualStrings("SELECT \"id\" FROM \"t\" WHERE true", try fullSelect(a, "\"id\"", "t", "", "", ""));
 }
 
 test "deltaLowerBound: the floor alone, the tolerance only where the edge writes or nothing was recorded (§10gl)" {

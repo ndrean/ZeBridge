@@ -1781,7 +1781,6 @@ pub const MutationListener = struct {
             log.warn("park verdict delivery deferred: {s}", .{@errorName(err)});
             return;
         };
-        const js = nats.JetStream.init(nc, .{ .domain = self.endpoint.js_domain });
         // Recorded once, for those published: a commit each held the release to some 700 a second.
         // A stop before it publishes them again, which a client takes as the duplicate it is.
         var sent: std.ArrayList(u8) = .empty;
@@ -1795,17 +1794,42 @@ pub const MutationListener = struct {
             defer c.PQclear(done);
             if (c.PQresultStatus(done) != c.PGRES_TUPLES_OK) log.warn("park verdict accounting deferred: {s}", .{c.PQerrorMessage(conn)});
         };
+        // All sent, then the PubAcks collected: one at a time, a cluster's 12 ms each held eight lanes to
+        // some 700 a second, and a backlog of a minute took four.
+        const inbox = nc.newInbox(self.allocator) catch return;
+        defer self.allocator.free(inbox);
+        const acks = nc.subscribeSync(std.fmt.allocPrint(a, "{s}.*", .{inbox}) catch return) catch |err| {
+            log.warn("park verdict delivery deferred: {s}", .{@errorName(err)});
+            return;
+        };
+        defer acks.deinit();
+        var owed: usize = 0;
         var i: c_int = 0;
         while (i < c.PQntuples(r)) : (i += 1) {
             const principal = std.mem.span(c.PQgetvalue(r, i, 1));
             const id = std.mem.span(c.PQgetvalue(r, i, 2));
-            const subject = Topology.render(a, self.endpoint_topology.mutation_ack_pattern, &.{ .{ .name = "principal", .value = principal }, .{ .name = "msg_id", .value = id } }, null) catch return;
-            const published = js.publish(subject, std.mem.span(c.PQgetvalue(r, i, 3)), .{}) catch |err| {
+            const subject = Topology.render(a, self.endpoint_topology.mutation_ack_pattern, &.{ .{ .name = "principal", .value = principal }, .{ .name = "msg_id", .value = id } }, null) catch break;
+            // The reply's last token is the credit: an answer names the verdict it confirms.
+            const reply = std.fmt.allocPrint(a, "{s}.{s}", .{ inbox, std.mem.span(c.PQgetvalue(r, i, 0)) }) catch break;
+            nc.publishRequest(subject, reply, std.mem.span(c.PQgetvalue(r, i, 3))) catch |err| {
                 log.warn("park verdict delivery deferred: {s}", .{@errorName(err)});
+                break;
+            };
+            owed += 1;
+        }
+        const until = std.Io.Clock.awake.now(self.io).toMilliseconds() + config.Nats.publish_ack_timeout_ms;
+        while (owed > 0) : (owed -= 1) {
+            const left = until - std.Io.Clock.awake.now(self.io).toMilliseconds();
+            const ack = acks.nextMsgTimeout(.{ .duration = .{ .raw = .fromMilliseconds(@max(left, 1)), .clock = .awake } }) catch |err| {
+                log.warn("park verdict delivery deferred: {d} without their PubAck ({s})", .{ owed, @errorName(err) });
                 return;
             };
-            defer published.deinit();
-            sent.print(a, "{s},", .{std.mem.span(c.PQgetvalue(r, i, 0))}) catch return;
+            defer ack.deinit();
+            if (ack.status_code > 0 or std.mem.find(u8, ack.data, "\"error\"") != null) {
+                log.warn("park verdict delivery deferred: status {d} {s}", .{ ack.status_code, ack.data });
+                continue;
+            }
+            sent.print(a, "{s},", .{ack.subject[inbox.len + 1 ..]}) catch return;
         }
     }
 
