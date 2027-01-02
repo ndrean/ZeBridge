@@ -357,6 +357,7 @@ pub const GenerationProducer = struct {
             .nkey_seed = self.endpoint.seed,
             .user_creds = self.endpoint.creds,
             .tls = nats_endpoint.tlsOptions(self.endpoint),
+            .ping_interval = config.Nats.ping_interval,
         });
         defer conn_nats.deinit();
         const url = try self.endpoint.dialUrl(alloc);
@@ -715,6 +716,7 @@ pub const GenerationProducer = struct {
             .nkey_seed = self.endpoint.seed,
             .user_creds = self.endpoint.creds,
             .tls = nats_endpoint.tlsOptions(self.endpoint),
+            .ping_interval = config.Nats.ping_interval,
         }) };
         errdefer cs.conn_nats.deinit();
         const url = try self.endpoint.dialUrl(alloc);

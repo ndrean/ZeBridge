@@ -252,6 +252,7 @@ pub const Publisher = struct {
             .nkey_seed = ep.seed,
             .user_creds = ep.creds,
             .tls = nats_endpoint.tlsOptions(ep),
+            .ping_interval = Conf.Nats.ping_interval,
             // Counted at the TRANSPORT (§10cn): the library's own reconnects are the
             // ones an operator asks about, and only the hook sees them all.
             .callbacks = .{ .reconnected_cb = onTransportReconnected, .disconnected_cb = onTransportDisconnected },

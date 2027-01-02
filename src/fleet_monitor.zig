@@ -273,6 +273,7 @@ pub const FleetMonitor = struct {
             .nkey_seed = self.endpoint.seed,
             .user_creds = self.endpoint.creds,
             .tls = nats_endpoint.tlsOptions(self.endpoint),
+            .ping_interval = config.Nats.ping_interval,
         });
         defer conn.deinit();
         const url = try self.endpoint.dialUrl(a);

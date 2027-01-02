@@ -37,6 +37,11 @@ pub const Nats = struct {
     pub const default_host = "127.0.0.1";
     pub const default_port = 4222;
 
+    /// Every connection of the bridge and of admission. A machine that vanishes closes nothing, and only an unanswered
+    /// ping tells: the third one ends the connection, and the next address of NATS_URL is tried. nats.zig's default is
+    /// two minutes, about six before it moved. Not shorter: a PONG may wait behind a full batch on a busy link.
+    pub const ping_interval: std.Io.Duration = .fromSeconds(5);
+
     /// Idle pause of the mutation pull loop when a fetch returns no messages.
     /// Applies ONLY to the empty case — under backlog the loop must drain at
     /// fetch speed (the sleep once ran unconditionally and capped ingress at
