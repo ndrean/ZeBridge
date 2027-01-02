@@ -153,6 +153,7 @@ pub const ObjectPull = struct {
         cfg.name = cname;
         cfg.durable_name = cname;
         cfg.inactive_threshold = 5 * 60 * std.time.ns_per_s;
+        cfg.num_replicas = 1; // see transportConsumerConfig
         const sub = try js.pullSubscribe(chunk_subject, cname, .{ .stream = stream, .config = cfg });
         // §10iy: wait for the WHOLE batch. nats.zig's fetch returns 1 ms after its first
         // message (right for a CDC tail); over Wi-Fi the 8 chunks of a batch do not land

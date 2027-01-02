@@ -9119,7 +9119,15 @@ fn transportConsumerConfig() @import("nats").ConsumerConfig {
     // on disk, yet on a file stream the server rewrites it per device as it acknowledges: half
     // of NATS's CPU at 5,000 devices, and seconds of delay (OPERATIONS "Consumers per stream").
     // A NATS restart forgets the consumer; the next fetch answers NoResponders and the tail reopens.
-    return .{ .ack_policy = .explicit, .max_ack_pending = 512, .mem_storage = true };
+    // num_replicas: a named consumer inherits the stream's copies, three in a cluster. Each device's consumer was then a
+    // group that elects a leader, seconds of waiting whenever a member is down. One copy: if its member goes, the tail reopens.
+    return .{ .ack_policy = .explicit, .max_ack_pending = 512, .mem_storage = true, .num_replicas = 1 };
+}
+
+test "a tail consumer is kept in one copy, in memory: it does not inherit the stream's three" {
+    const cfg = transportConsumerConfig();
+    try std.testing.expectEqual(@as(?u8, 1), cfg.num_replicas);
+    try std.testing.expectEqual(true, cfg.mem_storage);
 }
 
 fn contains(list: []const []const u8, s: []const u8) bool {
