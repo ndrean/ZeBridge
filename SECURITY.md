@@ -242,6 +242,12 @@ its own transaction. `zebridge_is_internal_table` names are exempt (Ecto's
 ALTER EVENT TRIGGER zebridge_timestamp_guard_t DISABLE;  -- migrate, then ENABLE
 ```
 
+**An additive migration works with the apps already installed, and the rule is mechanical.** An installed app does not name a column added after it, so a column that is `NOT NULL` without a default refuses every one of its inserts. On a table devices write to, `zebridge_additive_guard` refuses that inside the migration's own transaction: at `ADD COLUMN`, at a later `SET NOT NULL`, and at `DROP DEFAULT`. Give the column a default, or leave it nullable. Primary keys and the tenant column are not concerned. Dropping or renaming a column only warns: it needs a new app, and a write that still names the column is refused. A deliberate exception:
+
+```sql
+ALTER EVENT TRIGGER zebridge_additive_guard_t DISABLE;  -- migrate, then ENABLE
+```
+
 ### 1.4 PostgreSQL: after every migration
 
 1. **Open new tables explicitly** — the full sequence for the shape the table needs (§1.2:

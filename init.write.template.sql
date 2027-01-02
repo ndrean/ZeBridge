@@ -2457,3 +2457,62 @@ GRANT EXECUTE ON FUNCTION zebridge_private.park_verdict_delivered(bigint) TO ${P
 GRANT EXECUTE ON FUNCTION zebridge_private.park_work() TO ${POSTGRES_WRITER_USER};
 GRANT EXECUTE ON FUNCTION zebridge_private.try_park_sweeper(text) TO ${POSTGRES_WRITER_USER};
 GRANT EXECUTE ON FUNCTION zebridge_private.leave_park_sweeper(text) TO ${POSTGRES_WRITER_USER};
+
+-- ─────────────────────────────────────────────────────────────────────────────
+-- Additive migrations work with the apps already installed
+-- ─────────────────────────────────────────────────────────────────────────────
+--
+-- An installed app does not know a column added after it: its inserts do not name it. NOT NULL without a default, and every
+-- one of them is refused, on a device nobody can update today. PostgreSQL itself refuses it in one step on a table with
+-- rows, but not on an empty one, nor ADD COLUMN then SET NOT NULL, nor DROP DEFAULT. Refused here, in the migration's own
+-- transaction, on a table devices write to. Not the primary key (a new key is a new identity, re-seeded) nor the tenant
+-- (filled by its trigger). A column dropped or renamed needs a new app, and only its author knows when: a warning.
+--
+-- A deliberate exception is a DBA act:
+--   ALTER EVENT TRIGGER zebridge_additive_guard_t DISABLE;  -- migrate; then ENABLE
+CREATE OR REPLACE FUNCTION public.zebridge_additive_guard()
+RETURNS event_trigger AS $$
+DECLARE
+    r      record;
+    before jsonb;
+    bad    text;
+BEGIN
+    FOR r IN SELECT DISTINCT c.oid, c.relname::text AS tbl, cat.tenant_col
+             FROM pg_event_trigger_ddl_commands() d
+             JOIN pg_class c ON c.oid = d.objid
+             JOIN public.zebridge_catalogue cat ON cat.tbl = c.relname::text
+             WHERE d.classid = 'pg_class'::regclass AND d.command_tag = 'ALTER TABLE'
+               AND c.relnamespace = 'public'::regnamespace AND c.relkind IN ('r', 'p')
+               AND has_table_privilege('${POSTGRES_WRITER_USER}', c.oid, 'INSERT')
+    LOOP
+        SELECT e.schema_def -> 'columns' INTO before
+        FROM public.zebridge_ddl_events e WHERE e.table_name = r.tbl ORDER BY e.id DESC LIMIT 1;
+        CONTINUE WHEN before IS NULL;
+
+        SELECT string_agg(quote_ident(a.attname), ', ' ORDER BY a.attnum) INTO bad
+        FROM pg_attribute a
+        LEFT JOIN jsonb_to_recordset(before) AS b(attnum int, required boolean) ON b.attnum = a.attnum
+        WHERE a.attrelid = r.oid AND a.attnum > 0 AND NOT a.attisdropped
+          AND a.attnotnull AND NOT a.atthasdef AND a.attidentity = '' AND a.attname IS DISTINCT FROM r.tenant_col
+          AND NOT coalesce(b.required, false)
+          AND NOT EXISTS (SELECT 1 FROM pg_index i WHERE i.indrelid = r.oid AND i.indisprimary AND a.attnum = ANY (i.indkey));
+        IF bad IS NOT NULL THEN
+            RAISE EXCEPTION 'migration rejected: % on "%" would be NOT NULL without a default, and the installed apps do not send it: all their inserts would be refused', bad, r.tbl
+                USING HINT = 'Give it a DEFAULT, or leave it nullable. On purpose: ALTER EVENT TRIGGER zebridge_additive_guard_t DISABLE, migrate, then ENABLE.';
+        END IF;
+
+        SELECT string_agg(quote_ident(b.name), ', ') INTO bad
+        FROM jsonb_to_recordset(before) AS b(name text)
+        WHERE NOT EXISTS (SELECT 1 FROM pg_attribute a WHERE a.attrelid = r.oid AND a.attname = b.name AND a.attnum > 0 AND NOT a.attisdropped);
+        IF bad IS NOT NULL THEN
+            RAISE WARNING 'zebridge: % no longer exists on "%": a write that names it is refused, so an app that still uses it must be updated first', bad, r.tbl;
+        END IF;
+    END LOOP;
+END;
+$$ LANGUAGE plpgsql;
+
+-- Before zebridge_ddl_trigger, which records the new definition: event triggers run in the order of their names.
+DROP EVENT TRIGGER IF EXISTS zebridge_additive_guard_t;
+CREATE EVENT TRIGGER zebridge_additive_guard_t ON ddl_command_end
+    WHEN TAG IN ('ALTER TABLE')
+    EXECUTE FUNCTION public.zebridge_additive_guard();

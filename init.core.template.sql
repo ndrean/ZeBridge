@@ -1123,8 +1123,9 @@ GRANT EXECUTE ON FUNCTION public.zebridge_oldest_open_xact() TO ${POSTGRES_READE
 -- What bounds it: **nothing functional.** The bridge never reads this table, it reads the
 -- WAL, so a row is disposable the moment it commits. The pruning DELETE even runs in the
 -- same transaction as the INSERT that carried the schema, so no consumer can be waiting on
--- a row this removes. The only reader is a human answering "what changed on Tuesday"
--- during an incident.
+-- a row this removes. The other readers are the next migration of the same table, which is
+-- compared with its newest row, and a human answering "what changed on Tuesday" during an
+-- incident.
 --
 -- 7 days was arbitrary. 2 days is arbitrary too, and smaller: a schema change nobody
 -- noticed within two days is one the audit trail was not going to explain anyway, and the
@@ -1134,8 +1135,11 @@ GRANT EXECUTE ON FUNCTION public.zebridge_oldest_open_xact() TO ${POSTGRES_READE
 CREATE OR REPLACE FUNCTION public.zebridge_prune_ddl_events()
 RETURNS void AS $$
 BEGIN
-    DELETE FROM public.zebridge_ddl_events
-    WHERE emitted_at < NOW() - INTERVAL '2 days';
+    -- Never a table's newest row: the next migration is compared with it (a re-typed column forces a re-seed, a column
+    -- that becomes required is refused), however long ago the last one was.
+    DELETE FROM public.zebridge_ddl_events e
+    WHERE e.emitted_at < NOW() - INTERVAL '2 days'
+      AND EXISTS (SELECT 1 FROM public.zebridge_ddl_events n WHERE n.table_name = e.table_name AND n.id > e.id);
 END;
 $$ LANGUAGE plpgsql;
 

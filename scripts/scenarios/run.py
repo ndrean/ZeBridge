@@ -46,6 +46,7 @@ GROUPS = {
         "ingress_park_sql": ("none", "ordered-ingress SQL: durable parking, quota races, receipt/release atomicity and held-transaction contention (disposable PostgreSQL, no NATS)"),
         "render":        ("none",   "envsubst on both templates, applied to a scratch DB"),
         "tzguard":       ("none",   "naive timestamp columns refused at DDL time"),
+        "additive_guard": ("none",  "a column that becomes required is refused at DDL time on a table devices write to; definitions outlive the pruning (private database)"),
         "tenant_writes": ("none",   "RLS + tenant stamping on the write path"),
         "guards":        ("none",   "version/delete write guards"),
         "generations":   ("none",   "zebridge_generations contract"),
