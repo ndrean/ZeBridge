@@ -29,7 +29,7 @@ function fixture(count = 300) {
     let queue = Promise.resolve();
     Object.assign(c, {
       nc: {}, outboxInitPromise: Promise.resolve(), outboxWork: null, outboxWake: false, outboxWindow: 128,
-      nextOutboxRetry: 0, outboxReconnect: 0, outboxRetryEpoch: 0, holdUntil: 0, pendingWrites: new Map(), syncedTables: new Map(), verdictHandlers: new Set(),
+      nextOutboxRetry: 0, outboxReconnect: 0, outboxRetryEpoch: 0, naturallyConnected: true, holdUntil: 0, pendingWrites: new Map(), syncedTables: new Map(), verdictHandlers: new Set(),
       config: { principal: 'alice', grammar: {} }, run: exec,
       transaction: (fn: any) => {
         const w = queue.then(async () => {
@@ -66,6 +66,19 @@ test('after a reconnection the writes go in the order they were made, however of
   c.outboxReconnect++;
   await c.recoverOutbox();
   assert.deepEqual(f.sends, ['id0', 'id1', 'id2', 'id3']);
+});
+
+test('nothing is sent while the link is down, and a write made then goes after the older ones', async () => {
+  const f = fixture(2), c = f.make();
+  await c.flushOutboxPass(false); // id0, id1 sent: lost with the link
+  f.sends.length = 0;
+  c.naturallyConnected = false;
+  f.db.exec("INSERT INTO _zebridge_outbox(msg_id,subject,payload,tbl,row_id,created_at) VALUES ('id2','mutation.alice.item.insert','{}','item','2',2)");
+  await c.flushOutboxPass(false); // what mutate() does
+  assert.deepEqual(f.sends, []);
+  c.naturallyConnected = true; c.outboxReconnect++; // the 'reconnect' event
+  await c.flushOutboxPass(false);
+  assert.deepEqual(f.sends, ['id0', 'id1', 'id2']);
 });
 
 test('binary outbox payloads survive durable JSON storage and publish as MessagePack bin after restart', async () => {
@@ -1451,7 +1464,7 @@ test('ordering modes: the GC floor is still checked at send time, for a floor th
   f.c.gcWatermark = async () => '2026-11-09T10:00:02.000000Z';
   const sends: string[] = [];
   Object.assign(f.c, {
-    nc: {}, outboxWork: null, outboxWake: false, outboxWindow: 128, nextOutboxRetry: 0, outboxReconnect: 0, outboxRetryEpoch: 0, holdUntil: 0,
+    nc: {}, outboxWork: null, outboxWake: false, outboxWindow: 128, nextOutboxRetry: 0, outboxReconnect: 0, outboxRetryEpoch: 0, naturallyConnected: true, holdUntil: 0,
     ackPrefix: () => 'mutation_ack', revertOptimisticWrite: async () => {},
     transport: { headers: () => new Map(), jetstream: () => ({ publish: async (_s: string, _b: Uint8Array, o: any) => { sends.push(o.headers.get('Nats-Msg-Id')); return { seq: sends.length }; } }) },
   });
