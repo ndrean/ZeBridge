@@ -299,6 +299,10 @@ pub const Transport = struct {
                 // two minutes), and a client whose NATS was down longer stayed dead after it
                 // came back. The host decides when to stop, by closing.
                 .reconnect = .{ .allow_reconnect = true, .max_reconnect = std.math.maxInt(u32) },
+                // A machine that vanishes closes nothing: with the library's default (2 minutes) a client stayed on it
+                // for almost six. Given up at the third unanswered, 20 to 30 s, then the next address. Anything
+                // received counts as an answer, so a slow snapshot is not cut. zb-client-ts: `pollNatsRtt`.
+                .ping_interval = .fromSeconds(10),
                 // Only on a tls:// URL: TLS options on a nats:// URL would force TLS on a
                 // server that does not speak it.
                 .tls = if (opts.ca_file != null and uses_tls) .{ .ca_file = opts.ca_file } else null,

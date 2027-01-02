@@ -92,7 +92,7 @@ char *zb_client_serve(uint64_t handle, const char *opts_json);
 /* Answers one question from the poll report's `requests`. Returns {"replied"}. Free the result with zb_free(). */
 char *zb_client_reply(uint64_t handle, uint64_t id, const char *answer_json);
 
-/* Waits up to `wait_ms` for changes, applies them and collects verdicts. Blocks the calling thread. Returns {"applied", "settled", "changed_tables", "seeded", "outcomes", "pending"}. Free the result with zb_free(). */
+/* Waits up to `wait_ms` for changes, applies them and collects verdicts. Blocks the calling thread. Returns {"applied", "settled", "changed_tables", "seeded", "outcomes", "pending", "connected"}. Free the result with zb_free(). */
 char *zb_client_poll(uint64_t handle, uint64_t wait_ms);
 
 /* Asks a service (`subject` is query.<tenant>.<name>) and waits up to `timeout_ms` for its answer. Free the result with zb_free(). */
