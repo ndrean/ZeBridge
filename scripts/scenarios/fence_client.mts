@@ -10,7 +10,7 @@
 //   ZB_TEST_FENCE_HOLD_FILE=<path>                  while the file exists, hold before the fence reads the position (the tails keep applying)
 //   ZB_TEST_IDLE_PAUSE_FILE=<path>                 while the file exists, an idle tail waits between its two questions
 //
-//   node --experimental-strip-types fence_client.mts <natsUrl> <creds> <db> <principal> <table[,table...]> [seedChunkRows]
+//   node --experimental-strip-types fence_client.mts <natsUrl> <creds> <db> <principal> <table[,table...] | '*'> [seedChunkRows]
 import { tenantFaultHook } from './tenant_faults.mts';
 import { existsSync } from 'node:fs';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -29,7 +29,7 @@ const say = (line: string) => console.error(line);
 
 const tenantFault = tenantFaultHook();
 const client = new ZeBridge({
-  natsUrl: url, ...(creds === '-' ? {} : { credsPath: creds }), dbPath: db, principal, jsDomain: 'hub', tables: table.split(','), heartbeatMs: 0,
+  natsUrl: url, ...(creds === '-' ? {} : { credsPath: creds }), dbPath: db, principal, jsDomain: 'hub', tables: table === '*' ? '*' : table.split(','), heartbeatMs: 0,
   ...(seedDomain ? { seedDomain } : {}),
   ...(Number(chunk) > 0 ? { seedChunkRows: Number(chunk) } : {}),
   renewalUrl: process.env.ZB_RENEWAL_URL,

@@ -142,7 +142,9 @@ export const nodeStorage: StorageFactory = (dbName) => {
   };
 
   return {
-    exec,
+    // Outside a transaction a statement waits its turn too, as in the browser and PGlite: one that ran while a batch
+    // was open became part of it, and a table created then was gone when the batch rolled back.
+    exec: async (q, ...params) => { await queue; return exec(q, ...params); },
     spillsTemp: true, // better-sqlite3 on a real filesystem: the sorter spills to disk
     readOnly,
     // better-sqlite3's own .transaction() is synchronous-only; the core's apply

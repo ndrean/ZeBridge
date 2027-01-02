@@ -22,7 +22,7 @@ lever, `zebridge_reseed(table)`, pulled by hand or by the DDL trigger.
 | `ALTER COLUMN TYPE` on a non-key column | same name, new type | `ALTER COLUMN TYPE … USING` (PGlite) or a row-keeping rebuild (SQLite) | kept, then replaced | **automatic**: the trigger bumps the epoch |
 | primary key re-typed (bigserial → uuid) | `pk_columns` + the new type | rebuilt EMPTY, watermark dropped, held events and queued writes discarded | gone, then a fresh full | **automatic**, FK closure included |
 | primary key gains or loses a column | `pk_columns` | same as above | same | **automatic** |
-| `ADD/DROP FOREIGN KEY` | `foreign_keys` | ALTER in place (PGlite) or a row-keeping rebuild (SQLite) | kept | no |
+| `ADD/DROP FOREIGN KEY` | `foreign_keys` | ALTER in place (PGlite) or a row-keeping rebuild (SQLite); left out when this client does not follow the parent table | kept | no |
 | `CREATE/DROP INDEX` | `indexes` | `CREATE/DROP INDEX` | kept | no |
 | `DROP TABLE` | tombstone (`dropped: true`) | local table dropped, queued writes discarded loudly | gone | — |
 | `DROP TABLE` then `CREATE TABLE` under the same name | a new descriptor | first sight | the producer sweeps the old chain; seeds from g1 | — |
