@@ -19,7 +19,7 @@ import time
 
 import nats
 import zb
-from recreate_recovery import Client, Stack, T
+from recreate_recovery import Client, Stack, T, TsClient
 
 WHO, TENANT = "omar", "acme"
 
@@ -77,16 +77,20 @@ def main():
         with socket.socket() as free:
             free.bind(("127.0.0.1", 0)); far = free.getsockname()[1]
         link = connect_link()
-        c = Client(s, "watcher", WHO, TENANT, lib=os.getenv("ZB_LIB"))
+        clients = {"libzb": Client(s, "watcher", WHO, TENANT, lib=os.getenv("ZB_LIB")), "zb-client-ts": TsClient(s, "watcherts", WHO, TENANT)}
         s.url, direct = f"nats://127.0.0.1:{far}", s.url
-        c.start(); s.url = direct
-        check(wait(lambda: len(c.rows() or {}) == 5), "the client has the 5 rows")
+        for c in clients.values(): c.start()
+        s.url = direct
+        for who, c in clients.items():
+            check(wait(lambda: len(c.rows() or {}) == 5), f"{who} has the 5 rows")
         link.kill(); link.wait(); time.sleep(15)
         link = connect_link()
         s.sql(f"INSERT INTO {T} (id, tenant_id, note) VALUES ('back', '{TENANT}', 'x')")
-        check(wait(lambda: "back" in (c.rows() or {})), "the link was down for 15 s; the client is back")
+        for who, c in clients.items():
+            check(wait(lambda: "back" in (c.rows() or {})), f"the link was down for 15 s; {who} is back")
         s.sql(f"ALTER TABLE {T} ADD COLUMN second text DEFAULT 'filled'")
-        check(wait(lambda: any(r[1] == "second" for r in c._q(f"PRAGMA table_info({T})") or []), 40), "a migration after that reaches it, without a restart")
+        for who, c in clients.items():
+            check(wait(lambda: any(r[1] == "second" for r in c._q(f"PRAGMA table_info({T})") or []), 40), f"a migration after that reaches {who}, without a restart")
         return all(good)
     finally:
         s.stop()

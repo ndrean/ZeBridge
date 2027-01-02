@@ -452,7 +452,8 @@ async function watchBucket(
     ack_policy: 'none',
   });
   const consumer = js.consumers.getConsumerFromInfo(ci);
-  const iter = await consumer.consume();
+  // Ends, instead of asking for ever, when NATS no longer knows the consumer.
+  const iter = await consumer.consume({ abort_on_missing_resource: true });
   const entries = (async function* () {
     for await (const m of iter) {
       const op = m.headers?.get('KV-Operation') || 'PUT';
@@ -737,6 +738,8 @@ export class ZeBridge {
   }
 
   private nc: TransportConnection | null = null;
+  /// Ends the watch on table definitions in use (`watchSchemas`).
+  private stopSchemas: (() => void) | null = null;
   private storage!: Storage;
   /// What the replica engine speaks (dialect.ts) — SQLite unless the adapter says otherwise.
   private dialect!: Dialect;
@@ -1614,7 +1617,7 @@ export class ZeBridge {
                 // at once times out on the JetStream API. The old tails deliver meanwhile.
                 const hold = Math.floor(Math.random() * RECONNECT_SPREAD_MS);
                 this.appendLog('SYS', `reconnected — consumers re-open in ${hold} ms (spread over ${RECONNECT_SPREAD_MS / 1000} s so a fleet does not ask NATS at once)`, 'INFO');
-                void new Promise((r) => setTimeout(r, hold)).then(() => this.subscribeStreams()).catch(() => {}).finally(() => { this.resyncing = false; });
+                void new Promise((r) => setTimeout(r, hold)).then(() => { this.reopenSchemas(); return this.subscribeStreams(); }).catch(() => {}).finally(() => { this.resyncing = false; });
               } else if (t === 'disconnect') {
                 this.naturallyConnected = false;
                 this.emitStatus('disconnected');
@@ -1634,6 +1637,7 @@ export class ZeBridge {
           this.appendLog('SYS', 'status loop restarted — re-syncing in case a reconnect was missed', 'WARNING');
           if (!this.resyncing) {
             this.resyncing = true;
+            this.reopenSchemas();
             void this.subscribeStreams().catch(() => {}).finally(() => { this.resyncing = false; });
           }
         }
@@ -2620,11 +2624,22 @@ export class ZeBridge {
 
   // ── schemas ────────────────────────────────────────────────────────────────
 
+  /// NATS forgets the watch with its server, or seconds after the client is gone, and then no migration arrives any
+  /// more. Opened again after each reconnection and when it ends by itself (libzb `schemaWatchLost`); it starts with
+  /// every table's current definition, so what changed meanwhile is caught up.
+  private reopenSchemas() {
+    if (!this.nc) return;
+    this.appendLog('SCHEMA', 'the watch on table definitions is opened again', 'WATCH');
+    void Promise.resolve(this.watchSchemas()).catch(() => { setTimeout(() => this.reopenSchemas(), 5000); });
+  }
+
   private watchSchemas(): Promise<void> | undefined {
     if (!this.nc) return;
     try {
       return (async () => {
         const watch = await watchBucket(this.transport.jetstream(this.nc!, this.jsOpts()), this.config.grammar.kv.schemas);
+        this.stopSchemas?.();
+        this.stopSchemas = watch.stop;
         this.appendLog('SCHEMA', `Watching KV bucket "${this.config.grammar.kv.schemas}" for all tables...`, 'WATCH');
 
         return new Promise<void>((resolve) => {
@@ -2692,7 +2707,10 @@ export class ZeBridge {
                 }
               }
             }
-          })();
+          })().catch((e) => this.appendLog('SCHEMA', `Watch failed: ${e}`, 'ERROR')).finally(() => {
+            resolve();
+            if (this.stopSchemas === watch.stop) setTimeout(() => { if (this.stopSchemas === watch.stop) this.reopenSchemas(); }, 5000);
+          });
         });
       })();
     } catch (err) {
