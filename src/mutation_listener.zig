@@ -12,6 +12,7 @@ const pg_conn = @import("pg_conn.zig");
 const utils = @import("utils.zig");
 const rate_limit = @import("rate_limit.zig");
 const receipts = @import("receipts.zig");
+const prepared = @import("prepared.zig");
 const ingress_stats = @import("ingress_stats.zig");
 const ack_limit = @import("ack_limit.zig");
 const c_imports = @import("c_imports.zig");
@@ -2372,6 +2373,7 @@ pub const MutationListener = struct {
         // about 60 µs beyond its rows, and one call per principal made a batch from many
         // devices pay it per device. `order` is fetch order with each predecessor
         // moved before its successors; the lock order is `lock_receipts`' own, not this one.
+        prepared.prepareSeen(conn);
         if (c.PQenterPipelineMode(conn) != 1) return error.MutationFailed;
         var sent_ok = c.PQsendQueryParams(conn, "BEGIN", 0, null, null, null, null, 0) == 1;
         // Every receipt key locked first, in one call, before any receipt is read: a
@@ -2411,7 +2413,7 @@ pub const MutationListener = struct {
         // the writes, under the shared floor lock until COMMIT (see `readGcFloor`). It was
         // its own round trip, one of four per batch, 17 ms each to a database in another
         // building; its result is read with the claims, before any write is built.
-        sent_ok = sent_ok and c.PQsendQueryParams(conn, receipts.gc_floor_sql, 0, null, null, null, null, 0) == 1;
+        sent_ok = sent_ok and prepared.send(conn, receipts.gc_floor_sql, &.{}, null, null);
         // The incarnation gate, in the same round: every table a stamped write names, locked
         // until COMMIT (see `lock_incarnations`). Taken for repeats too, whose receipts win
         // over it below: a lock costs nothing they would notice.
@@ -2610,7 +2612,7 @@ pub const MutationListener = struct {
             }
             // close_guard verifies the receipts are exactly the undecided set.
             const close = receipts.guard and !skip_receipts;
-            if (close) sent_ok = sent_ok and c.PQsendQueryParams(conn, receipts.close_sql, 0, null, null, null, null, 0) == 1;
+            if (close) sent_ok = sent_ok and prepared.send(conn, receipts.close_sql, &.{}, null, null);
             const finishes = @as(usize, @intFromBool(!skip_receipts)) + @intFromBool(close);
             sent_ok = sent_ok and c.PQsendQueryParams(conn, "COMMIT", 0, null, null, null, null, 0) == 1;
             if (!sent_ok or c.PQpipelineSync(conn) != 1) return error.MutationFailed;
@@ -2803,18 +2805,7 @@ pub const MutationListener = struct {
         const principal_z = try a.dupeSentinel(u8, mutation.principal, 0);
         const set_params = [_]?[*:0]const u8{principal_z.ptr};
         const set_sql = "SELECT set_config('" ++ config.Sync.principal_setting ++ "', $1, true)";
-        if (c.PQsendQueryParams(conn, set_sql, 1, null, &set_params[0], null, null, 0) != 1 or
-            c.PQsendQueryParams(
-                conn,
-                sql_z.ptr,
-                @intCast(params.len),
-                null,
-                if (params.len > 0) &params[0] else null,
-                null,
-                null,
-                0,
-            ) != 1)
-        {
+        if (!prepared.send(conn, set_sql, @ptrCast(&set_params), null, null) or !prepared.send(conn, sql_z, @ptrCast(params), null, null)) {
             const msg_ptr = c.PQerrorMessage(conn);
             self.rememberFailure("", if (msg_ptr != null) std.mem.span(msg_ptr) else "");
             return error.MutationFailed;
@@ -2891,6 +2882,7 @@ pub const MutationListener = struct {
             }
             if (st != c.PGRES_COMMAND_OK and st != c.PGRES_TUPLES_OK) {
                 failed = true;
+                prepared.failed(r);
                 const state = c.PQresultErrorField(r, c.PG_DIAG_SQLSTATE);
                 const sqlstate: []const u8 = if (state != null) std.mem.span(state) else "";
                 if (pi < bc.pending.items.len and (std.mem.eql(u8, sqlstate, "42703") or std.mem.eql(u8, sqlstate, "42P01"))) {

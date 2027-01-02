@@ -30,6 +30,8 @@ For wrapper tests, [wrapper_ordering_fixture.py](wrapper_ordering_fixture.py) st
 
 `definition_kept.py` kills the bridge right after a migration, then takes a client's link away for 15 s and migrates again: `schemas` must never go back to an older definition, and the client must follow without a restart. A private stack.
 
+`prepared_ddl.py` sends 1,500 chained writes while their table gains a column, loses it and has a type changed: PostgreSQL refuses a prepared statement that no longer fits, and every write must still be accepted once. A private stack.
+
 `ingress_release.py` tests durable parking across restart, immutable resends, batch
 rollback, a rejected predecessor and `PredecessorUnknown` propagation. To include a
 crash after a parked write commits but before its verdict, build with

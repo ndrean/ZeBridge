@@ -168,6 +168,7 @@ GROUPS = {
         "ingress_arrival": ("none", "ordered successor arrives before admission-refused parent; immutable resend releases it; single-lane rate-limit control; disposable stack"),
         "parked_far": ("none", "1,000 writes wait for a lost one while NATS is 6 ms away: all answered in seconds (private stack)"),
         "definition_kept": ("none", "a migration reaches every client although the bridge is killed after it, and after a client's link was down (private stack)"),
+        "prepared_ddl": ("none", "1,500 chained writes while their table is migrated three times: the lanes' prepared statements follow (private stack)"),
         "ingress_release": ("none", "ordered park/release across restart, duplicate window, batch rollback, rejected parent and unknown predecessor; --fault-bridge additionally tests commit-before-verdict crash"),
         "bridge_kill_inflight": ("none", "the bridge killed while it holds 80 chained writes: the next one gets them back at once (under 4 s, not after the 10 s ack wait) and before anything newer, none parked; a start interrupted in between is put right (private stack)"),
         "vanished_writer": ("none", "a session of the writer role silent inside a transaction, as a vanished bridge leaves one: a device's write to the same row lands once PostgreSQL has dropped it (5 s, a setting of the role), and its half-done change is undone (private stack)"),

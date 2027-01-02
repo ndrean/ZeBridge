@@ -16,6 +16,7 @@
 //! through the SQLSTATE machinery that turns class 23 into a permanent rejection.
 const std = @import("std");
 const c = @import("c_imports.zig").c;
+const prepared = @import("prepared.zig");
 
 const log = std.log.scoped(.receipts);
 
@@ -78,24 +79,23 @@ pub fn placeholders(a: std.mem.Allocator, sql: *std.ArrayList(u8), first: usize,
     try sql.append(a, ']');
 }
 
+fn texts(a: std.mem.Allocator, items: []const [:0]const u8) ![]const u8 {
+    const all = try a.alloc(?[]const u8, items.len);
+    for (items, all) |x, *out| out.* = x;
+    return prepared.array(a, .text, all);
+}
+
+fn bytes(a: std.mem.Allocator, items: []const []const u8) ![]const u8 {
+    const all = try a.alloc(?[]const u8, items.len);
+    for (items, all) |x, *out| out.* = x;
+    return prepared.array(a, .bytea, all);
+}
+
 /// Every receipt key of a batch, all principals, in one call: lock_receipts takes the locks
 /// in one global order (sorted keys), so no two transactions wait on each other's receipt
 /// locks in a cycle. Row locks and triggers can still deadlock: that recovery stays.
 pub fn sendLocks(a: std.mem.Allocator, conn: ?*c.PGconn, principals: []const [:0]const u8, ids: []const [:0]const u8) !bool {
-    const n = ids.len;
-    var sql: std.ArrayList(u8) = .empty;
-    try sql.appendSlice(a, "SELECT zebridge_private.lock_receipts(");
-    try placeholders(a, &sql, 1, n, "text");
-    try sql.appendSlice(a, ", ");
-    try placeholders(a, &sql, 1 + n, n, "text");
-    try sql.append(a, ')');
-    const sql_z = try a.dupeSentinel(u8, sql.items, 0);
-    const values = try a.alloc(?[*:0]const u8, 2 * n);
-    for (0..n) |i| {
-        values[i] = principals[i].ptr;
-        values[n + i] = ids[i].ptr;
-    }
-    return c.PQsendQueryParams(conn, sql_z.ptr, @intCast(2 * n), null, values.ptr, null, null, 0) == 1;
+    return prepared.sendArrays(a, conn, "SELECT zebridge_private.lock_receipts($1::text[], $2::text[])", &.{ try texts(a, principals), try texts(a, ids) });
 }
 
 /// A batch's lookups in one call, pipelined, a principal per row; the rows come back in
@@ -104,84 +104,28 @@ pub fn sendLocks(a: std.mem.Allocator, conn: ?*c.PGconn, principals: []const [:0
 /// function call costs about 60 µs over its rows, and a batch from 200 devices paid it
 /// 200 times (measured: one lane at 2,035 writes/s against 4,120 from one principal).
 pub fn sendClaims(a: std.mem.Allocator, conn: ?*c.PGconn, principals: []const [:0]const u8, ids: []const [:0]const u8, routes: []const []const u8, payloads: []const []const u8) !bool {
-    const n = ids.len;
-    var sql: std.ArrayList(u8) = .empty;
-    try sql.appendSlice(a, "SELECT status, outcome::text, fingerprint FROM zebridge_private.lookup_receipts(");
-    try placeholders(a, &sql, 1, n, "text");
-    try sql.appendSlice(a, ", ");
-    try placeholders(a, &sql, 1 + n, n, "text");
-    try sql.appendSlice(a, ", ");
-    try placeholders(a, &sql, 1 + 2 * n, n, "bytea");
-    try sql.appendSlice(a, ", ");
-    try placeholders(a, &sql, 1 + 3 * n, n, "bytea");
-    try sql.appendSlice(a, ") ORDER BY ord");
-    const sql_z = try a.dupeSentinel(u8, sql.items, 0);
-    const values = try a.alloc(?[*]const u8, 4 * n);
-    const lengths = try a.alloc(c_int, 4 * n);
-    const formats = try a.alloc(c_int, 4 * n);
-    for (0..n) |i| {
-        values[i], lengths[i], formats[i] = .{ principals[i].ptr, 0, 0 };
-        values[n + i], lengths[n + i], formats[n + i] = .{ ids[i].ptr, 0, 0 };
-        values[2 * n + i], lengths[2 * n + i], formats[2 * n + i] = .{ routes[i].ptr, @intCast(routes[i].len), 1 };
-        values[3 * n + i], lengths[3 * n + i], formats[3 * n + i] = .{ payloads[i].ptr, @intCast(payloads[i].len), 1 };
-    }
-    return c.PQsendQueryParams(conn, sql_z.ptr, @intCast(4 * n), null, values.ptr, lengths.ptr, formats.ptr, 0) == 1;
+    return prepared.sendArrays(a, conn, "SELECT status, outcome::text, fingerprint FROM zebridge_private.lookup_receipts($1::text[], $2::text[], $3::bytea[], $4::bytea[]) ORDER BY ord", &.{
+        try texts(a, principals), try texts(a, ids), try bytes(a, routes), try bytes(a, payloads),
+    });
 }
 
 pub fn sendOrderedClaims(a: std.mem.Allocator, conn: ?*c.PGconn, principals: []const [:0]const u8, ids: []const [:0]const u8, routes: []const []const u8, payloads: []const []const u8, ordered: []const bool, predecessors: []const ?[:0]const u8, publication: [:0]const u8) !bool {
-    const n = ids.len;
-    var sql: std.ArrayList(u8) = .empty;
-    try sql.appendSlice(a, "SELECT status, outcome::text, fingerprint, (SELECT zebridge_private.park_work()), released FROM zebridge_private.lookup_ordered_receipts(");
-    try placeholders(a, &sql, 1, n, "text");
-    try sql.appendSlice(a, ", ");
-    try placeholders(a, &sql, 1 + n, n, "text");
-    try sql.appendSlice(a, ", ");
-    try placeholders(a, &sql, 1 + 2 * n, n, "bytea");
-    try sql.appendSlice(a, ", ");
-    try placeholders(a, &sql, 1 + 3 * n, n, "bytea");
-    try sql.appendSlice(a, ", ");
-    try placeholders(a, &sql, 1 + 4 * n, n, "boolean");
-    try sql.appendSlice(a, ", ");
-    try placeholders(a, &sql, 1 + 5 * n, n, "text");
-    try sql.print(a, ", ${d}::text) ORDER BY ord", .{6 * n + 1});
-    const sql_z = try a.dupeSentinel(u8, sql.items, 0);
-    const values = try a.alloc(?[*]const u8, 6 * n + 1);
-    const lengths = try a.alloc(c_int, 6 * n + 1);
-    const formats = try a.alloc(c_int, 6 * n + 1);
-    values[6 * n], lengths[6 * n], formats[6 * n] = .{ publication.ptr, 0, 0 };
-    for (0..n) |i| {
-        values[i], lengths[i], formats[i] = .{ principals[i].ptr, 0, 0 };
-        values[n + i], lengths[n + i], formats[n + i] = .{ ids[i].ptr, 0, 0 };
-        values[2 * n + i], lengths[2 * n + i], formats[2 * n + i] = .{ routes[i].ptr, @intCast(routes[i].len), 1 };
-        values[3 * n + i], lengths[3 * n + i], formats[3 * n + i] = .{ payloads[i].ptr, @intCast(payloads[i].len), 1 };
-        values[4 * n + i], lengths[4 * n + i], formats[4 * n + i] = .{ if (ordered[i]) "true" else "false", 0, 0 };
-        values[5 * n + i], lengths[5 * n + i], formats[5 * n + i] = .{ if (predecessors[i]) |p| p.ptr else null, 0, 0 };
-    }
-    return c.PQsendQueryParams(conn, sql_z.ptr, @intCast(6 * n + 1), null, values.ptr, lengths.ptr, formats.ptr, 0) == 1;
+    const flags = try a.alloc(?[]const u8, ordered.len);
+    for (ordered, flags) |o, *f| f.* = if (o) "\x01" else "\x00";
+    const preds = try a.alloc(?[]const u8, predecessors.len);
+    for (predecessors, preds) |x, *out| out.* = x;
+    return prepared.sendArrays(a, conn, "SELECT status, outcome::text, fingerprint, (SELECT zebridge_private.park_work()), released FROM zebridge_private.lookup_ordered_receipts($1::text[], $2::text[], $3::bytea[], $4::bytea[], $5::boolean[], $6::text[], $7::text) ORDER BY ord", &.{
+        try texts(a, principals),               try texts(a, ids),                   try bytes(a, routes), try bytes(a, payloads),
+        try prepared.array(a, .boolean, flags), try prepared.array(a, .text, preds), publication,
+    });
 }
 
 /// A batch's complete receipts in one call, pipelined (one INSERT), a principal per row.
 pub fn sendFinishes(a: std.mem.Allocator, conn: ?*c.PGconn, principals: []const [:0]const u8, ids: []const [:0]const u8, fps: []const [:0]const u8, outcomes: []const [:0]const u8) !bool {
-    const n = ids.len;
-    var sql: std.ArrayList(u8) = .empty;
-    try sql.appendSlice(a, "SELECT zebridge_private.record_receipts(");
-    try placeholders(a, &sql, 1, n, "text");
-    try sql.appendSlice(a, ", ");
-    try placeholders(a, &sql, 1 + n, n, "text");
-    try sql.appendSlice(a, ", ");
-    try placeholders(a, &sql, 1 + 2 * n, n, "bytea");
-    try sql.appendSlice(a, ", ");
-    try placeholders(a, &sql, 1 + 3 * n, n, "jsonb");
-    try sql.append(a, ')');
-    const sql_z = try a.dupeSentinel(u8, sql.items, 0);
-    const values = try a.alloc(?[*:0]const u8, 4 * n);
-    for (0..n) |i| {
-        values[i] = principals[i].ptr;
-        values[n + i] = ids[i].ptr;
-        values[2 * n + i] = fps[i].ptr;
-        values[3 * n + i] = outcomes[i].ptr;
-    }
-    return c.PQsendQueryParams(conn, sql_z.ptr, @intCast(4 * n), null, values.ptr, null, null, 0) == 1;
+    // The fingerprints and the outcomes are in their text form: PostgreSQL reads them as it would literals.
+    return prepared.sendArrays(a, conn, "SELECT zebridge_private.record_receipts($1::text[], $2::text[], $3::text[]::bytea[], $4::text[]::jsonb[])", &.{
+        try texts(a, principals), try texts(a, ids), try texts(a, fps), try texts(a, outcomes),
+    });
 }
 
 /// A grouped claim's rows, one per ID in send order.
@@ -241,6 +185,7 @@ pub fn collect(a: std.mem.Allocator, conn: ?*c.PGconn, n: usize, failed_at: *usi
             failed_at.* = at;
             if (st != c.PGRES_PIPELINE_ABORTED) {
                 const m = c.PQresultErrorMessage(r);
+                prepared.failed(r);
                 log.warn("receipt round: statement {d} of {d} failed: {s}", .{ at + 1, n, if (m != null) std.mem.span(m) else "" });
             }
         }
