@@ -1,3 +1,7 @@
+## 0.3.16
+
+- After an outage, a device sends its older writes before the newer ones. A write made while the link was down, or just as it came back, could leave first: it then waited in the hub for the older ones. No write was lost.
+
 ## 0.3.15
 
 - While NATS elects a new leader, it answers nobody for a moment. An idle device took that silence for a lost consumer and made another one, just when NATS was busiest. It now asks again, after 5 to 10 seconds, and makes another only when NATS says the first is gone, or stays silent three times in a row.
